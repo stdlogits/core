@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping
@@ -50,13 +51,17 @@ class LensBundleMeta:
             self.rules_hash = default_rules_hash(self.rules)
 
     def to_metadata(self) -> dict[str, str]:
-        """Serialize to safetensors ``__metadata__`` string dict."""
+        """Serialize to safetensors ``__metadata__`` string dict (strict RFC 8259 JSON, no bare ``NaN``)."""
         if self.format != FORMAT_VERSION:
             raise ValueError(f"Unsupported bundle format {self.format!r}; expected {FORMAT_VERSION!r}")
         payload = asdict(self)
+        payload["split_half"] = {
+            str(k): [None if (not math.isfinite(float(x))) else float(x) for x in v]
+            for k, v in self.split_half.items()
+        }
         return {
             "format": self.format,
-            "meta": json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            "meta": json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False),
         }
 
     @classmethod
@@ -84,7 +89,10 @@ class LensBundleMeta:
             skip_first=int(data.get("skip_first", 16)),
             doc_weighting=str(data.get("doc_weighting", "positions")),
             n_docs=int(data.get("n_docs", 0)),
-            split_half={str(k): [float(x) for x in v] for k, v in dict(data.get("split_half", {})).items()},
+            split_half={
+                str(k): [float("nan") if x is None else float(x) for x in v]
+                for k, v in dict(data.get("split_half", {})).items()
+            },
             d_model=int(data.get("d_model", 0)),
             n_layers=int(data.get("n_layers", 0)),
             extra=dict(data.get("extra", {})),
@@ -100,10 +108,14 @@ def _prepare_tensors_for_save(
     seen_ptrs: set[int] = set()
     clean: dict[str, torch.Tensor] = {}
     for name, tensor in tensors.items():
-        t = tensor.detach().cpu()
+        t = tensor.detach()
         if dtype is not None and t.is_floating_point() and t.dtype != dtype:
-            t = t.to(dtype=dtype)
-        t = t.contiguous()
+            if dtype.itemsize <= t.dtype.itemsize and not (t.device.type == "mps" and dtype == torch.float64):
+                t = t.to(dtype=dtype).cpu().contiguous()
+            else:
+                t = t.cpu().to(dtype=dtype).contiguous()
+        else:
+            t = t.cpu().contiguous()
         if t.numel() > 0:
             sptr = int(t.untyped_storage().data_ptr())
             if sptr in seen_ptrs:
@@ -173,10 +185,22 @@ def save_rs_lenses(
         "R_out": lenses.R_out,
         "cov_in": lenses.cov_in,
         "cov_mid": lenses.cov_mid,
+        "HR_mid_out": lenses.HR_mid_out,
+        "HR_mid_in": lenses.HR_mid_in,
+        "HR_out_out": lenses.HR_out_out,
+        "HR_out_in": lenses.HR_out_in,
+        "HS_mid_out": lenses.HS_mid_out,
+        "HS_mid_in": lenses.HS_mid_in,
+        "HS_out_out": lenses.HS_out_out,
+        "HS_out_in": lenses.HS_out_in,
     }
     optional_fields = (
         ("R_in", lenses.R_in),
         ("R_attn", lenses.R_attn),
+        ("HR_in_out", lenses.HR_in_out),
+        ("HR_in_in", lenses.HR_in_in),
+        ("HR_attn_out", lenses.HR_attn_out),
+        ("HR_attn_in", lenses.HR_attn_in),
         ("gamma_in", lenses.gamma_in),
         ("gamma_mid", lenses.gamma_mid),
         ("basis", lenses.basis),
@@ -237,7 +261,22 @@ def load_rs_lenses(
 ) -> tuple[RSLenses, LensBundleMeta]:
     """Load an :class:`RSLenses` wrapper and its :class:`LensBundleMeta` from a ``.safetensors`` bundle."""
     tensors, meta = load_bundle(path, device=device)
-    required = ("S_mid", "S_out", "R_mid", "R_out", "cov_in", "cov_mid")
+    required = (
+        "S_mid",
+        "S_out",
+        "R_mid",
+        "R_out",
+        "cov_in",
+        "cov_mid",
+        "HR_mid_out",
+        "HR_mid_in",
+        "HR_out_out",
+        "HR_out_in",
+        "HS_mid_out",
+        "HS_mid_in",
+        "HS_out_out",
+        "HS_out_in",
+    )
     missing = [k for k in required if k not in tensors]
     if missing:
         raise ValueError(f"RSLenses bundle missing required tensors: {missing}")
@@ -261,8 +300,20 @@ def load_rs_lenses(
         R_out=tensors["R_out"],
         cov_in=tensors["cov_in"],
         cov_mid=tensors["cov_mid"],
+        HR_mid_out=tensors["HR_mid_out"],
+        HR_mid_in=tensors["HR_mid_in"],
+        HR_out_out=tensors["HR_out_out"],
+        HR_out_in=tensors["HR_out_in"],
+        HS_mid_out=tensors["HS_mid_out"],
+        HS_mid_in=tensors["HS_mid_in"],
+        HS_out_out=tensors["HS_out_out"],
+        HS_out_in=tensors["HS_out_in"],
         R_in=tensors.get("R_in"),
         R_attn=tensors.get("R_attn"),
+        HR_in_out=tensors.get("HR_in_out"),
+        HR_in_in=tensors.get("HR_in_in"),
+        HR_attn_out=tensors.get("HR_attn_out"),
+        HR_attn_in=tensors.get("HR_attn_in"),
         gamma_in=tensors.get("gamma_in"),
         gamma_mid=tensors.get("gamma_mid"),
         basis=tensors.get("basis"),

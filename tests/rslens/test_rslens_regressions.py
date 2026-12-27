@@ -326,13 +326,13 @@ def test_read_metric_matrix_reuses_fp32_metric_pack_without_extra_eigh(monkeypat
         return real_eigh(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(torch.linalg, "eigh", _spy_eigh)
-    G = read_metric_matrix(J, S_fp32, gram)
+    G = read_metric_matrix(J, S_fp32, gram, torch.zeros(d, d))
     assert eigh_calls["n"] == 1
     assert torch.isfinite(G).all()
 
     # Exact reference using L_fp32 directly
     S_fp64, _, _ = from_cov(cov.double(), gamma.double())
-    G_ref = read_metric_matrix(J.double(), S_fp64, gram).float()
+    G_ref = read_metric_matrix(J.double(), S_fp64, gram, torch.zeros(d, d, dtype=torch.float64)).float()
     assert torch.allclose(G, G_ref, atol=1e-4, rtol=1e-4)
 
 
@@ -1051,14 +1051,14 @@ def test_outer_tile_oom_retry_shrinks_k_outer_and_cuda_sizing(monkeypatch: pytes
     fake_cuda = torch.device("cuda", 0)
     monkeypatch.setattr(torch.cuda, "device", _DummyCtx)
 
-    # 80 GB free, d=5120, N=4096, bf16 (2 B), n_bufs=1 -> per_dir=41.94 MB, 0.35*80 GB = 28 GB -> raw_k=667 -> 640 (b_eff=32)
+    # 80 GB avail, d=5120, N=4096, bf16 (2 B), n_bufs=1 -> per_dir=41.94 MB, 0.50*80 GB = 40 GB -> raw_k=953 -> 928 (b_eff=32)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (80 * 10**9, 80 * 10**9))
-    assert transport_mod._outer_tile(5120, 4096, 5120, 1, torch.bfloat16, fake_cuda, 256) == 640
-    # Must NEVER clamp upward above raw_k when raw_k < b_eff (e.g. 20 GiB free, BAR n_bufs=10, d=4096, N=2048 -> raw_k=44, b_eff=32 -> 32; raw_k=20 -> 20)
+    assert transport_mod._outer_tile(5120, 4096, 5120, 1, torch.bfloat16, fake_cuda, 256) == 928
+    # Must NEVER clamp upward above raw_k when raw_k < b_eff (e.g. 20 GiB free, BAR n_bufs=10, d=4096, N=2048 -> raw_k=64 -> 64; 10 GiB -> raw_k=32 -> 32; 5 GiB -> raw_k=16 -> 16)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (20 * 1024**3, 24 * 1024**3))
-    assert transport_mod._outer_tile(4096, 2048, 4096, 10, torch.bfloat16, fake_cuda, 256) == 32
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (10 * 1024**3, 24 * 1024**3))
-    assert transport_mod._outer_tile(4096, 2048, 4096, 10, torch.bfloat16, fake_cuda, 256) == 22
+    assert transport_mod._outer_tile(4096, 2048, 4096, 10, torch.bfloat16, fake_cuda, 256) == 64
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (5 * 1024**3, 24 * 1024**3))
+    assert transport_mod._outer_tile(4096, 2048, 4096, 10, torch.bfloat16, fake_cuda, 256) == 16
     # Single-pass when all directions fit (T=128)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (80 * 10**9, 80 * 10**9))
     assert transport_mod._outer_tile(5120, 128, 5120, 1, torch.bfloat16, fake_cuda, 256) == 5120

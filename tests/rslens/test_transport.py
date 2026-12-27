@@ -526,7 +526,9 @@ def test_basis_vs_n_probes_and_fit_rs_lenses_end_to_end() -> None:
     assert not full.is_probed
     assert full.S_mid.shape == (2, d, d)
     assert full.R_out.shape == (2, d, d)
-    assert full.R_in is not None and full.R_in.shape == (2, d, d)
+    # Non-BAR stores only layer 0 in R_in; layer l >= 1 resolves to R_out[l - 1].
+    assert full.R_in is not None and full.R_in.shape == (1, d, d)
+    assert torch.allclose(full._r_at("in", 1), full.R_out[0], atol=1e-12)
     # R_out[-1] is identity when penultimate_r=False
     assert torch.allclose(full.R_out[-1], torch.eye(d, dtype=DTYPE), atol=1e-12)
 
@@ -546,7 +548,7 @@ def test_basis_vs_n_probes_and_fit_rs_lenses_end_to_end() -> None:
     assert probed.S_mid.shape == (2, d, d)
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
-        _ = probed.polar("mid", 0)
+        _ = probed.polar("mid", 0, torch.randn(16, d, dtype=DTYPE))
     assert any(issubclass(w.category, UserWarning) for w in rec)
 
     # Verify Hutchinson estimator is unbiased in expectation (averaging many independent seeds converges)

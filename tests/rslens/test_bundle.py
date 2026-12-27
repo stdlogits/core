@@ -107,8 +107,20 @@ def test_save_and_load_rs_lenses_roundtrip(tmp_path: Path) -> None:
         R_out=torch.randn(L, d, d),
         cov_in=torch.eye(d).unsqueeze(0).expand(L + 1, d, d).clone(),
         cov_mid=torch.eye(d).unsqueeze(0).expand(L, d, d).clone(),
+        HR_mid_out=torch.zeros(L, d, d),
+        HR_mid_in=torch.zeros(L, d, d),
+        HR_out_out=torch.zeros(L, d, d),
+        HR_out_in=torch.zeros(L, d, d),
+        HS_mid_out=torch.zeros(L, d, d),
+        HS_mid_in=torch.zeros(L, k, k),
+        HS_out_out=torch.zeros(L, d, d),
+        HS_out_in=torch.zeros(L, k, k),
         R_in=torch.randn(L, d, d),
         R_attn=torch.randn(L, d, d),
+        HR_in_out=torch.zeros(L, d, d),
+        HR_in_in=torch.zeros(L, d, d),
+        HR_attn_out=torch.zeros(L, d, d),
+        HR_attn_in=torch.zeros(L, d, d),
         gamma_in=torch.ones(L + 1, d),
         gamma_mid=torch.ones(L, d),
         basis=basis,
@@ -150,8 +162,20 @@ def test_save_rs_lenses_dtype_f32_and_bar_router_weights_roundtrip(tmp_path: Pat
         R_out=torch.randn(L, d, d, dtype=torch.float64),
         cov_in=torch.eye(d, dtype=torch.float64).unsqueeze(0).expand(L + 1, d, d).clone(),
         cov_mid=torch.eye(d, dtype=torch.float64).unsqueeze(0).expand(L, d, d).clone(),
+        HR_mid_out=torch.zeros(L, d, d, dtype=torch.float64),
+        HR_mid_in=torch.zeros(L, d, d, dtype=torch.float64),
+        HR_out_out=torch.zeros(L, d, d, dtype=torch.float64),
+        HR_out_in=torch.zeros(L, d, d, dtype=torch.float64),
+        HS_mid_out=torch.zeros(L, d, d, dtype=torch.float64),
+        HS_mid_in=torch.zeros(L, d, d, dtype=torch.float64),
+        HS_out_out=torch.zeros(L, d, d, dtype=torch.float64),
+        HS_out_in=torch.zeros(L, d, d, dtype=torch.float64),
         R_in=torch.randn(L, d, d, dtype=torch.float64),
         R_attn=torch.randn(L, d, d, dtype=torch.float64),
+        HR_in_out=torch.zeros(L, d, d, dtype=torch.float64),
+        HR_in_in=torch.zeros(L, d, d, dtype=torch.float64),
+        HR_attn_out=torch.zeros(L, d, d, dtype=torch.float64),
+        HR_attn_in=torch.zeros(L, d, d, dtype=torch.float64),
         is_bar=True,
         mean_attn_rw=[None, torch.tensor([0.4, 0.6], dtype=torch.float64)],
         mean_mlp_rw=[torch.tensor([0.3, 0.7], dtype=torch.float64), None],
@@ -175,3 +199,25 @@ def test_save_rs_lenses_dtype_f32_and_bar_router_weights_roundtrip(tmp_path: Pat
     assert restored.mean_attn_rw[1] is not None and restored.mean_attn_rw[1].dtype == torch.float32
     assert len(restored.mean_mlp_rw) == L
     assert restored.mean_mlp_rw[0] is not None and restored.mean_mlp_rw[1] is None
+
+
+def test_bundle_meta_nan_split_half_is_strict_rfc8259_json() -> None:
+    import json
+    import math
+
+    meta = LensBundleMeta(
+        kind="RS",
+        d_model=8,
+        n_layers=2,
+        split_half={"R_mid": [float("nan"), 0.125], "HS_out_out": [float("inf"), float("nan")]},
+    )
+    raw = meta.to_metadata()
+    assert "NaN" not in raw["meta"] and "Infinity" not in raw["meta"]
+    parsed = json.loads(raw["meta"])
+    assert parsed["split_half"]["R_mid"] == [None, 0.125]
+    assert parsed["split_half"]["HS_out_out"] == [None, None]
+    restored = LensBundleMeta.from_metadata(raw)
+    assert math.isnan(restored.split_half["R_mid"][0])
+    assert restored.split_half["R_mid"][1] == pytest.approx(0.125)
+    assert all(math.isnan(x) for x in restored.split_half["HS_out_out"])
+

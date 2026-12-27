@@ -1,8 +1,8 @@
-"""Dual R/S/J/K Jacobian lenses, full-covariance residual metrics, static unit readouts, batched FastICA, hidden-state KL, and safetensors lens bundles."""
+"""Dual R/S Jacobian lenses, canonical streaming U-statistic Hessians, full-covariance residual metrics, static unit readouts, batched FastICA, hidden-state KL, and safetensors lens bundles."""
 
 from __future__ import annotations
 
-from rslens import bundle, ica, kl, metric, transport, units
+from rslens import bundle, hessian, ica, kl, metric, transport, units
 from rslens.bundle import (
     FORMAT_VERSION,
     LensBundleMeta,
@@ -11,6 +11,18 @@ from rslens.bundle import (
     load_rs_lenses,
     save_bundle,
     save_rs_lenses,
+)
+from rslens.hessian import (
+    DEFAULT_MAX_POSITIONS,
+    ConditionSides,
+    HessianAccumulator,
+    HessianSide,
+    KernelBank,
+    condition_lens,
+    condition_trace_floor,
+    doc_hessian,
+    doc_kernel,
+    psd_trace_mean,
 )
 from rslens.ica import (
     PCAWhitening,
@@ -39,12 +51,12 @@ from rslens.kl import (
 )
 from rslens.metric import (
     COV_FLOOR,
-    FLOOR,
     TINY,
     RSLenses,
     Sums,
     cov_norm,
     covector,
+    embed_gram,
     from_cov,
     move_metric,
     polar,
@@ -102,19 +114,31 @@ from rslens.units import (
 __all__ = [
     # submodules
     "bundle",
+    "hessian",
     "ica",
     "kl",
     "metric",
     "transport",
     "units",
+    # hessian
+    "DEFAULT_MAX_POSITIONS",
+    "ConditionSides",
+    "HessianAccumulator",
+    "HessianSide",
+    "KernelBank",
+    "condition_lens",
+    "condition_trace_floor",
+    "doc_hessian",
+    "doc_kernel",
+    "psd_trace_mean",
     # metric
     "COV_FLOOR",
-    "FLOOR",
     "TINY",
     "RSLenses",
     "Sums",
     "cov_norm",
     "covector",
+    "embed_gram",
     "from_cov",
     "move_metric",
     "polar",

@@ -1,4 +1,4 @@
-"""Full-covariance SPD residual metrics, dual R/S lens projections, and split-half accumulators.
+"""Full-covariance SPD residual metrics, zero-tuning dual R/S polar converters, and split-half accumulators.
 
 Every layer reads the residual through an RMSNorm ``y = gamma * x / rms(x)`` (or LayerNorm,
 which centres ``x`` first). Given the full covariance ``Sigma = Cov(x / rms(x))`` at a norm's
@@ -11,12 +11,14 @@ yields the SPD residual metric:
 which is strictly covariant under per-coordinate rescalings ``x -> K x, gamma -> K^{-1} gamma``
 (``S -> K S K``).
 
-For dual lens reads:
-- ``polar_matrix(K)`` computes ``(K K^T + floor * I)^{-1/2}`` normalized to unit mean diagonal
-  (strictly invariant under orthogonal frame rotations ``K -> Q K Q^T``).
-- ``read_metric_matrix(J, S, gram)`` computes ``G = S # Q^{-1} = L (L^T Q L + floor * I)^{-1/2} L^T``
-  where ``L L^T = S`` and ``Q = J^T (W_bar_U^T W_bar_U) J``, floored at ``floor_frac`` of the
-  mean excluding the top mode and normalized to unit median diagonal.
+For cross-handed dual lens reads (zero ``floor_frac`` constants):
+- ``polar_matrix(K, gram, sigma_out)`` computes ``(K Gamma_E K^T + nu_bar_S * I)^{-1/2}``
+  normalized to unit mean diagonal, where ``nu_bar_S = (alpha_E / d) * tr(sigma_out^+)``
+  and ``alpha_E = tr(K Gamma_E K^T) / tr(K K^T)`` (strictly orthogonal-frame equivariant).
+- ``read_metric_matrix(J, S, gram, sigma_in)`` computes ``G = L (L^T Q L + nu_bar_R * I)^{-1/2} L^T``
+  where ``L L^T = S``, ``Q = J^T Gamma_U J``, ``nu_bar_R = (alpha_U / d) * tr((L^T sigma_in L)^+)``,
+  and ``alpha_U = tr(L^T Q L) / tr(L^T J^T J L)`` (strictly coordinate-scale covariant,
+  normalized to unit median diagonal).
 """
 
 from __future__ import annotations
@@ -32,9 +34,10 @@ import torch
 from relp._device import f64_device, no_tf32
 from relp.layers import CovCallback
 
+from rslens.hessian import _safe_to, condition_trace_floor, psd_trace_mean
+
 TINY: float = 1e-12
 COV_FLOOR: float = 1e-4
-FLOOR: float = 0.1
 _W_CACHE_MAX: int = 4
 
 
@@ -48,6 +51,63 @@ def _out_dtype(dtype: torch.dtype, device: torch.device) -> torch.dtype:
     if dtype == torch.float64 and device.type != "mps":
         return torch.float64
     return torch.float32
+
+
+class _SumsAsyncRing:
+    """2-slot pinned host staging ring for non-blocking GPU->CPU accumulation in :class:`Sums`."""
+
+    def __init__(self, dev: torch.device, d: int, dtype: torch.dtype) -> None:
+        self.key = (dev, int(d), dtype)
+        self.dev = dev
+        self.dtype = dtype
+        self.stream = torch.cuda.Stream(device=dev)
+        self.slots: list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, torch.cuda.Event]] = []
+        self.pending: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = []
+        for _ in range(2):
+            pv = torch.empty(d, dtype=dtype, device="cpu", pin_memory=True)
+            pxx = torch.empty(d, d, dtype=dtype, device="cpu", pin_memory=True)
+            self.slots.append((pv, pxx, torch.cuda.Event(), torch.cuda.Event()))
+            self.pending.append(None)
+        self.next_slot = 0
+
+    def drain_slot(self, slot: int, *, accumulate: bool = True) -> None:
+        pend = self.pending[slot]
+        if pend is None:
+            return
+        dst_v, dst_xx, _keep_v, _keep_xx = pend
+        pv, pxx, _ready_ev, done_ev = self.slots[slot]
+        done_ev.synchronize()
+        self.pending[slot] = None
+        if accumulate:
+            dst_v.add_(pv)
+            dst_xx.add_(pxx)
+
+    def flush(self, *, accumulate: bool = True) -> None:
+        for slot in range(len(self.pending)):
+            self.drain_slot(slot, accumulate=accumulate)
+
+    def enqueue(
+        self,
+        v_sum: torch.Tensor,
+        xx: torch.Tensor,
+        dst_v: torch.Tensor,
+        dst_xx: torch.Tensor,
+    ) -> None:
+        slot = self.next_slot
+        self.next_slot = (slot + 1) % len(self.slots)
+        self.drain_slot(slot, accumulate=True)
+        pv, pxx, ready_ev, done_ev = self.slots[slot]
+        sv = v_sum.detach().to(dtype=self.dtype).contiguous()
+        sxx = xx.detach().to(dtype=self.dtype).contiguous()
+        ready_ev.record(torch.cuda.current_stream(self.dev))
+        with torch.cuda.stream(self.stream):
+            self.stream.wait_event(ready_ev)
+            sv.record_stream(self.stream)
+            sxx.record_stream(self.stream)
+            pv.copy_(sv, non_blocking=True)
+            pxx.copy_(sxx, non_blocking=True)
+            done_ev.record(self.stream)
+        self.pending[slot] = (dst_v, dst_xx, sv, sxx)
 
 
 class Sums:
@@ -78,6 +138,13 @@ class Sums:
             "n": torch.zeros(2, device=dev, dtype=torch.float64 if dev.type != "mps" else torch.float32),
         }
         self.n_docs: list[int] = [0, 0]
+        self._async_ring: _SumsAsyncRing | None = None
+
+    def flush(self, *, accumulate: bool = True) -> None:
+        """Drain any pending async GPU->CPU transfers."""
+        ring = getattr(self, "_async_ring", None)
+        if ring is not None:
+            ring.flush(accumulate=accumulate)
 
     def state(
         self,
@@ -91,9 +158,10 @@ class Sums:
         device without an intermediate same-device ``.clone()`` (0 bytes extra GPU VRAM).
         When ``device is None``, returns detached views unless ``clone=True``.
         """
+        self.flush(accumulate=True)
         if device is not None:
             dev = torch.device(device)
-            sums = {k: v.detach().to(device=dev, copy=True) for k, v in self.sums.items()}
+            sums = {k: _safe_to(v.detach(), dev, copy=True) for k, v in self.sums.items()}
         elif clone:
             sums = {k: v.detach().clone() for k, v in self.sums.items()}
         else:
@@ -119,17 +187,20 @@ class Sums:
             elif dev.type == "mps" and v.dtype == torch.float64:
                 self.sums[k] = v.detach().float().to(dev)
             else:
-                self.sums[k] = v.detach().to(dev)
+                self.sums[k] = v.detach().to(device=dev, copy=clone)
         self.n_docs = [int(x) for x in state["n_docs"]]
         self.n_layers = int(self.sums["mid"].shape[1])
         self.d = int(self.sums["mid"].shape[2])
+        self._async_ring = None
         return self
 
     def merge(self, other: Sums) -> Sums:
         """Merge ``other`` into ``self`` in place and return ``self``."""
+        self.flush(accumulate=True)
+        other.flush(accumulate=True)
         for k, v in other.sums.items():
             dst = self.sums[k]
-            dst.add_(v.to(device=dst.device, dtype=dst.dtype))
+            dst.add_(_safe_to(v, dst.device, dst.dtype))
         for h in (0, 1):
             self.n_docs[h] += other.n_docs[h]
         return self
@@ -151,8 +222,20 @@ class Sums:
         if centre:
             v = v - v.mean(dim=-1, keepdim=True)
         v = v * torch.rsqrt(v.pow(2).mean(dim=-1, keepdim=True).clamp_min(TINY))
-        self.sums[point][half, layer].add_(v.sum(dim=0).to(device=dev, dtype=dt))
-        self.sums[point + "_xx"][half, layer].add_((v.T @ v).to(device=dev, dtype=dt))
+        v_sum = v.sum(dim=0)
+        xx = v.T @ v
+        if x.device.type == "cuda" and dev.type == "cpu":
+            key = (x.device, self.d, dt)
+            ring = getattr(self, "_async_ring", None)
+            if ring is None or ring.key != key:
+                if ring is not None:
+                    ring.flush(accumulate=True)
+                ring = _SumsAsyncRing(x.device, self.d, dt)
+                self._async_ring = ring
+            ring.enqueue(v_sum, xx, self.sums[point][half, layer], self.sums[point + "_xx"][half, layer])
+            return
+        self.sums[point][half, layer].add_(_safe_to(v_sum, dev, dt))
+        self.sums[point + "_xx"][half, layer].add_(_safe_to(xx, dev, dt))
 
     def cov_callback(self, half: int) -> CovCallback:
         """Create a :data:`relp.layers.CovCallback` fused into ``relp.linearize`` for one document."""
@@ -175,6 +258,7 @@ class Sums:
         points: Sequence[str] = ("in", "mid"),
     ) -> dict[str, torch.Tensor]:
         """Compute centred residual covariances ``{"in": [L+1, d, d], "mid": [L, d, d]}`` layer by layer in FP64."""
+        self.flush(accumulate=True)
         h_list = list(halves)
         n = float(self.sums["n"][h_list].sum().item())
         out: dict[str, torch.Tensor] = {}
@@ -204,6 +288,7 @@ class Sums:
 
     def split_half(self, point: str) -> list[float]:
         """Per layer, ``||C_even - C_odd||_F / ||C||_F`` computed layer by layer in FP64."""
+        self.flush(accumulate=True)
         n0 = float(self.sums["n"][0].item())
         n1 = float(self.sums["n"][1].item())
         src_m = self.sums[point]
@@ -264,21 +349,29 @@ def from_cov(
         gd = g_abs.clamp_min(floor_g)
         inv_g = 1.0 / gd
         sig_y = gd[:, None] * cov_d * gd[None, :]
+        del cov_d
         sig_y = 0.5 * (sig_y + sig_y.T)
 
     lam, U = torch.linalg.eigh(sig_y)
+    del sig_y
     lam = lam.clamp_min(0.0)
     fl = max(float(floor_frac) * float(lam.mean().item()), TINY)
     lam_f = lam + fl
 
-    S = inv_g[:, None] * ((U * lam_f.sqrt()) @ U.T) * inv_g[None, :]
+    S = (U * lam_f.sqrt()) @ U.T
+    S.mul_(inv_g[:, None]).mul_(inv_g[None, :])
     S = 0.5 * (S + S.T)
-    L = inv_g[:, None] * (U * lam_f.pow(0.25))
-    L_inv = (lam_f.pow(-0.25)[:, None] * U.T) * gd[None, :]
+    S_out = S.to(dtype=out_dt).to(device=ref_dev)
+    del S
 
-    S_out = S.to(device=ref_dev, dtype=out_dt)
-    L_out = L.to(device=ref_dev, dtype=out_dt)
-    L_inv_out = L_inv.to(device=ref_dev, dtype=out_dt)
+    L = inv_g[:, None] * (U * lam_f.pow(0.25))
+    L_out = L.to(dtype=out_dt).to(device=ref_dev)
+    del L
+
+    L_inv = (lam_f.pow(-0.25)[:, None] * U.T) * gd[None, :]
+    del U, lam, lam_f
+    L_inv_out = L_inv.to(dtype=out_dt).to(device=ref_dev)
+    del L_inv
     setattr(S_out, "_metric_pack", (L_out, L_inv_out))
     return S_out, L_out, L_inv_out
 
@@ -311,36 +404,36 @@ def unpack_metric(
 def move_metric(s2: torch.Tensor, device: torch.device | str) -> torch.Tensor:
     """Move a metric tensor ``s2`` and any cached ``(L, L_inv)`` factors to ``device``."""
     dev = torch.device(device)
-    out = s2.to(dev)
+    out = _safe_to(s2, dev)
     pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(s2, "_metric_pack", None)
     if pack is not None:
-        setattr(out, "_metric_pack", (pack[0].to(dev), pack[1].to(dev)))
+        setattr(out, "_metric_pack", (_safe_to(pack[0], dev), _safe_to(pack[1], dev)))
     return out
 
 
 def vector(c: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
     """Map covectors ``[..., d]`` to vectors via ``c @ S``."""
-    return c @ s2.to(device=c.device, dtype=c.dtype)
+    return c @ _safe_to(s2, c.device, c.dtype)
 
 
 def covector(v: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
     """Map vectors ``[..., d]`` to covectors via ``v @ S^{-1}``."""
     _, L_inv = unpack_metric(s2)
-    li = L_inv.to(device=v.device, dtype=v.dtype)
+    li = _safe_to(L_inv, v.device, v.dtype)
     return (v @ li.T) @ li
 
 
 def whiten_cov(c: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
     """Whiten covectors ``[..., d]`` by ``L`` (``L @ L.T == S``)."""
     L, _ = unpack_metric(s2)
-    return c @ L.to(device=c.device, dtype=c.dtype)
+    return c @ _safe_to(L, c.device, c.dtype)
 
 
 def whiten_vec(v: torch.Tensor, s2: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Whiten vectors along ``dim`` by ``L_inv`` (``L_inv.T @ L_inv == S^{-1}``)."""
     d_ax = dim if dim >= 0 else v.dim() + dim
     _, L_inv = unpack_metric(s2)
-    li = L_inv.to(device=v.device, dtype=v.dtype)
+    li = _safe_to(L_inv, v.device, v.dtype)
     if d_ax == v.dim() - 1:
         return v @ li.T
     return (v.transpose(d_ax, -1) @ li.T).transpose(d_ax, -1)
@@ -358,33 +451,62 @@ def vec_norm(v: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
 
 def to_vector(c: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
     """Map covectors ``[..., d]`` to unit vectors via ``read_metric_matrix`` ``G``; zero rows stay zero."""
-    v = c @ G.to(device=c.device, dtype=c.dtype)
+    v = c @ _safe_to(G, c.device, c.dtype)
     return v / v.norm(dim=-1, keepdim=True).clamp_min(1e-30)
 
 
 @torch.no_grad()
 def polar_matrix(
     K: torch.Tensor,
+    gram: torch.Tensor,
+    sigma_out: torch.Tensor,
     *,
-    floor_frac: float = FLOOR,
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
-    """``[d, d]`` polar whitener ``(K K^T + floor * I)^{-1/2}`` normalized to unit mean diagonal.
+    """``[d, d]`` zero-tuning embedding-Gram polar whitener ``(K Gamma_E K^T + nu_bar_S * I)^{-1/2}``.
 
-    Strictly orthogonal-frame invariant (``K -> Q K Q^T`` maps ``P -> Q P Q^T``).
+    ``nu_bar_S = (alpha_E / d) * tr(sigma_out^+)`` with ``alpha_E = tr(K Gamma_E K^T) / tr(K K^T)``,
+    normalized to unit mean diagonal. Strictly orthogonal-frame equivariant
+    (``K -> Q K, sigma_out -> Q sigma_out Q^T`` maps ``P -> Q P Q^T``).
     """
     ref_dev = K.device
     out_dt = _out_dtype(K.dtype, ref_dev)
     work = _eigh_device(ref_dev, device)
+
     kd = K.detach().to(work).double()
-    gram = kd @ kd.T
-    kap, U = torch.linalg.eigh(0.5 * (gram + gram.T))
+    gE = gram.detach().to(work).double()
+    P = (kd @ gE) @ kd.T
+    del gE
+    P = 0.5 * (P + P.T)
+
+    tr_kk = float(kd.pow(2).sum().item())
+    del kd
+    tr_p = float(P.diagonal().sum().item())
+    if tr_kk > 0.0 and tr_p > 0.0 and bool((sigma_out != 0).any().item()):
+        alpha_e = tr_p / tr_kk
+        nu_bar = alpha_e * psd_trace_mean(sigma_out, device=work)
+    else:
+        nu_bar = 0.0
+
+    kap, U = torch.linalg.eigh(P)
+    del P
     kap = kap.clamp_min(0.0)
-    fl = max(float(floor_frac) * float(kap.mean().item()), TINY)
-    M = (U * (kap + fl).rsqrt().unsqueeze(0)) @ U.T
+    max_k = float(kap[-1].item()) if kap.numel() > 0 else 0.0
+    eps = max(1e-30, max_k * TINY)
+    if nu_bar > 0.0:
+        inv_sqrt = (kap + nu_bar).clamp_min(eps).rsqrt()
+    elif max_k > 1e-30:
+        # Moore-Penrose pseudoinverse square root: zero exact nullspace modes rather than 10^6x blowup.
+        inv_sqrt = torch.where(kap > eps, kap.clamp_min(eps).rsqrt(), torch.zeros_like(kap))
+    else:
+        inv_sqrt = torch.ones_like(kap)
+
+    M = (U * inv_sqrt.unsqueeze(0)) @ U.T
+    del U, kap, inv_sqrt
     M = 0.5 * (M + M.T)
-    md = M.diagonal().mean().clamp_min(TINY)
-    return (M / md).to(device=ref_dev, dtype=out_dt)
+    md = M.diagonal().mean().clamp_min(1e-30)
+    M.div_(md)
+    return M.to(dtype=out_dt).to(device=ref_dev)
 
 
 @torch.no_grad()
@@ -433,7 +555,7 @@ def readout_gram(
     mm_dt = torch.float64 if use_f64_mm else torch.float32
     g_w: torch.Tensor | None = None
     if final_norm_weight is not None:
-        g_w = final_norm_weight.detach().to(device=mm_dev, dtype=mm_dt)
+        g_w = _safe_to(final_norm_weight.detach(), mm_dev, mm_dt)
 
     gram = torch.zeros(d, d, dtype=torch.float64, device=acc_dev)
     total = torch.zeros(d, dtype=torch.float64, device=acc_dev)
@@ -457,29 +579,36 @@ def readout_gram(
 
 
 @torch.no_grad()
+def embed_gram(
+    W_E: torch.Tensor,
+    *,
+    kept: torch.Tensor | None = None,
+    chunk: int = 16384,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """``[d, d]`` FP64 centred embedding Gram ``W_bar_E^T W_bar_E`` for :func:`polar_matrix`."""
+    return readout_gram(W_E, kept=kept, final_norm_weight=None, centred=False, chunk=chunk, device=device)
+
+
+@torch.no_grad()
 def read_metric_matrix(
     J: torch.Tensor,
     S_metric: torch.Tensor,
     gram: torch.Tensor,
+    sigma_in: torch.Tensor,
     *,
-    floor_frac: float = FLOOR,
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
-    """``[d, d]`` R-lens read metric ``G = S # Q^{-1} = L (L^T Q L + floor * I)^{-1/2} L^T``.
+    """``[d, d]`` zero-tuning R-lens read metric ``G = L (L^T Q L + nu_bar_R * I)^{-1/2} L^T``.
 
-    ``S_metric`` is the SPD residual metric ``S = D_{|gamma|}^{-1} (D_{|gamma|} Sigma D_{|gamma|})^{1/2} D_{|gamma|}^{-1}``
-    from :func:`from_cov` (so ``L @ L.T == S``, with ``L = Sigma^{1/4}`` when ``gamma = 1``).
-    ``Q = J^T gram J`` is the pulled-back readout Gram; eigenvalues of ``L^T Q L`` are floored at
-    ``floor_frac`` of their mean excluding the top (offset) mode, and ``G`` is normalized to unit
-    median diagonal.
+    ``S_metric`` is the SPD residual metric ``S = L L^T`` from :func:`from_cov`.
+    ``Q = J^T gram J`` is the pulled-back readout Gram, and ``nu_bar_R = (alpha_U / d) * tr((L^T sigma_in L)^+)``
+    with ``alpha_U = tr(L^T Q L) / tr(L^T J^T J L)`` is the strictly coordinate-scale-invariant
+    Hessian trace noise floor. Normalized to unit median diagonal.
     """
     ref_dev = J.device
     out_dt = _out_dtype(J.dtype, ref_dev)
     work = _eigh_device(ref_dev, device)
-
-    Jd = J.detach().to(work).double()
-    gram_d = gram.detach().to(work).double()
-    Q = Jd.T @ gram_d @ Jd
 
     pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(S_metric, "_metric_pack", None)
     if pack is not None:
@@ -487,20 +616,47 @@ def read_metric_matrix(
     else:
         L = unpack_metric(S_metric, device=device)[0].detach().to(work).double()
 
-    Qs = L.T @ Q @ L
-    kap, U = torch.linalg.eigh(0.5 * (Qs + Qs.T))
-    kap = kap.clamp_min(0.0)
-    if kap.numel() > 1:
-        km = float(kap[:-1].mean().item())
-        base_mean = km if km > TINY else float(kap.mean().item())
-    else:
-        base_mean = float(kap.mean().item())
-    fl = max(float(floor_frac) * base_mean, TINY)
+    JL = J.detach().to(work).double() @ L
+    Qs = (JL.T @ gram.detach().to(work).double()) @ JL
+    Qs = 0.5 * (Qs + Qs.T)
 
-    G = L @ ((U * (kap + fl).rsqrt().unsqueeze(0)) @ U.T) @ L.T
+    tr_jj_wh = float(JL.pow(2).sum().item())
+    del JL
+    tr_qs = float(Qs.diagonal().sum().item())
+    if tr_jj_wh > 0.0 and tr_qs > 0.0 and bool((sigma_in != 0).any().item()):
+        alpha_u = tr_qs / tr_jj_wh
+        sig_d = sigma_in.detach().to(work).double()
+        N_wh = (L.T @ sig_d) @ L
+        del sig_d
+        nu_bar = alpha_u * psd_trace_mean(N_wh, device=work)
+        del N_wh
+    else:
+        nu_bar = 0.0
+
+    kap, U = torch.linalg.eigh(Qs)
+    del Qs
+    kap = kap.clamp_min(0.0)
+    max_k = float(kap[-1].item()) if kap.numel() > 0 else 0.0
+    eps = max(1e-30, max_k * TINY)
+    if nu_bar > 0.0:
+        inv_sqrt = (kap + nu_bar).clamp_min(eps).rsqrt()
+    elif max_k > 1e-30:
+        # Moore-Penrose pseudoinverse square root: zero exact nullspace modes (e.g. LayerNorm mean mode).
+        inv_sqrt = torch.where(kap > eps, kap.clamp_min(eps).rsqrt(), torch.zeros_like(kap))
+    else:
+        inv_sqrt = torch.ones_like(kap)
+
+    LU = L @ U
+    del L, U, kap
+    G = (LU * inv_sqrt.unsqueeze(0)) @ LU.T
+    del LU, inv_sqrt
     G = 0.5 * (G + G.T)
-    med = G.diagonal().median().clamp_min(TINY)
-    return (G / med).to(device=ref_dev, dtype=out_dt)
+    diag_g = G.diagonal()
+    med = diag_g.median()
+    if float(med.item()) <= 1e-30:
+        med = diag_g.mean().clamp_min(1e-30)
+    G.div_(med)
+    return G.to(dtype=out_dt).to(device=ref_dev)
 
 
 polar = polar_matrix
@@ -511,20 +667,23 @@ read_metric = read_metric_matrix
 class RSLenses:
     """In-memory dual S-lens (input space) and R-lens (output space) projection wrapper.
 
+    Stores raw lenses (``S_*``, ``R_*``), residual covariances (``cov_*``), and canonical
+    streaming U-statistic Hessians (``HR_*``, ``HS_*``), applying the single zero-tuning
+    canonical readout law at read time:
+
+    - Natural-handed reads (``r_write``, ``s_read``): two-sided ``trace_floor`` Hessian
+      conditioning (``sides="both"``, ``power=0.5``), cached per ``(point, l)``.
+    - Cross-handed reads (``r_read``, ``s_write``): raw lens + vocab-Gram polar converter
+      (``read_metric`` for ``R-in``, ``polar`` for ``S-out``), floored by the Hessian's
+      trace noise energy (zero ``floor_frac`` constants, no double-conditioning).
+
     Canonical site geometry for block ``l`` in ``0 .. L - 1``:
     - ``in[l]``: input to layer ``l``'s mixer (``S_in[0] = I`` or ``basis^T``, ``S_in[l] = S_out[l - 1]``;
       ``R_in[l]`` from ``R_in`` if present else ``R_out[l - 1]`` for ``l > 0``; ``cov_in[l]``, ``gamma_in[l]``).
     - ``mid[l]``: output of layer ``l``'s mixer / input to layer ``l``'s MLP (``S_mid[l]``, ``R_mid[l]``,
       ``cov_mid[l]``, ``gamma_mid[l]``).
     - ``out[l]``: output of layer ``l``'s MLP (``S_out[l]``, ``R_out[l]``, ``cov_in[l + 1]``, ``gamma_in[l + 1]``).
-    - BAR models additionally populate ``R_attn[l]`` (reverse Jacobian from post-mixer cell accumulator)
-      and ``R_in[l]`` (reverse Jacobian from mixer input).
-
-    Sublayer shorthand in projection methods:
-    - ``s_read(l, "attn", ...)`` / ``r_read(l, "attn", ...)`` read at ``in[l]`` (pairing ``R_in[l]`` with ``cov_in[l]``).
-    - ``s_write(l, "attn", ...)`` / ``r_write(l, "attn", ...)`` write at ``mid[l]`` (or BAR ``R_attn[l]``).
-    - ``s_read(l, "mlp", ...)`` / ``r_read(l, "mlp", ...)`` read at ``mid[l]`` (pairing ``R_mid[l]`` with ``cov_mid[l]``).
-    - ``s_write(l, "mlp", ...)`` / ``r_write(l, "mlp", ...)`` write at ``out[l]`` (pairing ``R_out[l]`` with ``cov_in[l + 1]``).
+    - BAR models additionally populate ``R_attn[l]``, ``HR_attn_*[l]``, ``R_in[l]``, and ``HR_in_*[l]``.
     """
 
     S_mid: torch.Tensor
@@ -533,8 +692,20 @@ class RSLenses:
     R_out: torch.Tensor
     cov_in: torch.Tensor
     cov_mid: torch.Tensor
+    HR_mid_out: torch.Tensor
+    HR_mid_in: torch.Tensor
+    HR_out_out: torch.Tensor
+    HR_out_in: torch.Tensor
+    HS_mid_out: torch.Tensor
+    HS_mid_in: torch.Tensor
+    HS_out_out: torch.Tensor
+    HS_out_in: torch.Tensor
     R_in: torch.Tensor | None = None
     R_attn: torch.Tensor | None = None
+    HR_in_out: torch.Tensor | None = None
+    HR_in_in: torch.Tensor | None = None
+    HR_attn_out: torch.Tensor | None = None
+    HR_attn_in: torch.Tensor | None = None
     gamma_in: torch.Tensor | None = None
     gamma_mid: torch.Tensor | None = None
     basis: torch.Tensor | None = None
@@ -549,7 +720,8 @@ class RSLenses:
     mean_readout_rw: torch.Tensor | None = None
 
     _metric_cache: dict[tuple[str, int], torch.Tensor] = field(default_factory=dict, repr=False)
-    _polar_cache: dict[tuple[str, int], torch.Tensor] = field(default_factory=dict, repr=False)
+    _r_cond_cache: dict[tuple[str, int], torch.Tensor] = field(default_factory=dict, repr=False)
+    _s_cond_cache: dict[tuple[str, int], torch.Tensor] = field(default_factory=dict, repr=False)
     _gram_cache: OrderedDict[
         tuple[Any, ...],
         tuple[tuple[weakref.ref[torch.Tensor], ...], torch.Tensor],
@@ -558,6 +730,44 @@ class RSLenses:
         tuple[Any, ...],
         tuple[tuple[weakref.ref[torch.Tensor], ...], dict[tuple[str, int], torch.Tensor]],
     ] = field(default_factory=OrderedDict, repr=False)
+    _polar_cache: OrderedDict[
+        tuple[Any, ...],
+        tuple[tuple[weakref.ref[torch.Tensor], ...], dict[tuple[str, int], torch.Tensor]],
+    ] = field(default_factory=OrderedDict, repr=False)
+    _basis_gram_cache: dict[tuple[Any, ...], torch.Tensor] = field(default_factory=dict, init=False, repr=False)
+    _last_sw: tuple[tuple[Any, ...], tuple[str, int], torch.Tensor | None] | None = field(
+        default=None, init=False, repr=False
+    )
+    _last_rr: tuple[tuple[Any, ...], tuple[str, int], torch.Tensor | None] | None = field(
+        default=None, init=False, repr=False
+    )
+    _last_sr: tuple[tuple[str, int], torch.device, torch.Tensor] | None = field(
+        default=None, init=False, repr=False
+    )
+    _last_rw: tuple[tuple[str, int], torch.device, torch.Tensor] | None = field(
+        default=None, init=False, repr=False
+    )
+
+    def clear_caches(self) -> None:
+        """Drop all cached metrics, conditioned lenses, Grams, polars, and composed readout matrices."""
+        self._metric_cache.clear()
+        self._r_cond_cache.clear()
+        self._s_cond_cache.clear()
+        self._gram_cache.clear()
+        self._read_metric_cache.clear()
+        self._polar_cache.clear()
+        self._basis_gram_cache.clear()
+        self._last_sw = None
+        self._last_rr = None
+        self._last_sr = None
+        self._last_rw = None
+
+    def _check_layer(self, l: int, *, allow_end: bool = False) -> int:
+        li = int(l)
+        hi = self.n_layers if allow_end else (self.n_layers - 1)
+        if li < 0 or li > hi:
+            raise IndexError(f"Layer index {li} out of range [0, {hi}]")
+        return li
 
     @property
     def n_layers(self) -> int:
@@ -614,45 +824,49 @@ class RSLenses:
         )
 
     def _s_at(self, point: str, l: int) -> torch.Tensor:
+        li = self._check_layer(l)
         if point == "in":
-            if l == 0:
+            if li == 0:
                 if self.basis is not None:
-                    return self.basis.T.to(device=self.device, dtype=self.dtype)
+                    return _safe_to(self.basis.T, self.device, self.dtype)
                 return torch.eye(self.d_model, device=self.device, dtype=self.dtype)
-            return self.S_out[l - 1]
+            return self.S_out[li - 1]
         if point == "mid":
-            return self.S_mid[l]
+            return self.S_mid[li]
         if point == "out":
-            return self.S_out[l]
+            return self.S_out[li]
         raise ValueError(f"Unknown S-lens point {point!r}; expected 'in', 'mid', or 'out'")
 
     def _r_at(self, point: str, l: int) -> torch.Tensor:
+        li = self._check_layer(l)
         if point == "in":
-            if self.R_in is not None:
-                return self.R_in[l]
-            if l > 0:
-                return self.R_out[l - 1]
+            if self.R_in is not None and li < int(self.R_in.shape[0]):
+                return self.R_in[li]
+            if li > 0:
+                return self.R_out[li - 1]
             raise ValueError(
                 "R_in is not stored on this RSLenses instance, so layer 0 'in' R-lens is unavailable"
             )
         if point == "attn":
-            return self.R_attn[l] if self.R_attn is not None else self.R_mid[l]
+            return self.R_attn[li] if self.R_attn is not None else self.R_mid[li]
         if point == "mid":
-            return self.R_mid[l]
+            return self.R_mid[li]
         if point == "out":
-            return self.R_out[l]
+            return self.R_out[li]
         raise ValueError(f"Unknown R-lens point {point!r}; expected 'in', 'attn', 'mid', or 'out'")
 
     def _cov_gamma_at(self, point: str, l: int) -> tuple[torch.Tensor, torch.Tensor | None]:
         if point == "in":
-            g = None if self.gamma_in is None else self.gamma_in[l]
-            return self.cov_in[l], g
+            li = self._check_layer(l, allow_end=True)
+            g = None if self.gamma_in is None else self.gamma_in[li]
+            return self.cov_in[li], g
+        li = self._check_layer(l)
         if point == "mid":
-            g = None if self.gamma_mid is None else self.gamma_mid[l]
-            return self.cov_mid[l], g
+            g = None if self.gamma_mid is None else self.gamma_mid[li]
+            return self.cov_mid[li], g
         if point == "out":
-            g = None if self.gamma_in is None else self.gamma_in[l + 1]
-            return self.cov_in[l + 1], g
+            g = None if self.gamma_in is None else self.gamma_in[li + 1]
+            return self.cov_in[li + 1], g
         raise ValueError(f"Unknown covariance point {point!r}; expected 'in', 'mid', or 'out'")
 
     @staticmethod
@@ -687,38 +901,100 @@ class RSLenses:
             return "in"
         raise ValueError(f"Unknown R-write site {site!r}; expected 'attn', 'mlp', 'in', 'mid', or 'out'")
 
-    def s_metric(self, point: str, l: int) -> torch.Tensor:
+    def _hr_at(self, point: str, l: int) -> tuple[torch.Tensor, torch.Tensor]:
+        li = self._check_layer(l)
+        if point == "in":
+            if self.HR_in_out is not None and self.HR_in_in is not None and li < int(self.HR_in_out.shape[0]):
+                return self.HR_in_out[li], self.HR_in_in[li]
+            if li > 0:
+                return self.HR_out_out[li - 1], self.HR_out_in[li - 1]
+            raise ValueError(
+                "HR_in_out/HR_in_in are not stored on this RSLenses instance, so layer 0 'in' R-Hessian is unavailable"
+            )
+        if point == "attn":
+            if self.HR_attn_out is not None and self.HR_attn_in is not None:
+                return self.HR_attn_out[li], self.HR_attn_in[li]
+            return self.HR_mid_out[li], self.HR_mid_in[li]
+        if point == "mid":
+            return self.HR_mid_out[li], self.HR_mid_in[li]
+        if point == "out":
+            return self.HR_out_out[li], self.HR_out_in[li]
+        raise ValueError(f"Unknown R-Hessian point {point!r}; expected 'in', 'attn', 'mid', or 'out'")
+
+    def _hs_at(self, point: str, l: int) -> tuple[torch.Tensor, torch.Tensor]:
+        li = self._check_layer(l)
+        if point == "in":
+            if li == 0:
+                d_out = self.d_model
+                d_in = self.d_in
+                return (
+                    torch.zeros(d_out, d_out, device=self.device, dtype=self.dtype),
+                    torch.zeros(d_in, d_in, device=self.device, dtype=self.dtype),
+                )
+            return self.HS_out_out[li - 1], self.HS_out_in[li - 1]
+        if point == "mid":
+            return self.HS_mid_out[li], self.HS_mid_in[li]
+        if point == "out":
+            return self.HS_out_out[li], self.HS_out_in[li]
+        raise ValueError(f"Unknown S-Hessian point {point!r}; expected 'in', 'mid', or 'out'")
+
+    def _canon_s_key(self, point: str, l: int) -> tuple[str, int]:
+        li = self._check_layer(l)
+        if point == "in" and li > 0:
+            return ("out", li - 1)
+        return (point, li)
+
+    def _canon_r_key(self, point: str, l: int) -> tuple[str, int]:
+        li = self._check_layer(l)
+        if point == "in" and li > 0:
+            has_own_r = self.R_in is not None and li < int(self.R_in.shape[0])
+            has_own_h = self.HR_in_out is not None and li < int(self.HR_in_out.shape[0])
+            if (not has_own_r) and (not has_own_h):
+                return ("out", li - 1)
+        if point == "attn" and self.R_attn is None and self.HR_attn_out is None:
+            return ("mid", li)
+        return (point, li)
+
+    def r_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
+        """Cached two-sided ``trace_floor`` conditioned R-lens ``[d, d]`` at canonical ``(point, l)``."""
+        key = self._canon_r_key(point, l)
+        cached = self._r_cond_cache.get(key)
+        if cached is not None:
+            return cached
+        R = self._r_at(key[0], key[1])
+        so, si = self._hr_at(key[0], key[1])
+        Rc = condition_trace_floor(R, so, si, sides="both", power=0.5, device=device)
+        self._r_cond_cache[key] = Rc
+        return Rc
+
+    def s_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
+        """Cached two-sided ``trace_floor`` conditioned S-lens ``[d, d_in]`` at canonical ``(point, l)``."""
+        key = self._canon_s_key(point, l)
+        cached = self._s_cond_cache.get(key)
+        if cached is not None:
+            return cached
+        S = self._s_at(key[0], key[1])
+        so, si = self._hs_at(key[0], key[1])
+        Sc = condition_trace_floor(S, so, si, sides="both", power=0.5, device=device)
+        self._s_cond_cache[key] = Sc
+        return Sc
+
+    def s_metric(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
         """Cached SPD residual metric ``S`` at canonical point ``('in', 'mid', 'out')`` and layer ``l``."""
-        key = (point, int(l))
+        li = self._check_layer(l, allow_end=(point == "in"))
+        key = ("in", li + 1) if point == "out" else (point, li)
         cached = self._metric_cache.get(key)
         if cached is not None:
             return cached
-        cov, gamma = self._cov_gamma_at(point, l)
-        S, _, _ = from_cov(cov, gamma)
+        cov, gamma = self._cov_gamma_at(key[0], key[1])
+        S, _, _ = from_cov(cov, gamma, device=device)
         self._metric_cache[key] = S
         return S
-
-    def polar(self, point: str, l: int) -> torch.Tensor:
-        """Cached polar whitener ``polar_matrix(S)`` at ``(point, l)``; warns when ``self.is_probed``."""
-        if self.is_probed:
-            warnings.warn(
-                "polar() called on a rank-deficient probed RSLenses (is_probed=True); "
-                "polar whitening is approximate in the unprobed complement.",
-                UserWarning,
-                stacklevel=2,
-            )
-        key = (point, int(l))
-        cached = self._polar_cache.get(key)
-        if cached is not None:
-            return cached
-        P = polar_matrix(self._s_at(point, l))
-        self._polar_cache[key] = P
-        return P
 
     def _make_w_refs(
         self,
         w_key: tuple[Any, ...],
-        W_U: torch.Tensor,
+        W: torch.Tensor,
         kept: torch.Tensor | None,
         fnw: torch.Tensor | None,
     ) -> tuple[weakref.ref[torch.Tensor], ...] | None:
@@ -729,9 +1005,15 @@ class RSLenses:
             if owner is not None:
                 owner._gram_cache.pop(w_key, None)
                 owner._read_metric_cache.pop(w_key, None)
+                owner._polar_cache.pop(w_key, None)
+                owner._basis_gram_cache.pop(w_key, None)
+                if owner._last_sw is not None and owner._last_sw[0] == w_key:
+                    owner._last_sw = None
+                if owner._last_rr is not None and owner._last_rr[0] == w_key:
+                    owner._last_rr = None
 
         refs: list[weakref.ref[torch.Tensor]] = []
-        for t in (W_U, kept, fnw):
+        for t in (W, kept, fnw):
             if t is not None:
                 try:
                     refs.append(weakref.ref(t, _evict))
@@ -742,65 +1024,121 @@ class RSLenses:
     @staticmethod
     def _refs_match(
         refs: tuple[weakref.ref[torch.Tensor], ...],
-        W_U: torch.Tensor,
+        W: torch.Tensor,
         kept: torch.Tensor | None,
         fnw: torch.Tensor | None,
     ) -> bool:
-        expected = tuple(t for t in (W_U, kept, fnw) if t is not None)
+        expected = tuple(t for t in (W, kept, fnw) if t is not None)
         if len(refs) != len(expected):
             return False
         return all(r() is t for r, t in zip(refs, expected, strict=True))
 
     def _gram_for(
         self,
-        W_U: torch.Tensor,
+        W: torch.Tensor,
         kept: torch.Tensor | None,
         final_norm_weight: torch.Tensor | None,
         centred: bool,
+        *,
+        use_default_fnw: bool = True,
     ) -> tuple[tuple[Any, ...], torch.Tensor, torch.Tensor | None]:
-        fnw = self.final_norm_weight if final_norm_weight is None else final_norm_weight
-        w_key = self._w_cache_key(W_U, kept, fnw, centred)
+        fnw = (self.final_norm_weight if final_norm_weight is None else final_norm_weight) if use_default_fnw else None
+        w_key = self._w_cache_key(W, kept, fnw, centred)
         entry = self._gram_cache.get(w_key)
         if entry is not None:
             refs, gram = entry
-            if self._refs_match(refs, W_U, kept, fnw):
+            if self._refs_match(refs, W, kept, fnw):
                 self._gram_cache.move_to_end(w_key)
                 return w_key, gram, fnw
             self._gram_cache.pop(w_key, None)
             self._read_metric_cache.pop(w_key, None)
-        gram = readout_gram(W_U, kept=kept, final_norm_weight=fnw, centred=centred)
-        refs_new = self._make_w_refs(w_key, W_U, kept, fnw)
+            self._polar_cache.pop(w_key, None)
+            self._basis_gram_cache.pop(w_key, None)
+            if self._last_sw is not None and self._last_sw[0] == w_key:
+                self._last_sw = None
+            if self._last_rr is not None and self._last_rr[0] == w_key:
+                self._last_rr = None
+        gram = readout_gram(W, kept=kept, final_norm_weight=fnw, centred=centred)
+        refs_new = self._make_w_refs(w_key, W, kept, fnw)
         if refs_new is not None:
             self._gram_cache[w_key] = (refs_new, gram)
             self._gram_cache.move_to_end(w_key)
             while len(self._gram_cache) > _W_CACHE_MAX:
                 evicted_k, _ = self._gram_cache.popitem(last=False)
                 self._read_metric_cache.pop(evicted_k, None)
+                self._polar_cache.pop(evicted_k, None)
+                self._basis_gram_cache.pop(evicted_k, None)
+                if self._last_sw is not None and self._last_sw[0] == evicted_k:
+                    self._last_sw = None
+                if self._last_rr is not None and self._last_rr[0] == evicted_k:
+                    self._last_rr = None
         return w_key, gram, fnw
 
-    def _read_metric_bucket(
+    def _bucket_for(
         self,
+        cache: OrderedDict[
+            tuple[Any, ...],
+            tuple[tuple[weakref.ref[torch.Tensor], ...], dict[tuple[str, int], torch.Tensor]],
+        ],
         w_key: tuple[Any, ...],
-        W_U: torch.Tensor,
+        W: torch.Tensor,
         kept: torch.Tensor | None,
         fnw: torch.Tensor | None,
     ) -> dict[tuple[str, int], torch.Tensor] | None:
-        entry = self._read_metric_cache.get(w_key)
+        entry = cache.get(w_key)
         if entry is not None:
             refs, bucket = entry
-            if self._refs_match(refs, W_U, kept, fnw):
-                self._read_metric_cache.move_to_end(w_key)
+            if self._refs_match(refs, W, kept, fnw):
+                cache.move_to_end(w_key)
                 return bucket
-            self._read_metric_cache.pop(w_key, None)
-        refs_new = self._make_w_refs(w_key, W_U, kept, fnw)
+            cache.pop(w_key, None)
+        refs_new = self._make_w_refs(w_key, W, kept, fnw)
         if refs_new is None:
             return None
-        bucket = {}
-        self._read_metric_cache[w_key] = (refs_new, bucket)
-        self._read_metric_cache.move_to_end(w_key)
-        while len(self._read_metric_cache) > _W_CACHE_MAX:
-            self._read_metric_cache.popitem(last=False)
+        bucket: dict[tuple[str, int], torch.Tensor] = {}
+        cache[w_key] = (refs_new, bucket)
+        cache.move_to_end(w_key)
+        while len(cache) > _W_CACHE_MAX:
+            cache.popitem(last=False)
         return bucket
+
+    def polar(
+        self,
+        point: str,
+        l: int,
+        W_E: torch.Tensor,
+        *,
+        kept: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Cached zero-tuning embedding-Gram polar whitener ``polar_matrix(S, Gamma_E, HS_out)`` at ``(point, l)``."""
+        if self.is_probed:
+            warnings.warn(
+                "polar() called on a rank-deficient probed RSLenses (is_probed=True); "
+                "polar whitening is approximate in the unprobed complement.",
+                UserWarning,
+                stacklevel=2,
+            )
+        w_key, gram, _ = self._gram_for(W_E, kept, None, False, use_default_fnw=False)
+        bucket = self._bucket_for(self._polar_cache, w_key, W_E, kept, None)
+        site_key = self._canon_s_key(point, l)
+        P = None if bucket is None else bucket.get(site_key)
+        if P is None:
+            S = self._s_at(site_key[0], site_key[1])
+            hs_out, _ = self._hs_at(site_key[0], site_key[1])
+            gram_use = gram
+            if self.basis is not None and int(gram_use.shape[0]) == self.d_model:
+                cached_bg = self._basis_gram_cache.get(w_key)
+                if cached_bg is None:
+                    B = self.basis.detach().to(gram_use.device).to(gram_use.dtype)
+                    cached_bg = (B @ gram_use) @ B.T
+                    cached_bg = 0.5 * (cached_bg + cached_bg.T)
+                    self._basis_gram_cache[w_key] = cached_bg
+                gram_use = cached_bg
+            eigh_dev = W_E.device if W_E.device.type == "cuda" else None
+            P = polar_matrix(S, gram_use, hs_out, device=eigh_dev)
+            if bucket is not None:
+                bucket[site_key] = P
+        return P
 
     def read_metric(
         self,
@@ -812,27 +1150,48 @@ class RSLenses:
         final_norm_weight: torch.Tensor | None = None,
         centred: bool | None = None,
     ) -> torch.Tensor:
-        """Cached ``read_metric_matrix(R, S_metric, gram)`` at canonical ``(point, l)``."""
+        """Cached zero-tuning ``read_metric_matrix(R, S_metric, Gamma_U, HR_in)`` at canonical ``(point, l)``."""
         use_centred = self.final_norm_centred if centred is None else centred
-        w_key, gram, fnw = self._gram_for(W_U, kept, final_norm_weight, use_centred)
-        bucket = self._read_metric_bucket(w_key, W_U, kept, fnw)
-        site_key = (point, int(l))
+        w_key, gram, fnw = self._gram_for(W_U, kept, final_norm_weight, use_centred, use_default_fnw=True)
+        bucket = self._bucket_for(self._read_metric_cache, w_key, W_U, kept, fnw)
+        site_key = self._canon_r_key(point, l)
         G = None if bucket is None else bucket.get(site_key)
         if G is None:
-            R = self._r_at(point, l)
-            S_m = self.s_metric(point, l)
+            R = self._r_at(site_key[0], site_key[1])
+            _, hr_in = self._hr_at(site_key[0], site_key[1])
             eigh_dev = W_U.device if W_U.device.type == "cuda" else None
-            G = read_metric_matrix(R, S_m, gram, device=eigh_dev)
+            metric_pt = "mid" if site_key[0] == "attn" else site_key[0]
+            S_m = self.s_metric(metric_pt, site_key[1], device=eigh_dev)
+            G = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev)
             if bucket is not None:
                 bucket[site_key] = G
         return G
 
+    @staticmethod
+    def _batch_run_dev(W_vocab: torch.Tensor, base_dev: torch.device, n_rows: int) -> torch.device:
+        if W_vocab.device == base_dev:
+            return base_dev
+        if W_vocab.device.type in ("cuda", "mps") and (base_dev.type != "cpu" or n_rows >= 32):
+            return W_vocab.device
+        return base_dev
+
+    @staticmethod
+    def _to_run(t: torch.Tensor, run_dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        eff_dt = torch.float32 if (run_dev.type == "mps" and dtype == torch.float64) else dtype
+        if t.device == run_dev and t.dtype == eff_dt:
+            return t
+        if t.device.type == "mps" and eff_dt == torch.float64:
+            return t.to(run_dev).to(eff_dt)
+        if run_dev.type == "mps" and t.dtype == torch.float64:
+            return t.to(eff_dt).to(run_dev)
+        return t.to(device=run_dev, dtype=eff_dt)
+
     def _apply_embed(self, W_E: torch.Tensor, pull: torch.Tensor) -> torch.Tensor:
         """Project pulled-back S-covector(s) ``[..., d_in]`` against ``W_E`` ``[V, d_in or d_model]``."""
         v = pull
-        if v.shape[-1] != W_E.shape[1] and self.basis is not None and W_E.shape[1] == self.d_model:
-            v = v @ self.basis.to(device=v.device, dtype=v.dtype)
-        return v.to(device=W_E.device, dtype=W_E.dtype) @ W_E.T
+        if self.basis is not None and int(W_E.shape[1]) == self.d_model:
+            v = v @ self._to_run(self.basis, v.device, v.dtype)
+        return self._to_run(v, W_E.device, W_E.dtype) @ W_E.T
 
     def _apply_unembed(
         self,
@@ -845,43 +1204,93 @@ class RSLenses:
         """Project transported R-vector(s) ``[..., d]`` against ``W_U`` ``[V, d]``, applying final norm centring/gain."""
         use_centred = self.final_norm_centred if centred is None else centred
         fnw = self.final_norm_weight if final_norm_weight is None else final_norm_weight
-        v = vec.to(device=W_U.device, dtype=W_U.dtype)
+        v = vec
         if use_centred:
             v = v - v.mean(dim=-1, keepdim=True)
         if fnw is not None:
-            v = v * fnw.to(device=W_U.device, dtype=W_U.dtype)
-        return v @ W_U.T
+            v = v * self._to_run(fnw, v.device, v.dtype)
+        return self._to_run(v, W_U.device, W_U.dtype) @ W_U.T
 
     def s_read_batch(self, l: int, site: str, W_read: torch.Tensor, W_E: torch.Tensor) -> torch.Tensor:
-        """Batched S-lens read projection: ``W_read`` ``[K, d]`` -> ``[K, V]``."""
-        if W_read.shape[0] == 0:
+        """Batched S-lens read projection (``S-in``): ``W_read`` ``[K, d]`` -> ``[K, V]`` via conditioned ``S``."""
+        K = int(W_read.shape[0])
+        if K == 0:
             return W_E.new_empty((0, int(W_E.shape[0])))
         pt = self._resolve_read_point(site)
-        S = self._s_at(pt, l)
-        pull = W_read.to(device=S.device, dtype=S.dtype) @ S
+        site_key = self._canon_s_key(pt, l)
+        eigh_dev = W_E.device if W_E.device.type == "cuda" else None
+        S = self.s_conditioned(site_key[0], site_key[1], device=eigh_dev)
+        run_dev = self._batch_run_dev(W_E, S.device, K)
+        last_sr = self._last_sr
+        if last_sr is not None and last_sr[0] == site_key and last_sr[1] == run_dev:
+            S_r = last_sr[2]
+        else:
+            S_r = self._to_run(S, run_dev, S.dtype)
+            if run_dev != S.device:
+                self._last_sr = (site_key, run_dev, S_r)
+        pull = self._to_run(W_read, run_dev, S_r.dtype) @ S_r
         return self._apply_embed(W_E, pull)
 
     def s_read(self, l: int, site: str, w_read: torch.Tensor, W_E: torch.Tensor) -> torch.Tensor:
-        """S-lens read projection: ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
+        """S-lens read projection (``S-in``): ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
         if w_read.ndim == 1:
             return self.s_read_batch(l, site, w_read.unsqueeze(0), W_E).squeeze(0)
         return self.s_read_batch(l, site, w_read, W_E)
 
-    def s_write_batch(self, l: int, site: str, W_write: torch.Tensor, W_E: torch.Tensor) -> torch.Tensor:
-        """Batched S-lens write projection: ``W_write`` ``[K, d]`` -> ``[K, V]`` via ``polar(S)``."""
-        if W_write.shape[0] == 0:
+    def s_write_batch(
+        self,
+        l: int,
+        site: str,
+        W_write: torch.Tensor,
+        W_E: torch.Tensor,
+        *,
+        kept: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Batched S-lens write/residual projection (``S-out``): ``W_write`` ``[K, d]`` -> ``[K, V]`` via ``polar``."""
+        K = int(W_write.shape[0])
+        if K == 0:
             return W_E.new_empty((0, int(W_E.shape[0])))
         pt = self._resolve_s_write_point(site)
-        S = self._s_at(pt, l)
-        P = self.polar(pt, l)
-        pull = (W_write.to(device=S.device, dtype=S.dtype) @ P.to(device=S.device, dtype=S.dtype).T) @ S
+        site_key = self._canon_s_key(pt, l)
+        w_key = self._w_cache_key(W_E, kept, None, False)
+        S = self._s_at(site_key[0], site_key[1])
+        run_dev = self._batch_run_dev(W_E, S.device, K)
+        last = self._last_sw
+        if last is not None and last[0] == w_key and last[1] == site_key and last[2] is not None:
+            M_r = self._to_run(last[2], run_dev, S.dtype)
+            if M_r.device != last[2].device:
+                self._last_sw = (w_key, site_key, M_r)
+            pull = self._to_run(W_write, run_dev, M_r.dtype) @ M_r
+            return self._apply_embed(W_E, pull)
+        P = self.polar(site_key[0], site_key[1], W_E, kept=kept)
+        S_r = self._to_run(S, run_dev, S.dtype)
+        P_r = self._to_run(P, run_dev, S_r.dtype)
+        W_r = self._to_run(W_write, run_dev, S_r.dtype)
+        repeat_hit = last is not None and last[0] == w_key and last[1] == site_key and K >= 256
+        if K > int(S_r.shape[0]) or repeat_hit:
+            M_r = P_r.T @ S_r
+            pull = W_r @ M_r
+            if w_key in self._gram_cache:
+                self._last_sw = (w_key, site_key, M_r)
+        else:
+            pull = (W_r @ P_r.T) @ S_r
+            if w_key in self._gram_cache:
+                self._last_sw = (w_key, site_key, None)
         return self._apply_embed(W_E, pull)
 
-    def s_write(self, l: int, site: str, w_write: torch.Tensor, W_E: torch.Tensor) -> torch.Tensor:
-        """S-lens write projection: ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
+    def s_write(
+        self,
+        l: int,
+        site: str,
+        w_write: torch.Tensor,
+        W_E: torch.Tensor,
+        *,
+        kept: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """S-lens write/residual projection (``S-out``): ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
         if w_write.ndim == 1:
-            return self.s_write_batch(l, site, w_write.unsqueeze(0), W_E).squeeze(0)
-        return self.s_write_batch(l, site, w_write, W_E)
+            return self.s_write_batch(l, site, w_write.unsqueeze(0), W_E, kept=kept).squeeze(0)
+        return self.s_write_batch(l, site, w_write, W_E, kept=kept)
 
     def r_read_batch(
         self,
@@ -894,13 +1303,40 @@ class RSLenses:
         final_norm_weight: torch.Tensor | None = None,
         centred: bool | None = None,
     ) -> torch.Tensor:
-        """Batched R-lens read projection: ``W_read`` ``[K, d]`` -> ``[K, V]`` via ``read_metric``."""
-        if W_read.shape[0] == 0:
+        """Batched R-lens read projection (``R-in``): ``W_read`` ``[K, d]`` -> ``[K, V]`` via raw ``R`` + ``read_metric``."""
+        K = int(W_read.shape[0])
+        if K == 0:
             return W_U.new_empty((0, int(W_U.shape[0])))
         pt = self._resolve_read_point(site)
-        R = self._r_at(pt, l)
-        G = self.read_metric(pt, l, W_U, kept=kept, final_norm_weight=final_norm_weight, centred=centred)
-        vec = (W_read.to(device=R.device, dtype=R.dtype) @ G.to(device=R.device, dtype=R.dtype).T) @ R.T
+        site_key = self._canon_r_key(pt, l)
+        use_centred = self.final_norm_centred if centred is None else centred
+        fnw = self.final_norm_weight if final_norm_weight is None else final_norm_weight
+        w_key = self._w_cache_key(W_U, kept, fnw, use_centred)
+        R = self._r_at(site_key[0], site_key[1])
+        run_dev = self._batch_run_dev(W_U, R.device, K)
+        last = self._last_rr
+        if last is not None and last[0] == w_key and last[1] == site_key and last[2] is not None:
+            M_r = self._to_run(last[2], run_dev, R.dtype)
+            if M_r.device != last[2].device:
+                self._last_rr = (w_key, site_key, M_r)
+            vec = self._to_run(W_read, run_dev, M_r.dtype) @ M_r
+            return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
+        G = self.read_metric(
+            site_key[0], site_key[1], W_U, kept=kept, final_norm_weight=final_norm_weight, centred=centred
+        )
+        R_r = self._to_run(R, run_dev, R.dtype)
+        G_r = self._to_run(G, run_dev, R_r.dtype)
+        W_r = self._to_run(W_read, run_dev, R_r.dtype)
+        repeat_hit = last is not None and last[0] == w_key and last[1] == site_key and K >= 256
+        if K > int(R_r.shape[1]) or repeat_hit:
+            M_r = G_r.T @ R_r.T
+            vec = W_r @ M_r
+            if w_key in self._gram_cache:
+                self._last_rr = (w_key, site_key, M_r)
+        else:
+            vec = (W_r @ G_r.T) @ R_r.T
+            if w_key in self._gram_cache:
+                self._last_rr = (w_key, site_key, None)
         return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
 
     def r_read(
@@ -914,7 +1350,7 @@ class RSLenses:
         final_norm_weight: torch.Tensor | None = None,
         centred: bool | None = None,
     ) -> torch.Tensor:
-        """R-lens read projection: ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
+        """R-lens read projection (``R-in``): ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
         if w_read.ndim == 1:
             return self.r_read_batch(
                 l, site, w_read.unsqueeze(0), W_U, kept=kept, final_norm_weight=final_norm_weight, centred=centred
@@ -933,12 +1369,23 @@ class RSLenses:
         final_norm_weight: torch.Tensor | None = None,
         centred: bool | None = None,
     ) -> torch.Tensor:
-        """Batched R-lens write projection: ``W_write`` ``[K, d]`` -> ``[K, V]``."""
-        if W_write.shape[0] == 0:
+        """Batched R-lens write/residual projection (``R-out``): ``W_write`` ``[K, d]`` -> ``[K, V]`` via conditioned ``R``."""
+        K = int(W_write.shape[0])
+        if K == 0:
             return W_U.new_empty((0, int(W_U.shape[0])))
         pt = self._resolve_r_write_point(site)
-        R = self._r_at(pt, l)
-        vec = W_write.to(device=R.device, dtype=R.dtype) @ R.T
+        site_key = self._canon_r_key(pt, l)
+        eigh_dev = W_U.device if W_U.device.type == "cuda" else None
+        R = self.r_conditioned(site_key[0], site_key[1], device=eigh_dev)
+        run_dev = self._batch_run_dev(W_U, R.device, K)
+        last_rw = self._last_rw
+        if last_rw is not None and last_rw[0] == site_key and last_rw[1] == run_dev:
+            R_r = last_rw[2]
+        else:
+            R_r = self._to_run(R, run_dev, R.dtype)
+            if run_dev != R.device:
+                self._last_rw = (site_key, run_dev, R_r)
+        vec = self._to_run(W_write, run_dev, R_r.dtype) @ R_r.T
         return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
 
     def r_write(
@@ -951,7 +1398,7 @@ class RSLenses:
         final_norm_weight: torch.Tensor | None = None,
         centred: bool | None = None,
     ) -> torch.Tensor:
-        """R-lens write projection: ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
+        """R-lens write/residual projection (``R-out``): ``[d]`` -> ``[V]`` (or ``[K, d]`` -> ``[K, V]``)."""
         if w_write.ndim == 1:
             return self.r_write_batch(
                 l, site, w_write.unsqueeze(0), W_U, final_norm_weight=final_norm_weight, centred=centred
@@ -967,7 +1414,7 @@ class RSLenses:
         router_q: torch.Tensor,
         W_E: torch.Tensor,
     ) -> torch.Tensor:
-        """Project a BAR router query ``[d]`` (or ``[K, d]``) into input token space via S-lens."""
+        """Project a BAR router query ``[d]`` (or ``[K, d]``) into input token space via conditioned S-lens."""
         if sub == "readout" or l is None or l < 0:
             return self.s_read(self.n_layers - 1, "out", router_q, W_E)
         if sub == "attn":
@@ -990,22 +1437,23 @@ class RSLenses:
         """Project a BAR router query ``[d]`` (or ``[K, d]``) into output logit space via R-lens."""
         if sub == "readout" or l is None or l < 0:
             use_centred = self.final_norm_centred if centred is None else centred
-            w_key, gram, fnw = self._gram_for(W_U, kept, final_norm_weight, use_centred)
-            bucket = self._read_metric_bucket(w_key, W_U, kept, fnw)
+            w_key, gram, fnw = self._gram_for(W_U, kept, final_norm_weight, use_centred, use_default_fnw=True)
+            bucket = self._bucket_for(self._read_metric_cache, w_key, W_U, kept, fnw)
             site_key = ("readout", -1)
             G = None if bucket is None else bucket.get(site_key)
             if G is None:
-                cov = self.cov_in[-1]
-                gamma = None if self.gamma_in is None else self.gamma_in[-1]
-                S_m, _, _ = from_cov(cov, gamma)
-                eye = torch.eye(self.d_model, device=self.device, dtype=self.dtype)
                 eigh_dev = W_U.device if W_U.device.type == "cuda" else None
-                G = read_metric_matrix(eye, S_m, gram, device=eigh_dev)
+                S_m = self.s_metric("in", self.n_layers, device=eigh_dev)
+                eye = torch.eye(self.d_model, device=self.device, dtype=self.dtype)
+                zero_h = torch.zeros(self.d_model, self.d_model, device=self.device, dtype=self.dtype)
+                G = read_metric_matrix(eye, S_m, gram, zero_h, device=eigh_dev)
                 if bucket is not None:
                     bucket[site_key] = G
             is_1d = router_q.ndim == 1
             q2 = router_q.unsqueeze(0) if is_1d else router_q
-            vec = q2.to(device=G.device, dtype=G.dtype) @ G.T
+            run_dev = self._batch_run_dev(W_U, G.device, int(q2.shape[0]))
+            G_r = self._to_run(G, run_dev, G.dtype)
+            vec = self._to_run(q2, run_dev, G_r.dtype) @ G_r.T
             out = self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
             return out.squeeze(0) if is_1d else out
         if sub == "attn":
@@ -1022,54 +1470,58 @@ class RSLenses:
         """Return a copy of this :class:`RSLenses` with all tensors moved to ``device``."""
         dev = torch.device(device)
 
-        def _mv(t: torch.Tensor | None) -> torch.Tensor | None:
-            if t is None:
-                return None
+        def _mv(t: torch.Tensor) -> torch.Tensor:
             if dev.type == "mps" and t.dtype == torch.float64:
                 return t.float().to(dev)
             return t.to(dev)
 
-        s_mid = _mv(self.S_mid)
-        s_out = _mv(self.S_out)
-        r_mid = _mv(self.R_mid)
-        r_out = _mv(self.R_out)
-        cov_in = _mv(self.cov_in)
-        cov_mid = _mv(self.cov_mid)
-        assert s_mid is not None and s_out is not None
-        assert r_mid is not None and r_out is not None
-        assert cov_in is not None and cov_mid is not None
+        def _mv_opt(t: torch.Tensor | None) -> torch.Tensor | None:
+            return None if t is None else _mv(t)
+
         return RSLenses(
-            S_mid=s_mid,
-            S_out=s_out,
-            R_mid=r_mid,
-            R_out=r_out,
-            cov_in=cov_in,
-            cov_mid=cov_mid,
-            R_in=_mv(self.R_in),
-            R_attn=_mv(self.R_attn),
-            gamma_in=_mv(self.gamma_in),
-            gamma_mid=_mv(self.gamma_mid),
-            basis=_mv(self.basis),
-            final_norm_weight=_mv(self.final_norm_weight),
+            S_mid=_mv(self.S_mid),
+            S_out=_mv(self.S_out),
+            R_mid=_mv(self.R_mid),
+            R_out=_mv(self.R_out),
+            cov_in=_mv(self.cov_in),
+            cov_mid=_mv(self.cov_mid),
+            HR_mid_out=_mv(self.HR_mid_out),
+            HR_mid_in=_mv(self.HR_mid_in),
+            HR_out_out=_mv(self.HR_out_out),
+            HR_out_in=_mv(self.HR_out_in),
+            HS_mid_out=_mv(self.HS_mid_out),
+            HS_mid_in=_mv(self.HS_mid_in),
+            HS_out_out=_mv(self.HS_out_out),
+            HS_out_in=_mv(self.HS_out_in),
+            R_in=_mv_opt(self.R_in),
+            R_attn=_mv_opt(self.R_attn),
+            HR_in_out=_mv_opt(self.HR_in_out),
+            HR_in_in=_mv_opt(self.HR_in_in),
+            HR_attn_out=_mv_opt(self.HR_attn_out),
+            HR_attn_in=_mv_opt(self.HR_attn_in),
+            gamma_in=_mv_opt(self.gamma_in),
+            gamma_mid=_mv_opt(self.gamma_mid),
+            basis=_mv_opt(self.basis),
+            final_norm_weight=_mv_opt(self.final_norm_weight),
             final_norm_centred=self.final_norm_centred,
             is_bar=self.is_bar,
             is_probed=self.is_probed,
             r_target_layer=self.r_target_layer,
             split_half={k: list(v) for k, v in self.split_half.items()},
-            mean_attn_rw=[_mv(t) for t in self.mean_attn_rw],
-            mean_mlp_rw=[_mv(t) for t in self.mean_mlp_rw],
-            mean_readout_rw=_mv(self.mean_readout_rw),
+            mean_attn_rw=[_mv_opt(t) for t in self.mean_attn_rw],
+            mean_mlp_rw=[_mv_opt(t) for t in self.mean_mlp_rw],
+            mean_readout_rw=_mv_opt(self.mean_readout_rw),
         )
 
 
 __all__ = [
     "COV_FLOOR",
-    "FLOOR",
     "TINY",
     "RSLenses",
     "Sums",
     "cov_norm",
     "covector",
+    "embed_gram",
     "from_cov",
     "move_metric",
     "polar",
