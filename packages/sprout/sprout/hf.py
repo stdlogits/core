@@ -98,9 +98,9 @@ class SproutConfig(PreTrainedConfig):
         num_key_value_heads: int | None = None,
         head_dim: int = 256,
         linear_num_key_heads: int = 16,
-        linear_num_value_heads: int = 16,
+        linear_num_value_heads: int | None = None,
         linear_key_head_dim: int = 128,
-        linear_value_head_dim: int = 128,
+        linear_value_head_dim: int | None = None,
         linear_conv_kernel_dim: int = 4,
         routing_block_size: int = 4,
         qk_silu: bool = True,
@@ -121,6 +121,8 @@ class SproutConfig(PreTrainedConfig):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
+        if num_attention_heads < 1:
+            raise ValueError(f"num_attention_heads must be >= 1, got {num_attention_heads}")
         self.num_attention_heads = num_attention_heads
         resolved_kv_heads = (
             num_attention_heads if num_key_value_heads is None else num_key_value_heads
@@ -131,11 +133,30 @@ class SproutConfig(PreTrainedConfig):
                 f"num_key_value_heads ({resolved_kv_heads})"
             )
         self.num_key_value_heads = resolved_kv_heads
+        if head_dim < 1:
+            raise ValueError(f"head_dim must be >= 1, got {head_dim}")
         self.head_dim = head_dim
+        if linear_num_key_heads < 1:
+            raise ValueError(f"linear_num_key_heads must be >= 1, got {linear_num_key_heads}")
+        resolved_v_heads = (
+            linear_num_key_heads if linear_num_value_heads is None else linear_num_value_heads
+        )
+        if resolved_v_heads < 1 or resolved_v_heads % linear_num_key_heads != 0:
+            raise ValueError(
+                f"linear_num_value_heads ({resolved_v_heads}) must be a positive multiple of "
+                f"linear_num_key_heads ({linear_num_key_heads})"
+            )
+        if linear_key_head_dim < 1:
+            raise ValueError(f"linear_key_head_dim must be >= 1, got {linear_key_head_dim}")
+        resolved_v_dim = (
+            linear_key_head_dim if linear_value_head_dim is None else linear_value_head_dim
+        )
+        if resolved_v_dim < 1:
+            raise ValueError(f"linear_value_head_dim must be >= 1, got {resolved_v_dim}")
         self.linear_num_key_heads = linear_num_key_heads
-        self.linear_num_value_heads = linear_num_value_heads
+        self.linear_num_value_heads = resolved_v_heads
         self.linear_key_head_dim = linear_key_head_dim
-        self.linear_value_head_dim = linear_value_head_dim
+        self.linear_value_head_dim = resolved_v_dim
         self.linear_conv_kernel_dim = linear_conv_kernel_dim
         if int(routing_block_size) < 1:
             raise ValueError(f"routing_block_size must be >= 1, got {routing_block_size}")
@@ -557,11 +578,6 @@ class SproutGatedDeltaNet(nn.Module):
             q_h = q.transpose(1, 2)
         k_h = k.transpose(1, 2)
         v_h = v.transpose(1, 2)
-
-        rep = self.num_v_heads // self.num_k_heads
-        if rep > 1:
-            q_h = q_h.repeat_interleave(rep, dim=1)
-            k_h = k_h.repeat_interleave(rep, dim=1)
 
         raw_a = self.a_proj(x)
         raw_b = self.b_proj(x)

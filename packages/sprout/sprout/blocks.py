@@ -382,9 +382,11 @@ class BTGAAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.d_model = d_model
+        if n_heads < 1:
+            raise ValueError(f"n_heads must be >= 1, got {n_heads}")
         self.n_heads = n_heads
         self.n_kv_heads = n_heads if n_kv_heads is None else n_kv_heads
-        if self.n_heads % self.n_kv_heads != 0:
+        if self.n_kv_heads < 1 or self.n_heads % self.n_kv_heads != 0:
             raise ValueError(
                 f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
             )
@@ -480,19 +482,26 @@ class BTGAAttention(nn.Module):
                 q_h = q.transpose(1, 2) * (D_h**-0.5)
             k = F.rms_norm(k_act, (D_h,), None, self.eps)
 
-            if self.kv_repeat > 1:
-                k = k.repeat_interleave(self.kv_repeat, dim=2)
-                v = v.repeat_interleave(self.kv_repeat, dim=2)
-
             k_h = k.transpose(1, 2)
             v_h = v.transpose(1, 2).to(w_dt)
-            scores = torch.matmul(q_h, k_h.transpose(-2, -1))
-            attn_out = (
-                torch.matmul(F.softmax(scores, dim=-1), v_h)
-                .transpose(1, 2)
-                .reshape(B, 1, self.q_dim)
-                .to(x.dtype)
-            )
+            if self.kv_repeat > 1:
+                q_g = q_h.view(B, H_kv, self.kv_repeat, 1, D_h)
+                scores = torch.matmul(q_g, k_h.unsqueeze(2).transpose(-2, -1))
+                attn_out = (
+                    torch.matmul(F.softmax(scores, dim=-1), v_h.unsqueeze(2))
+                    .reshape(B, H, 1, D_h)
+                    .transpose(1, 2)
+                    .reshape(B, 1, self.q_dim)
+                    .to(x.dtype)
+                )
+            else:
+                scores = torch.matmul(q_h, k_h.transpose(-2, -1))
+                attn_out = (
+                    torch.matmul(F.softmax(scores, dim=-1), v_h)
+                    .transpose(1, 2)
+                    .reshape(B, 1, self.q_dim)
+                    .to(x.dtype)
+                )
             attn_gate = torch.sigmoid(g_pre.to(w_dt)).to(x.dtype)
             return self.o_proj(attn_gate * attn_out)
 
@@ -536,22 +545,34 @@ class BTGAAttention(nn.Module):
 
             if x.device.type == "mps" and T <= 32:
                 if self.kv_repeat > 1:
-                    k_h = k_h.repeat_interleave(self.kv_repeat, dim=1)
-                    v_h = v_h.repeat_interleave(self.kv_repeat, dim=1)
-                bh = B * H
-                scores = (
-                    torch.bmm(q_h.reshape(bh, T, D_h), k_h.reshape(bh, T, D_h).transpose(-2, -1))
-                    * (D_h**-0.5)
-                )
-                if self.causal:
-                    scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
-                attn_out = (
-                    torch.bmm(F.softmax(scores, dim=-1), v_h.reshape(bh, T, D_h))
-                    .view(B, H, T, D_h)
-                    .transpose(1, 2)
-                    .reshape(B, T, self.q_dim)
-                    .to(x.dtype)
-                )
+                    q_g = q_h.view(B, H_kv, self.kv_repeat, T, D_h)
+                    scores = torch.matmul(
+                        q_g, k_h.unsqueeze(2).transpose(-2, -1)
+                    ) * (D_h**-0.5)
+                    if self.causal:
+                        scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
+                    attn_out = (
+                        torch.matmul(F.softmax(scores, dim=-1), v_h.unsqueeze(2))
+                        .reshape(B, H, T, D_h)
+                        .transpose(1, 2)
+                        .reshape(B, T, self.q_dim)
+                        .to(x.dtype)
+                    )
+                else:
+                    bh = B * H
+                    scores = (
+                        torch.bmm(q_h.reshape(bh, T, D_h), k_h.reshape(bh, T, D_h).transpose(-2, -1))
+                        * (D_h**-0.5)
+                    )
+                    if self.causal:
+                        scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
+                    attn_out = (
+                        torch.bmm(F.softmax(scores, dim=-1), v_h.reshape(bh, T, D_h))
+                        .view(B, H, T, D_h)
+                        .transpose(1, 2)
+                        .reshape(B, T, self.q_dim)
+                        .to(x.dtype)
+                    )
             else:
                 attn_out = (
                     F.scaled_dot_product_attention(
@@ -635,18 +656,24 @@ class BGDNMixer(nn.Module):
     ) -> None:
         super().__init__()
         self.d_model = d_model
+        if n_heads < 1:
+            raise ValueError(f"n_heads must be >= 1, got {n_heads}")
         self.n_heads = n_heads
         if head_dim is None:
             if d_model % n_heads != 0:
                 raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
             head_dim = d_model // n_heads
+        if head_dim < 1:
+            raise ValueError(f"head_dim must be >= 1, got {head_dim}")
         self.head_dim = head_dim
         self.n_v_heads = n_heads if n_v_heads is None else n_v_heads
-        if self.n_v_heads % self.n_heads != 0:
+        if self.n_v_heads < 1 or self.n_v_heads % self.n_heads != 0:
             raise ValueError(
                 f"n_v_heads ({self.n_v_heads}) must be divisible by n_heads ({self.n_heads})"
             )
         self.v_head_dim = self.head_dim if v_head_dim is None else v_head_dim
+        if self.v_head_dim < 1:
+            raise ValueError(f"v_head_dim must be >= 1, got {self.v_head_dim}")
         self.v_repeat = self.n_v_heads // self.n_heads
         self.key_dim = self.n_heads * self.head_dim
         self.value_dim = self.n_v_heads * self.v_head_dim
@@ -822,9 +849,6 @@ class BGDNMixer(nn.Module):
 
         q_h = q_routed_h * (D_k**-0.5)
         k_h = k_f.to(rec_dt).transpose(1, 2)
-        if self.v_repeat > 1:
-            q_h = q_h.repeat_interleave(self.v_repeat, dim=1)
-            k_h = k_h.repeat_interleave(self.v_repeat, dim=1)
 
         output, state = gdn_recurrence(
             q_h.to(q_f_unit.dtype),

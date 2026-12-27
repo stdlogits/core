@@ -311,6 +311,8 @@ def qk_dot_concentration(
     b, _t, h, d_h = qf.shape
     h_kv = kf.shape[2]
     if h_kv != h:
+        if h_kv < 1 or h % h_kv != 0:
+            raise ValueError(f"q heads ({h}) must be divisible by k heads ({h_kv})")
         kf = kf.repeat_interleave(h // h_kv, dim=2)
 
     if b > max_pairs:
@@ -449,6 +451,8 @@ def btga_pair_credits(
     qf = q.to(device=dev, dtype=w_dt).permute(0, 2, 1, 3)  # [B, H, T, D]
     kf = k.to(device=dev, dtype=w_dt).permute(0, 2, 1, 3)  # [B, H_kv, T, D]
     if kf.shape[1] != H:
+        if kf.shape[1] < 1 or H % kf.shape[1] != 0:
+            raise ValueError(f"q heads ({H}) must be divisible by k heads ({kf.shape[1]})")
         kf = kf.repeat_interleave(H // kf.shape[1], dim=1)
     Af = attn_weights.to(device=dev, dtype=w_dt)  # [B, H, T, T]
 
@@ -515,20 +519,33 @@ def unroll_bgdn(
 ) -> UnrolledBGDN:
     """Exact pure-tensor bGDN unrolling via triangular solve ``A = W L^{-1} diag(beta)``.
 
+    Supports native GVA (``H_v % H_k == 0``) where ``q_routed`` and ``k`` have ``H_k`` heads
+    while ``v_act``, ``decay``, ``beta``, and ``g_pre`` have ``H_v`` heads.
+
     Args:
-        q_routed: Routed queries ``[B, H, T, D_k]`` (before ``D_k ** -0.5`` scaling).
-        k: L2-normalized keys ``[B, H, T, D_k]``.
-        v_act: Activated values ``[B, H, T, D_v]``.
-        decay: Log-decay ``[B, H, T]`` (``<= 0``).
-        beta: Update step ``[B, H, T]`` in ``(0, 2)``.
-        g_pre: Optional pre-sigmoid output gate logits ``[B, T, H, D_v]`` or ``[B, T, H * D_v]``.
+        q_routed: Routed queries ``[B, H_k, T, D_k]`` (before ``D_k ** -0.5`` scaling).
+        k: L2-normalized keys ``[B, H_k, T, D_k]``.
+        v_act: Activated values ``[B, H_v, T, D_v]``.
+        decay: Log-decay ``[B, H_v, T]`` (``<= 0``).
+        beta: Update step ``[B, H_v, T]`` in ``(0, 2)``.
+        g_pre: Optional pre-sigmoid output gate logits ``[B, T, H_v, D_v]`` or ``[B, T, H_v * D_v]``.
         output_norm: Optional per-channel output RMSNorm weight ``[D_v]``.
         scale: Query scale factor (defaults to ``D_k ** -0.5``).
         eps: RMSNorm epsilon.
     """
     dev = q_routed.device
     w_dt = work_dtype(q_routed.dtype)
-    B, H, T, D_k = q_routed.shape
+    B, H_k, T, D_k = q_routed.shape
+    if k.shape[1] != H_k:
+        raise ValueError(
+            f"q_routed and k must have the same number of heads, got {H_k} and {k.shape[1]}"
+        )
+    H_v = v_act.shape[1]
+    if H_k < 1 or H_v < 1 or H_v % H_k != 0:
+        raise ValueError(
+            f"For GVA, num_v_heads ({H_v}) must be a positive multiple of num_k_heads ({H_k})"
+        )
+    rep = H_v // H_k
     D_v = v_act.shape[-1]
     sc = (D_k**-0.5) if scale is None else float(scale)
 
@@ -548,6 +565,9 @@ def unroll_bgdn(
 
     kk = torch.matmul(kh, kh.transpose(-1, -2))
     qk = torch.matmul(qr * sc, kh.transpose(-1, -2))
+    if rep > 1:
+        kk = kk.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
+        qk = qk.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
     eye = torch.eye(T, dtype=w_dt, device=dev)
     L_mat = eye + bt[..., None] * (kk * gam * strict.to(w_dt))
     L_inv = solve_triangular_lower_unit(L_mat, eye.expand_as(L_mat))
@@ -557,12 +577,12 @@ def unroll_bgdn(
     A_gdn = torch.matmul(W_mat, M_mat)
     u_pseudo = torch.matmul(M_mat, vh)
 
-    o_raw = torch.matmul(A_gdn, vh).transpose(1, 2)  # [B, T, H, D_v]
+    o_raw = torch.matmul(A_gdn, vh).transpose(1, 2)  # [B, T, H_v, D_v]
     inv_rms_o = torch.rsqrt(o_raw.square().mean(dim=-1, keepdim=True) + eps)
 
     g_pre_4d: torch.Tensor | None = None
     if g_pre is not None:
-        g_pre_4d = g_pre.to(device=dev, dtype=w_dt).reshape(B, T, H, D_v)
+        g_pre_4d = g_pre.to(device=dev, dtype=w_dt).reshape(B, T, H_v, D_v)
     on_w: torch.Tensor | None = (
         None if output_norm is None else output_norm.to(device=dev, dtype=w_dt)
     )
@@ -592,23 +612,32 @@ def bgdn_slot_to_ov_energy(
     scale: float | None = None,
     chunk_size: int = 16,
 ) -> torch.Tensor:
-    """Exact per-QK-slot -> OV-channel transport RMS matrix ``[H, D_k, D_v]``.
+    """Exact per-QK-slot -> OV-channel transport RMS matrix ``[H_v, D_k, D_v]``.
 
-    For each head ``h``, QK slot ``c`` contributes
-    ``(q_routed[t, c] * scale) * sum_{r <= t} gam[t, r] * k[r, c] * u[r, j]``
+    For each value head ``h`` (with key/query head ``h // (H_v // H_k)`` under GVA), QK slot ``c``
+    contributes ``(q_routed[t, c] * scale) * sum_{r <= t} gam[t, r] * k[r, c] * u[r, j]``
     to pre-norm OV channel ``j`` (summing over ``c`` reproduces ``un.o_raw`` identically).
     When ``include_gate_and_norm=True`` and ``un.g_pre`` is present, multiplies by
     ``sigmoid(g_pre) * inv_rms_o * output_norm`` before taking RMS over ``(B, T)``.
     """
-    B, H, T, D_k = un.q_routed.shape
+    B, H_k, T, D_k = un.q_routed.shape
+    H_v = un.u.shape[1]
+    if H_k < 1 or H_v < 1 or H_v % H_k != 0:
+        raise ValueError(
+            f"For GVA, num_v_heads ({H_v}) must be a positive multiple of num_k_heads ({H_k})"
+        )
+    rep = H_v // H_k
     D_v = un.u.shape[-1]
     sc = (D_k**-0.5) if scale is None else float(scale)
     w_dt = work_dtype(un.u.dtype)
 
-    out = torch.zeros((H, D_k, D_v), dtype=w_dt, device=un.u.device)
+    out = torch.zeros((H_v, D_k, D_v), dtype=w_dt, device=un.u.device)
     gam = un.gam.to(w_dt)
     qr = un.q_routed.to(w_dt) * sc
     kh = un.k.to(w_dt)
+    if rep > 1:
+        qr = qr.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
+        kh = kh.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
     uh = un.u.to(w_dt)
 
     g_sc: torch.Tensor | None = None
@@ -616,12 +645,12 @@ def bgdn_slot_to_ov_energy(
         factor = torch.sigmoid(un.g_pre.to(w_dt)) * un.inv_rms_o.to(w_dt)
         if un.output_norm is not None:
             factor = factor * un.output_norm.to(w_dt)
-        g_sc = factor.permute(0, 2, 1, 3)  # [B, H, T, D_v]
+        g_sc = factor.permute(0, 2, 1, 3)  # [B, H_v, T, D_v]
 
     for c0 in range(0, D_k, chunk_size):
         c1 = min(D_k, c0 + chunk_size)
-        ku = (kh[:, :, :, c0:c1, None] * uh[:, :, :, None, :]).reshape(B, H, T, (c1 - c0) * D_v)
-        acc = torch.matmul(gam, ku).reshape(B, H, T, c1 - c0, D_v)
+        ku = (kh[:, :, :, c0:c1, None] * uh[:, :, :, None, :]).reshape(B, H_v, T, (c1 - c0) * D_v)
+        acc = torch.matmul(gam, ku).reshape(B, H_v, T, c1 - c0, D_v)
         contrib = qr[:, :, :, c0:c1, None] * acc
         if g_sc is not None:
             contrib = contrib * g_sc[:, :, :, None, :]

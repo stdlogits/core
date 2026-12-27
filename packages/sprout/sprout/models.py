@@ -44,6 +44,8 @@ class OrganismConfig:
     mlp_dim: int = 16
     gdn_heads: int | None = None
     gdn_head_dim: int | None = None
+    gdn_v_heads: int | None = None
+    gdn_v_head_dim: int | None = None
     gdn_conv_size: int = 4
     n_blocks: int | None = None
     layers_per_block: int | None = None
@@ -70,6 +72,8 @@ class OrganismConfig:
             raise ValueError(f"Unsupported readout: {self.readout!r}")
         if self.input_type == "discrete" and self.vocab_size is None:
             self.vocab_size = self.seq_len
+        if self.n_heads < 1:
+            raise ValueError(f"n_heads must be >= 1, got {self.n_heads}")
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
         if self.btga_head_dim is None and self.d_model % self.n_heads != 0:
@@ -83,7 +87,7 @@ class OrganismConfig:
                 )
         if self.btga_head_dim is not None and self.btga_head_dim < 1:
             raise ValueError(f"btga_head_dim must be >= 1, got {self.btga_head_dim}")
-        if self.n_heads % self.n_kv_heads != 0:
+        if self.n_kv_heads < 1 or self.n_heads % self.n_kv_heads != 0:
             raise ValueError(
                 f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
             )
@@ -173,6 +177,18 @@ class OrganismConfig:
                 )
 
         if self.arch in ("hybrid", "bgdn"):
+            assert self.gdn_heads is not None and self.gdn_head_dim is not None
+            if self.gdn_v_heads is None:
+                self.gdn_v_heads = self.gdn_heads
+            if self.gdn_v_heads < 1 or self.gdn_v_heads % self.gdn_heads != 0:
+                raise ValueError(
+                    f"gdn_v_heads ({self.gdn_v_heads}) must be a positive multiple of "
+                    f"gdn_heads ({self.gdn_heads})"
+                )
+            if self.gdn_v_head_dim is None:
+                self.gdn_v_head_dim = self.gdn_head_dim
+            if self.gdn_v_head_dim < 1:
+                raise ValueError(f"gdn_v_head_dim must be >= 1, got {self.gdn_v_head_dim}")
             if self.gdn_conv_size < 1:
                 raise ValueError(f"gdn_conv_size must be >= 1, got {self.gdn_conv_size}")
             self.pos_embed = False
@@ -274,6 +290,8 @@ class OrganismBlock(nn.Module):
                 d_model=cfg.d_model,
                 n_heads=cfg.gdn_heads or cfg.n_heads,
                 head_dim=cfg.gdn_head_dim,
+                n_v_heads=cfg.gdn_v_heads,
+                v_head_dim=cfg.gdn_v_head_dim,
                 conv_size=cfg.gdn_conv_size,
                 use_bilinear=cfg.use_bilinear,
                 eps=cfg.eps,
