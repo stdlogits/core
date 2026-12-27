@@ -1,24 +1,20 @@
-# sprout-lm
+# sprout-lm (`import sprout`)
 
-Pure-PyTorch reference implementation of Standard Logits' interpretable hybrid Transformer components:
+[![CI](https://github.com/stdlogits/core/actions/workflows/ci.yml/badge.svg)](https://github.com/stdlogits/core/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
-- **Bilinear Triply Gated Attention (bTGA):** SiLU + per-head RMSNorm Q/K, per-head bilinear routing `B_h`, and per-channel sigmoid output gating.
-- **Bilinear Gated DeltaNet (bGDN):** Causal depthwise conv + SiLU + L2-normalized Q/K, negative eigenvalues (`beta = 2 * sigmoid(b)`), per-head `B_h`, exact parallel chunked WY recurrence, sequential reference recurrence, and optional CUDA `fla` dispatch.
-- **Block Attention Residuals (BAR):** Single-head RMS-normalized depth routing (`BlockRouter`).
-- **Organism & Causal LM Models:** Standalone small organisms (`BTGATransformer`, `HybridTransformer`, `BGDNTransformer`) and opt-in Hugging Face integration (`sprout.hf`, `SproutConfig`, `SproutModel`, `SproutForCausalLM`).
-- **Optimizers & Schedule:** `NorMuonH` (exact-shape bucketed Hyperball / free-norm updates with FP32 masters), constant-momentum `NAdam`, and `WSDSchedule`.
-- **Diagnostics:** Haar-uniform orthogonal sampling, unit cleanliness (excess kurtosis / skewness vs. orthogonal rotation), QK dot concentration, bilinear matrix geometry, exact bTGA pair credits, and exact bGDN unrolling.
+Clean-room reference implementation of Standard Logits' interpretable transformer architectures and optimizers: Bilinear Triply Gated Attention (**bTGA**), Bilinear Gated DeltaNet (**bGDN**), Block Attention Residuals (**BAR**), Hugging Face `SproutForCausalLM` (opt-in `sprout.register_auto()`), portable **NorMuonH** + constant-momentum **NAdam** + **WSDSchedule**, and basis-privilege / `B_h` geometry diagnostics (`sprout.diagnostics`).
+
+Part of [`stdlogits/core`](https://github.com/stdlogits/core).
 
 ## Installation
 
 ```bash
-pip install sprout-lm
-# Optional Hugging Face integration:
-pip install 'sprout-lm[hf]'
-# Optional CUDA Flash Linear Attention kernels:
-pip install 'sprout-lm[fla]'
+pip install sprout-lm           # pure PyTorch (blocks, models, gdn_ops, optim, diagnostics)
+pip install "sprout-lm[hf]"     # adds Hugging Face SproutForCausalLM & Hub loader
 ```
 
-## License
+## License & Credits
 
-MIT License. Copyright (c) 2026 a9lim and treetowntree.
+MIT License. Built by **a9lim** and **treetowntree** (Standard Logits).
