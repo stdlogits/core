@@ -8,12 +8,15 @@ as the exact autograd reference for :mod:`relp.layers`.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from relp._device import promote_work_dtype
+from relp.layers.deltanet import _decays, _unit_tril_inv
+from relp.layers.norms import CHUNK
 from relp.rules import HALF_RULE_BETA, RULES, Rules, act_factor, apply_act
 from relp.spec import (
     AttentionSpec,
@@ -24,6 +27,8 @@ from relp.spec import (
     RouterSpec,
     StackSpec,
 )
+
+_DELTA_CHUNK_THRESHOLD: int = 128
 
 
 def _check_rules(rules: Rules) -> None:
@@ -79,9 +84,11 @@ def relp_norm(
     _check_rules(rules)
     if spec is None:
         return x
+    work = promote_work_dtype(x.dtype)
+    w = spec.effective_weight(work)
     if spec.centred:
-        return relp_layer_norm(x, spec.weight, spec.bias, spec.eps, rules=rules)
-    return relp_rms_norm(x, spec.weight, spec.eps, rules=rules)
+        return relp_layer_norm(x, w, spec.bias, spec.eps, rules=rules)
+    return relp_rms_norm(x, w, spec.eps, rules=rules)
 
 
 def relp_act(
@@ -162,13 +169,79 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
     return torch.cat((x[..., :rd] * cos + _rotate_half(x[..., :rd]) * sin, x[..., rd:]), dim=-1)
 
 
+class _LinearWorkFn(torch.autograd.Function):
+    """Differentiable ``F.linear`` in ``work`` precision saving only native-dtype weights (0 fp32 copies)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        b: torch.Tensor | None,
+        work: torch.dtype,
+    ) -> torch.Tensor:
+        x_w = x if x.dtype == work else x.to(work)
+        ctx.work = work
+        ctx.x_dtype = x.dtype
+        ctx.has_bias = b is not None
+        ctx.b_dtype = None if b is None else b.dtype
+        ctx.w_needs_grad = w.requires_grad
+        if w.requires_grad:
+            ctx.save_for_backward(w, x_w)
+        else:
+            ctx.save_for_backward(w)
+        w_w = w if w.dtype == work else w.to(work)
+        b_w = None if b is None else (b if b.dtype == work else b.to(work))
+        return F.linear(x_w, w_w, b_w)
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_out: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None]:
+        work: torch.dtype = ctx.work
+        go = grad_out if grad_out.dtype == work else grad_out.to(work)
+        if ctx.w_needs_grad:
+            w, x_w = ctx.saved_tensors
+        else:
+            (w,) = ctx.saved_tensors
+            x_w = None
+
+        grad_x: torch.Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            w_w = w if w.dtype == work else w.to(work)
+            gx = torch.matmul(go, w_w)
+            grad_x = gx if gx.dtype == ctx.x_dtype else gx.to(ctx.x_dtype)
+
+        grad_w: torch.Tensor | None = None
+        if ctx.needs_input_grad[1]:
+            assert x_w is not None
+            go_2d = go.reshape(-1, go.shape[-1])
+            x_2d = x_w.reshape(-1, x_w.shape[-1])
+            gw = torch.matmul(go_2d.mT, x_2d)
+            grad_w = gw if gw.dtype == w.dtype else gw.to(w.dtype)
+
+        grad_b: torch.Tensor | None = None
+        if ctx.has_bias and ctx.needs_input_grad[2]:
+            reduce_dims = tuple(range(go.ndim - 1))
+            gb = go.sum(dim=reduce_dims) if reduce_dims else go
+            grad_b = gb if gb.dtype == ctx.b_dtype else gb.to(ctx.b_dtype)
+
+        return grad_x, grad_w, grad_b, None
+
+
 def _linear_work(
     x: torch.Tensor,
     w: torch.Tensor,
     b: torch.Tensor | None,
     work: torch.dtype,
 ) -> torch.Tensor:
-    return F.linear(x.to(work), w.to(work), None if b is None else b.to(work))
+    if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad or (b is not None and b.requires_grad)):
+        return cast(torch.Tensor, _LinearWorkFn.apply(x, w, b, work))
+    x_w = x if x.dtype == work else x.to(work)
+    w_w = w if w.dtype == work else w.to(work)
+    b_w = None if b is None else (b if b.dtype == work else b.to(work))
+    return F.linear(x_w, w_w, b_w)
 
 
 def _resolve_rope(
@@ -238,17 +311,28 @@ def relp_attention(
     gate: torch.Tensor | None = None
 
     if spec.wqkv is not None:
+        qkv_cache: dict[int, torch.Tensor] = {}
+
+        def _proj_wqkv(inp: torch.Tensor) -> torch.Tensor:
+            key = id(inp)
+            cached = qkv_cache.get(key)
+            if cached is None:
+                assert spec.wqkv is not None
+                cached = _linear_work(inp, spec.wqkv, spec.bqkv, work)
+                qkv_cache[key] = cached
+            return cached
+
         if spec.wqkv_layout == "chunked":
-            q_all, _, _ = _linear_work(q_in, spec.wqkv, spec.bqkv, work).chunk(3, dim=-1)
-            _, k_all, _ = _linear_work(k_in, spec.wqkv, spec.bqkv, work).chunk(3, dim=-1)
-            _, _, v_all = _linear_work(xb, spec.wqkv, spec.bqkv, work).chunk(3, dim=-1)
+            q_all, _, _ = _proj_wqkv(q_in).chunk(3, dim=-1)
+            _, k_all, _ = _proj_wqkv(k_in).chunk(3, dim=-1)
+            _, _, v_all = _proj_wqkv(xb).chunk(3, dim=-1)
             q = q_all.view(B, T, Hq, hd)
             k = k_all.view(B, T, Hk, hd)
             v = v_all.view(B, T, Hk, hd)
         else:
-            q_all = _linear_work(q_in, spec.wqkv, spec.bqkv, work).view(B, T, Hq, 3, hd)
-            k_all = _linear_work(k_in, spec.wqkv, spec.bqkv, work).view(B, T, Hk, 3, hd)
-            v_all = _linear_work(xb, spec.wqkv, spec.bqkv, work).view(B, T, Hk, 3, hd)
+            q_all = _proj_wqkv(q_in).view(B, T, Hq, 3, hd)
+            k_all = _proj_wqkv(k_in).view(B, T, Hk, 3, hd)
+            v_all = _proj_wqkv(xb).view(B, T, Hk, 3, hd)
             q, k, v = q_all[:, :, :, 0], k_all[:, :, :, 1], v_all[:, :, :, 2]
     else:
         assert spec.wq is not None and spec.wk is not None
@@ -256,7 +340,8 @@ def relp_attention(
             q_raw = _linear_work(q_in, spec.wq, spec.bq, work).view(B, T, Hq, 2 * hd)
             q = q_raw[..., :hd]
             g_in = sxb if rules == "relp" else xb
-            gate = _linear_work(g_in, spec.wq, spec.bq, work).view(B, T, Hq, 2 * hd)[..., hd:].reshape(B, T, Hq * hd)
+            g_raw = q_raw if g_in is q_in else _linear_work(g_in, spec.wq, spec.bq, work).view(B, T, Hq, 2 * hd)
+            gate = g_raw[..., hd:].reshape(B, T, Hq * hd)
         else:
             q = _linear_work(q_in, spec.wq, spec.bq, work).view(B, T, Hq, hd)
             if spec.w_gate is not None:
@@ -264,7 +349,7 @@ def relp_attention(
                 gate = _linear_work(g_in, spec.w_gate, spec.b_gate, work)
         k = _linear_work(k_in, spec.wk, spec.bk, work).view(B, T, Hk, hd)
         if spec.wv is None:
-            v = _linear_work(xb, spec.wk, spec.bk, work).view(B, T, Hk, hd)
+            v = k if k_in is xb else _linear_work(xb, spec.wk, spec.bk, work).view(B, T, Hk, hd)
         else:
             v = _linear_work(xb, spec.wv, spec.bv, work).view(B, T, Hk, hd)
 
@@ -328,12 +413,162 @@ def relp_attention(
 def _causal_depthwise_conv_diff(x: torch.Tensor, conv_w: torch.Tensor) -> torch.Tensor:
     """Differentiable causal depthwise 1D conv on ``x`` ``[B, T, C]`` with ``conv_w`` ``[C, K]``."""
     K = int(conv_w.shape[-1])
-    T = int(x.shape[1])
-    xp = F.pad(x, (0, 0, K - 1, 0))
-    out = conv_w[:, 0] * xp[:, :T]
-    for j in range(1, K):
-        out = out + conv_w[:, j] * xp[:, j : j + T]
-    return out
+    C = int(conv_w.shape[0])
+    return F.conv1d(
+        F.pad(x.transpose(1, 2), (K - 1, 0)),
+        conv_w.unsqueeze(1),
+        groups=C,
+    ).transpose(1, 2)
+
+
+class _ChunkedDeltaRuleFn(torch.autograd.Function):
+    """Exact chunked (C=32) forward/backward Gated DeltaNet recurrence without T-deep graphs or [T, T] matrices."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+    ) -> torch.Tensor:
+        # q, k: [B, Hv, T, dk]; v: [B, Hv, T, dv]; g, beta: [B, Hv, T]
+        B, hv, T, dk = q.shape
+        dv = int(v.shape[-1])
+        BH = B * hv
+        tp = ((T + CHUNK - 1) // CHUNK) * CHUNK
+        n = tp // CHUNK
+        pad_t = tp - T
+
+        qf = F.pad(q.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
+        kf = F.pad(k.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
+        vf = F.pad(v.detach().reshape(BH, T, dv), (0, 0, 0, pad_t))
+        gf = F.pad(g.detach().reshape(BH, T), (0, pad_t))
+        bf = F.pad(beta.detach().reshape(BH, T), (0, pad_t))
+        gc = gf.cumsum(dim=-1)
+
+        dec, qd, kd, cd = _decays(gc)
+        qc = qf.unflatten(1, (n, CHUNK))
+        kc = kf.unflatten(1, (n, CHUNK))
+        vc = vf.unflatten(1, (n, CHUNK))
+        bc = bf.unflatten(1, (n, CHUNK))
+        eye = torch.eye(CHUNK, device=q.device, dtype=q.dtype)
+
+        S = qf.new_zeros((BH, dk, dv))
+        u_chunks: list[torch.Tensor] = []
+        vmc_chunks: list[torch.Tensor] = []
+        o_chunks: list[torch.Tensor] = []
+        for c in range(n):
+            q_c, k_c, v_c, b_c = qc[:, c], kc[:, c], vc[:, c], bc[:, c]
+            d_c = dec[:, c]
+            qd_c, kd_c = qd[:, c, :, None], kd[:, c, :, None]
+            kkd_c = ((k_c @ k_c.mT) * d_c).tril(-1)
+            tinv_c = _unit_tril_inv(eye + b_c[..., None] * kkd_c)
+            qkd_c = (q_c @ k_c.mT) * d_c
+            kh_c = (k_c * qd_c) @ S
+            u_c = tinv_c @ (b_c[..., None] * (v_c - kh_c))
+            vmc_c = v_c - kh_c - kkd_c @ u_c
+            o_c = (q_c * qd_c) @ S + qkd_c @ u_c
+            S = cd[:, c, None, None] * S + (k_c * kd_c).mT @ u_c
+            u_chunks.append(u_c)
+            vmc_chunks.append(vmc_c)
+            o_chunks.append(o_c)
+
+        u_pad = torch.stack(u_chunks, dim=1).flatten(1, 2)
+        vmc_pad = torch.stack(vmc_chunks, dim=1).flatten(1, 2)
+        o_out = torch.stack(o_chunks, dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dv)
+
+        ctx.T = T
+        ctx.B = B
+        ctx.hv = hv
+        ctx.save_for_backward(qf, kf, u_pad, vmc_pad, bf, gc)
+        return o_out
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_out: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        qf, kf, u_pad, vmc_pad, bf, gc = ctx.saved_tensors
+        T: int = ctx.T
+        B: int = ctx.B
+        hv: int = ctx.hv
+        BH, tp, dk = qf.shape
+        dv = int(u_pad.shape[-1])
+        n = tp // CHUNK
+        pad_t = tp - T
+
+        with torch.no_grad():
+            go_pad = F.pad(grad_out.reshape(BH, T, dv), (0, 0, 0, pad_t))
+            dec, qd, kd, cd = _decays(gc)
+            qc = qf.unflatten(1, (n, CHUNK))
+            kc = kf.unflatten(1, (n, CHUNK))
+            uc = u_pad.unflatten(1, (n, CHUNK))
+            vmc_c = vmc_pad.unflatten(1, (n, CHUNK))
+            bc = bf.unflatten(1, (n, CHUNK))
+            goc = go_pad.unflatten(1, (n, CHUNK))
+
+            # Recompute chunk-start states hku transiently without allocating full [BH, n, dk, dv] D_chunk.
+            hku_list = [qf.new_zeros((BH, dk, dv))]
+            for c in range(n - 1):
+                d_c_mat = (kc[:, c] * kd[:, c, :, None]).mT @ uc[:, c]
+                hku_list.append(cd[:, c, None, None] * hku_list[-1] + d_c_mat)
+
+            kkd = ((kc @ kc.mT) * dec).tril(-1)
+            eye = torch.eye(CHUNK, device=qf.device, dtype=qf.dtype)
+            tinv = _unit_tril_inv(eye + bc[..., None] * kkd)
+            qkd = (qc @ kc.mT) * dec
+
+            A = qf.new_zeros((BH, dk, dv))
+            gq_list: list[torch.Tensor | None] = [None] * n
+            gk_list: list[torch.Tensor | None] = [None] * n
+            gv_list: list[torch.Tensor | None] = [None] * n
+            gb_list: list[torch.Tensor | None] = [None] * n
+            gdgc_list: list[torch.Tensor | None] = [None] * n
+
+            for c in reversed(range(n)):
+                q_c, k_c, u_c, b_c = qc[:, c], kc[:, c], uc[:, c], bc[:, c]
+                d_c = dec[:, c]
+                qd_c, kd_c = qd[:, c, :, None], kd[:, c, :, None]
+                go_c = goc[:, c]
+                hku_c = hku_list[c]
+
+                rhs = qkd[:, c].mT @ go_c + (k_c * kd_c) @ A
+                gr = tinv[:, c].mT @ rhs
+                gbl = -b_c[..., None] * gr
+                p = (go_c @ u_c.mT) * d_c
+                pb = (gbl @ u_c.mT) * d_c.tril(-1)
+                gq_c = p @ k_c + (go_c * qd_c) @ hku_c.mT
+                gkh_c = pb @ k_c + (gbl * qd_c) @ hku_c.mT
+                gkt_c = p.mT @ q_c + pb.mT @ k_c + (u_c * kd_c) @ A.mT
+                gk_c = gkh_c + gkt_c
+                gdgc_c = (gq_c * q_c).sum(dim=-1) + ((gkh_c - gkt_c) * k_c).sum(dim=-1)
+                gv_c = b_c[..., None] * gr
+                gb_c = (gr * vmc_c[:, c]).sum(dim=-1)
+
+                gq_list[c] = gq_c
+                gk_list[c] = gk_c
+                gv_list[c] = gv_c
+                gb_list[c] = gb_c
+                gdgc_list[c] = gdgc_c
+
+                A = cd[:, c, None, None] * A + (q_c * qd_c).mT @ go_c + (k_c * qd_c).mT @ gbl
+
+            gq = torch.stack(cast(list[torch.Tensor], gq_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dk)
+            gk = torch.stack(cast(list[torch.Tensor], gk_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dk)
+            gv = torch.stack(cast(list[torch.Tensor], gv_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dv)
+            gb = torch.stack(cast(list[torch.Tensor], gb_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T)
+            gdgc = torch.stack(cast(list[torch.Tensor], gdgc_list), dim=1).flatten(1, 2)[:, :T]
+            gg = gdgc.flip(-1).cumsum(dim=-1).flip(-1).view(B, hv, T)
+
+        return (
+            gq if ctx.needs_input_grad[0] else None,
+            gk if ctx.needs_input_grad[1] else None,
+            gv if ctx.needs_input_grad[2] else None,
+            gg if ctx.needs_input_grad[3] else None,
+            gb if ctx.needs_input_grad[4] else None,
+        )
 
 
 def relp_deltanet(
@@ -353,7 +588,7 @@ def relp_deltanet(
     hk, hv, dk, dv = spec.num_k_heads, spec.num_v_heads, spec.head_k_dim, spec.head_v_dim
     rep = hv // hk
 
-    mixed = F.linear(xb.to(work), spec.w_qkv.to(work))
+    mixed = _linear_work(xb, spec.w_qkv, None, work)
     conv_out = _causal_depthwise_conv_diff(mixed, spec.conv_w.to(work))
     qkv = relp_silu(conv_out, rules=rules)
     q0, k0, v = qkv.split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
@@ -361,11 +596,11 @@ def relp_deltanet(
     k0 = k0.view(B, T, hk, dk)
     v = v.view(B, T, hv, dv)
 
-    ctrl_in = sxb.to(work) if rules == "relp" else xb.to(work)
-    z_in = ctrl_in if spec.gate_act == "sigmoid" else xb.to(work)
-    z = F.linear(z_in, spec.w_z.to(work)).view(B, T, hv, dv)
-    beta = spec.beta_scale * torch.sigmoid(F.linear(ctrl_in, spec.w_b.to(work)))
-    g = -spec.A_log.to(work).exp() * F.softplus(F.linear(ctrl_in, spec.w_a.to(work)) + spec.dt_bias.to(work))
+    ctrl_in = sxb if rules == "relp" else xb
+    z_in = ctrl_in if spec.gate_act == "sigmoid" else xb
+    z = _linear_work(z_in, spec.w_z, None, work).view(B, T, hv, dv)
+    beta = spec.beta_scale * torch.sigmoid(_linear_work(ctrl_in, spec.w_b, None, work))
+    g = -spec.A_log.to(work).exp() * F.softplus(_linear_work(ctrl_in, spec.w_a, None, work) + spec.dt_bias.to(work))
 
     qn = q0 * torch.rsqrt(q0.pow(2).sum(dim=-1, keepdim=True) + spec.eps)
     kn = k0 * torch.rsqrt(k0.pow(2).sum(dim=-1, keepdim=True) + spec.eps)
@@ -374,20 +609,33 @@ def relp_deltanet(
     q_rep = qn.repeat_interleave(rep, dim=2) * (dk**-0.5)
     k_rep = kn.repeat_interleave(rep, dim=2)
 
-    state = q_rep.new_zeros(B, hv, dk, dv)
-    outs: list[torch.Tensor] = []
-    for t in range(T):
-        state = state * g[:, t].exp()[:, :, None, None]
-        k_t, v_t, q_t = k_rep[:, t], v[:, t], q_rep[:, t]
-        res = v_t - torch.einsum("bhkv,bhk->bhv", state, k_t)
-        state = state + torch.einsum("bhk,bhv->bhkv", beta[:, t, :, None] * k_t, res)
-        outs.append(torch.einsum("bhk,bhkv->bhv", q_t, state))
-    o = torch.stack(outs, dim=1)
+    if T > _DELTA_CHUNK_THRESHOLD:
+        o_h = cast(
+            torch.Tensor,
+            _ChunkedDeltaRuleFn.apply(
+                q_rep.transpose(1, 2),
+                k_rep.transpose(1, 2),
+                v.transpose(1, 2),
+                g.transpose(1, 2),
+                beta.transpose(1, 2),
+            ),
+        )
+        o = o_h.transpose(1, 2)
+    else:
+        state = q_rep.new_zeros(B, hv, dk, dv)
+        outs: list[torch.Tensor] = []
+        for t in range(T):
+            state = state * g[:, t].exp()[:, :, None, None]
+            k_t, v_t, q_t = k_rep[:, t], v[:, t], q_rep[:, t]
+            res = v_t - torch.einsum("bhkv,bhk->bhv", state, k_t)
+            state = state + torch.einsum("bhk,bhv->bhkv", beta[:, t, :, None] * k_t, res)
+            outs.append(torch.einsum("bhk,bhkv->bhv", q_t, state))
+        o = torch.stack(outs, dim=1)
 
     o_eps = spec.eps if spec.out_norm is None else spec.out_norm.eps
-    o_w = None if spec.out_norm is None else spec.out_norm.weight
+    o_w = None if spec.out_norm is None else spec.out_norm.effective_weight(work)
     r = torch.rsqrt(o.pow(2).mean(dim=-1, keepdim=True) + o_eps)
-    on = o * r if o_w is None else o_w.to(work) * o * r
+    on = o * r if o_w is None else o_w * o * r
 
     if spec.gate_act == "sigmoid":
         y = on * torch.sigmoid(z)
@@ -395,7 +643,7 @@ def relp_deltanet(
         sz = relp_silu(z, rules=rules)
         y = relp_half(on, sz, beta_a=HALF_RULE_BETA, beta_b=1.0, rules=rules)
 
-    out = F.linear(y.reshape(B, T, -1), spec.w_out.to(work)).to(xb.dtype)
+    out = _linear_work(y.reshape(B, T, -1), spec.w_out, None, work).to(xb.dtype)
     return out[0] if unbatched else out
 
 
@@ -431,31 +679,47 @@ def relp_moe(
     xb = x.unsqueeze(0) if unbatched else x
     sxb = xb if scores_x is None else (scores_x.unsqueeze(0) if scores_x.ndim == 2 else scores_x)
     B, T, D = xb.shape
+    BT = B * T
     work = promote_work_dtype(xb.dtype)
-    xf = xb.reshape(-1, D).to(work)
-    sxf = (sxb if rules == "relp" else xb).reshape(-1, D).to(work)
+    xf = xb.reshape(BT, D).to(work)
+    sxf = (sxb if rules == "relp" else xb).reshape(BT, D).to(work)
 
-    logits = F.linear(sxf, spec.router_w.to(work), None if spec.router_b is None else spec.router_b.to(work))
+    logits = _linear_work(sxf, spec.router_w, spec.router_b, work)
     probs = torch.softmax(logits, dim=-1)
     top_w, top_idx = torch.topk(probs, k=spec.top_k, dim=-1)
     if spec.norm_topk_prob:
         top_w = top_w / top_w.sum(dim=-1, keepdim=True)
 
-    out = xf.new_zeros(xf.shape)
-    gu_all = spec.gate_up_proj.to(work)
-    dn_all = spec.down_proj.to(work)
-    for e in top_idx.unique().tolist():
-        tok, slot = torch.where(top_idx == e)
-        gate, up = F.linear(xf[tok], gu_all[e]).chunk(2, dim=-1)
-        a = relp_act(gate, spec.act_name, rules=rules)
-        h = relp_half(a, up, rules=rules)
-        eo = F.linear(h, dn_all[e])
-        out = out.index_add(0, tok, eo * top_w[tok, slot, None])
+    if BT == 0:
+        out = xf.new_zeros((0, D))
+    else:
+        E = spec.num_experts
+        k = spec.top_k
+        flat_idx = top_idx.reshape(-1)
+        order = torch.argsort(flat_idx, stable=True)
+        inv_order = torch.empty_like(order)
+        inv_order[order] = torch.arange(order.numel(), device=order.device)
+        counts: list[int] = torch.bincount(flat_idx, minlength=E).tolist()
+        x_ord = xf[order // k]
+        w_ord = top_w.reshape(-1)[order]
+        eo_parts: list[torch.Tensor] = []
+        start = 0
+        for e, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            end = start + cnt
+            gate, up = _linear_work(x_ord[start:end], spec.gate_up_proj[e], None, work).chunk(2, dim=-1)
+            a = relp_act(gate, spec.act_name, rules=rules)
+            h = relp_half(a, up, rules=rules)
+            eo = _linear_work(h, spec.down_proj[e], None, work)
+            eo_parts.append(eo * w_ord[start:end, None])
+            start = end
+        out = torch.cat(eo_parts, dim=0)[inv_order].view(BT, k, D).sum(dim=1)
 
     if spec.shared_expert is not None:
         sh = relp_swiglu(xf, spec.shared_expert, rules=rules)
         if spec.shared_expert_gate_w is not None:
-            sh = torch.sigmoid(F.linear(sxf, spec.shared_expert_gate_w.to(work))) * sh
+            sh = torch.sigmoid(_linear_work(sxf, spec.shared_expert_gate_w, None, work)) * sh
         out = out + sh
 
     out_t = out.view(B, T, D).to(xb.dtype)
@@ -559,7 +823,9 @@ def relp_forward_spec(
                 a = relp_attention(x1, at, scores_x=scores_x1, mask=mask, rules=rules)
             if blk_spec.post1 is not None:
                 a = relp_norm(a, blk_spec.post1, rules=rules)
-            if blk_spec.attn_gain != 1.0:
+            if isinstance(blk_spec.attn_gain, torch.Tensor):
+                a = a * blk_spec.attn_gain.to(device=a.device, dtype=a.dtype)
+            elif blk_spec.attn_gain != 1.0:
                 a = a * blk_spec.attn_gain
         else:
             a = torch.zeros_like(h_a)
@@ -591,7 +857,9 @@ def relp_forward_spec(
                 z = relp_swiglu(x2, blk_spec.mlp, rules=rules)
             if blk_spec.post2 is not None:
                 z = relp_norm(z, blk_spec.post2, rules=rules)
-            if blk_spec.mlp_gain != 1.0:
+            if isinstance(blk_spec.mlp_gain, torch.Tensor):
+                z = z * blk_spec.mlp_gain.to(device=z.device, dtype=z.dtype)
+            elif blk_spec.mlp_gain != 1.0:
                 z = z * blk_spec.mlp_gain
         else:
             z = torch.zeros_like(h_mid)
@@ -627,7 +895,9 @@ def relp_forward_spec(
         if spec.unembed_weight is None:
             raise ValueError("StackSpec.unembed_weight is required for return_logits=True")
         hf = relp_norm(h, spec.final_norm, rules=rules)
-        logits = F.linear(hf, spec.unembed_weight.to(work))
+        logits = _linear_work(hf, spec.unembed_weight, None, work)
+        if spec.unembed_scale != 1.0:
+            logits = logits * spec.unembed_scale
         if spec.final_logit_softcap is not None:
             cap = spec.final_logit_softcap
             logits = cap * torch.tanh(logits / cap)

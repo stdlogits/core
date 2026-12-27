@@ -141,7 +141,8 @@ def test_fit_heads_with_split_mask_block_structure() -> None:
     assert kurt.shape == (hd,) and skew.shape == (hd,)
     assert torch.allclose(best_cos(res[0]["patterns"], res[0]["patterns"]), torch.ones(hd, dtype=torch.float64), atol=1e-12)
 
-    # dev alias and unsplit split_mask (all-True / all-False) do not attach split_name
+    # dev alias and unsplit split_mask (all-True / all-False):
+    # split_name="rotary" attaches all-True / all-False flag; other split_names omit it.
     res_all_true = fit_heads(
         X,
         parity,
@@ -149,7 +150,7 @@ def test_fit_heads_with_split_mask_block_structure() -> None:
         split_mask=torch.ones(hd, dtype=torch.bool),
         split_name="rotary",
     )
-    assert all("rotary" not in h_dict for h_dict in res_all_true)
+    assert all(torch.equal(h_dict["rotary"], torch.ones(hd, dtype=torch.bool)) for h_dict in res_all_true)
     res_all_false = fit_heads(
         X,
         parity,
@@ -157,7 +158,15 @@ def test_fit_heads_with_split_mask_block_structure() -> None:
         split_mask=torch.zeros(hd, dtype=torch.bool),
         split_name="rotary",
     )
-    assert all("rotary" not in h_dict for h_dict in res_all_false)
+    assert all(torch.equal(h_dict["rotary"], torch.zeros(hd, dtype=torch.bool)) for h_dict in res_all_false)
+    res_other = fit_heads(
+        X,
+        parity,
+        dev="cpu",
+        split_mask=torch.ones(hd, dtype=torch.bool),
+        split_name="shifted",
+    )
+    assert all("shifted" not in h_dict for h_dict in res_other)
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")

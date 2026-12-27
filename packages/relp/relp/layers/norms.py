@@ -18,8 +18,8 @@ MLP_CHUNK: int = 16
 
 
 class Norm(NamedTuple):
-    """A norm's linear map at valid rows: ``a`` ``[N, d]`` (``w * r`` for LN rule), plus centred
-    input ``x`` and ``r`` when using the true derivative (``rules="standard"``)."""
+    """A norm's linear map at valid rows: ``a`` ``[N, d]`` (or ``[N, 1]`` when weightless; ``w * r``
+    for LN rule), plus centred input ``x`` and ``r`` when using the true derivative (``rules="standard"``)."""
 
     a: torch.Tensor
     x: torch.Tensor | None
@@ -85,7 +85,7 @@ class Attention(NamedTuple):
 class DeltaNet(NamedTuple):
     """Gated DeltaNet / bGDN linear map (supports ``B >= 1``, SiLU/sigmoid gate, ``B_h``, neg-eig)."""
 
-    w_qkv: torch.Tensor
+    w_qkv: torch.Tensor | None
     w_z: torch.Tensor
     w_b: torch.Tensor
     w_a: torch.Tensor
@@ -121,6 +121,7 @@ class DeltaNet(NamedTuple):
     zu: torch.Tensor | None = None
     gate_sigmoid: bool = False
     batch_size: int = 1
+    w_qkv_parts: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 class MoE(NamedTuple):
@@ -184,8 +185,8 @@ class Layer(NamedTuple):
     r_mlp: RouterMap | None = None
     opens: bool = False
     closes: bool = False
-    attn_gain: float = 1.0
-    mlp_gain: float = 1.0
+    attn_gain: float | torch.Tensor = 1.0
+    mlp_gain: float | torch.Tensor = 1.0
     r_readout: RouterMap | None = None
     n_rows: int = 0
     d_model: int = 0
@@ -298,8 +299,9 @@ def _normed_spec(
         xf = xf - xf.mean(dim=-1, keepdim=True)
     r = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + norm.eps)
     y = xf * r
-    if norm.weight is not None:
-        y = y * norm.weight.to(work)
+    w = norm.effective_weight(work)
+    if w is not None:
+        y = y * w
     if norm.bias is not None:
         y = y + norm.bias.to(work)
     return (y if out_dtype is None else y.to(out_dtype)), r
@@ -313,11 +315,12 @@ def _norm_map_spec(
     exact: bool,
     work: torch.dtype,
 ) -> Norm | None:
-    """Build a flattened ``[B*N, d]`` :class:`Norm` map from ``x`` ``[B, T, d]`` and ``r`` ``[B, T, 1]``."""
+    """Build a flattened ``[B*N, d]`` (or ``[B*N, 1]`` when weightless) :class:`Norm` map."""
     if norm is None or r is None:
         return None
     r_v = r[:, S:].reshape(-1, 1).to(work)
-    a = r_v.expand(-1, x.shape[-1]).contiguous() if norm.weight is None else (norm.weight.to(work) * r_v).contiguous()
+    w = norm.effective_weight(work)
+    a = r_v.contiguous() if w is None else (w * r_v).contiguous()
     if not exact:
         return Norm(a=a, x=None, r=None, c=norm.centred)
     xs = x[:, S:].reshape(-1, x.shape[-1]).to(work)
@@ -428,7 +431,7 @@ def _dtype(m: Layer) -> torch.dtype:
     if isinstance(m.mix, Attention):
         return m.mix.wo.dtype
     if isinstance(m.mix, DeltaNet):
-        return m.mix.w_qkv.dtype
+        return m.mix.w_out.dtype
     if isinstance(m.mlp, DenseMLP):
         return m.mlp.wd.dtype
     if isinstance(m.mlp, MoE):
@@ -451,7 +454,7 @@ def _scaled(
 
 
 def _pure_scale(n: Norm | None, rescale: bool) -> bool:
-    return n is not None and n.x is None and not n.c and not rescale
+    return n is not None and n.x is None and not n.c and not rescale and n.a.shape[-1] > 1
 
 
 __all__ = [

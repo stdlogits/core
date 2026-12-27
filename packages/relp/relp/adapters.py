@@ -44,6 +44,8 @@ from relp.spec import (
 _MATCH_RTOL = 3e-2
 _NORM_OFFSET_CACHE: weakref.WeakKeyDictionary[nn.Module, float] = weakref.WeakKeyDictionary()
 _NORM_OFFSET_LOCK = threading.Lock()
+_EMBED_SCALE_CACHE: weakref.WeakKeyDictionary[nn.Module, float] = weakref.WeakKeyDictionary()
+_EMBED_SCALE_LOCK = threading.Lock()
 _META_ZERO_CENTRED = frozenset({
     "GemmaRMSNorm",
     "Gemma2RMSNorm",
@@ -123,7 +125,10 @@ def proj_weight(mod: nn.Module) -> torch.Tensor:
     w = getattr(mod, "weight", None)
     if not isinstance(w, torch.Tensor):
         raise ValueError(f"{type(mod).__name__} exposes no tensor weight")
-    return w.T if _is_conv1d_proj(mod) else w
+    if _is_conv1d_proj(mod):
+        wt = getattr(mod, "_offload_weight_t", None)
+        return wt if isinstance(wt, torch.Tensor) else w.T
+    return w
 
 
 def proj_bias(mod: nn.Module) -> torch.Tensor | None:
@@ -414,7 +419,13 @@ def _zero_weight_offset(
 
 
 def _norm_eps_of(norm: nn.Module) -> float:
-    eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+    eps = getattr(norm, "variance_epsilon", None)
+    if eps is None:
+        eps = getattr(norm, "eps", None)
+    if eps is None:
+        w = getattr(norm, "weight", None)
+        dt = promote_work_dtype(w.dtype) if isinstance(w, torch.Tensor) and w.is_floating_point() else torch.float32
+        return float(torch.finfo(dt).eps)
     return float(eps)
 
 
@@ -495,10 +506,7 @@ def norm_to_spec(norm: nn.Module | torch.Tensor | None, *, default_eps: float = 
     if not isinstance(weight, torch.Tensor):
         return NormSpec(weight=None, eps=eps, centred=False)
     offset = probe_norm_offset(norm)
-    if offset == 0.0:
-        return NormSpec(weight=weight, eps=eps, centred=False)
-    work = promote_work_dtype(weight.dtype)
-    return NormSpec(weight=weight.detach().to(work) + offset, eps=eps, centred=False)
+    return NormSpec(weight=weight, eps=eps, centred=False, offset=offset)
 
 
 # ------------------------------------------------------------------ activation & component adapters
@@ -550,36 +558,69 @@ def _router_to_spec(router: Any) -> RouterSpec | None:
     return RouterSpec(query=q, bias=b, eps=float(getattr(router, "eps", 1e-6)))
 
 
+def _read_scale_attr(obj: Any, *names: str) -> float | None:
+    for name in names:
+        raw = getattr(obj, name, None)
+        if isinstance(raw, torch.Tensor):
+            if raw.numel() == 1 and raw.device.type != "meta":
+                return float(raw.detach().reshape(()).item())
+        elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+    return None
+
+
 def _probe_embed_scale(emb: nn.Module | None, stack: nn.Module) -> float:
     if emb is None:
         return 1.0
     if embed_norm(stack) is not None:
-        cfg = getattr(stack, "config", None)
+        cfg = getattr(stack, "config", None) or getattr(stack, "cfg", None)
         if cfg is not None and hasattr(cfg, "embed_scale"):
             return float(getattr(cfg, "embed_scale"))
     if type(emb) is nn.Embedding:
         return 1.0
+
+    with _EMBED_SCALE_LOCK:
+        cached = _EMBED_SCALE_CACHE.get(emb)
+    if cached is not None:
+        return cached
+
+    attr_scale = _read_scale_attr(emb, "embed_scale", "scalar_embed_scale")
+    if attr_scale is not None:
+        with _EMBED_SCALE_LOCK:
+            _EMBED_SCALE_CACHE[emb] = attr_scale
+        return attr_scale
+
     w = getattr(emb, "weight", None)
     if not isinstance(w, torch.Tensor) or w.device.type == "meta" or w.ndim != 2 or w.shape[0] == 0:
-        scale_attr = getattr(emb, "embed_scale", None)
-        return float(scale_attr) if isinstance(scale_attr, (int, float)) else 1.0
-    # Find a non-zero row to measure the embedding module's scalar multiplier.
-    norms = w.detach().float().pow(2).sum(dim=-1)
-    idx = int(norms.argmax().item())
-    if float(norms[idx].item()) == 0.0:
-        scale_attr = getattr(emb, "embed_scale", None)
-        return float(scale_attr) if isinstance(scale_attr, (int, float)) else 1.0
-    try:
-        work = promote_work_dtype(w.dtype)
-        with torch.no_grad():
-            y = cast(torch.Tensor, emb.forward(torch.tensor([idx], device=w.device))).to(work)[0]
-        w0 = w.detach().to(work)[idx]
-        ratio = float(((y * w0).sum() / (w0 * w0).sum()).item())
-        if math.isfinite(ratio) and abs(ratio - 1.0) > 1e-4:
-            return ratio
-    except Exception:
-        pass
-    return 1.0
+        return 1.0
+
+    # Scan rows in small chunks of 64 so we exit on chunk 0 (~1 MB) and never materialize [V, d] in fp32.
+    n_rows = int(w.shape[0])
+    idx: int | None = None
+    for start in range(0, n_rows, 64):
+        chunk = w[start : start + 64].detach().float()
+        norms = chunk.pow(2).sum(dim=-1)
+        local_idx = int(norms.argmax().item())
+        if float(norms[local_idx].item()) > 0.0:
+            idx = start + local_idx
+            break
+
+    result = 1.0
+    if idx is not None:
+        try:
+            work = promote_work_dtype(w.dtype)
+            with torch.no_grad():
+                y = cast(torch.Tensor, emb.forward(torch.tensor([idx], device=w.device))).to(work)[0]
+            w0 = w.detach().to(work)[idx]
+            ratio = float(((y * w0).sum() / (w0 * w0).sum()).item())
+            if math.isfinite(ratio) and abs(ratio - 1.0) > 1e-4:
+                result = ratio
+        except Exception:
+            pass
+
+    with _EMBED_SCALE_LOCK:
+        _EMBED_SCALE_CACHE[emb] = result
+    return result
 
 
 def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
@@ -592,7 +633,7 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
         w_out = proj_weight(cast(nn.Module, la.out_proj))
         out_norm_mod = getattr(la, "norm", None)
         beta_scale = 2.0 if getattr(la, "allow_neg_eigval", False) else 1.0
-    else:
+    elif hasattr(la, "q_proj"):
         qw = proj_weight(cast(nn.Module, la.q_proj))
         kw = proj_weight(cast(nn.Module, la.k_proj))
         vw = proj_weight(cast(nn.Module, la.v_proj))
@@ -603,10 +644,21 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
         w_out = proj_weight(cast(nn.Module, la.o_proj))
         out_norm_mod = getattr(la, "o_norm", getattr(la, "output_norm", None))
         beta_scale = 2.0 if getattr(la, "allow_neg_eigval", hasattr(la, "output_norm")) else 1.0
+    else:
+        raise ValueError(
+            f"{type(la).__name__}: fused DeltaNet projections (e.g. Qwen3-Next) are not supported"
+        )
 
     if hasattr(la, "conv1d"):
-        conv_w = cast(torch.Tensor, cast(nn.Module, la.conv1d).weight).squeeze(1)
+        conv_mod = cast(nn.Module, la.conv1d)
+        if getattr(conv_mod, "bias", None) is not None:
+            raise ValueError(f"{type(la).__name__}: DeltaNet conv1d bias is not supported")
+        conv_w = cast(torch.Tensor, conv_mod.weight).squeeze(1)
     elif hasattr(la, "q_conv"):
+        for cname in ("q_conv", "k_conv", "v_conv"):
+            cm = cast(nn.Module, getattr(la, cname))
+            if getattr(cm, "bias", None) is not None:
+                raise ValueError(f"{type(la).__name__}: DeltaNet {cname} bias is not supported")
         qc = cast(torch.Tensor, cast(nn.Module, la.q_conv).weight)
         kc = cast(torch.Tensor, cast(nn.Module, la.k_conv).weight)
         vc = cast(torch.Tensor, cast(nn.Module, la.v_conv).weight)
@@ -710,10 +762,11 @@ def attention_to_spec(
         sw_raw = getattr(config, "sliding_window", None) if config is not None else None
     sliding_window = None if sw_raw is None else int(sw_raw)
 
-    softcap_raw = getattr(at, "attn_logit_softcapping", None)
-    if softcap_raw is None and config is not None:
-        softcap_raw = getattr(config, "attn_logit_softcapping", None)
-    logit_softcap = None if softcap_raw is None else float(softcap_raw)
+    if hasattr(at, "attn_logit_softcapping"):
+        softcap_raw = getattr(at, "attn_logit_softcapping")
+    else:
+        softcap_raw = getattr(config, "attn_logit_softcapping", None) if config is not None else None
+    logit_softcap = None if (softcap_raw is None or float(softcap_raw) == 0.0) else float(softcap_raw)
 
     pos_bias_raw = getattr(at, "pos_bias", None)
     pos_bias = pos_bias_raw if isinstance(pos_bias_raw, torch.Tensor) else None
@@ -806,23 +859,31 @@ def mlp_to_spec(mlp: nn.Module) -> DenseMLPSpec | MoESpec:
     return _dense_mlp_to_spec(mlp)
 
 
-def _make_rotary_fn(rot: nn.Module | None, layer_type: str | None) -> RotaryFn | None:
+def _make_rotary_fn(
+    rot: nn.Module | None,
+    layer_type: str | None,
+    *,
+    by_type: bool | None = None,
+) -> RotaryFn | None:
     if rot is None:
         return None
-    by_type = "layer_type" in inspect.signature(rot.forward).parameters
+    if by_type is None:
+        by_type = "layer_type" in inspect.signature(rot.forward).parameters
     if by_type:
         def _fn_typed(x: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             c, s = rot(x, pos, layer_type)
             return cast(torch.Tensor, c), cast(torch.Tensor, s)
+        setattr(_fn_typed, "_rope_cache_key", (id(rot), layer_type))
         return _fn_typed
 
     def _fn(x: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         c, s = rot(x, pos)
         return cast(torch.Tensor, c), cast(torch.Tensor, s)
+    setattr(_fn, "_rope_cache_key", (id(rot), None))
     return _fn
 
 
-def _scalar_float(val: Any) -> float | None:
+def _scalar_val(val: Any) -> float | torch.Tensor | None:
     if val is None:
         return None
     if callable(val):
@@ -830,24 +891,46 @@ def _scalar_float(val: Any) -> float | None:
     if isinstance(val, torch.Tensor):
         if val.is_meta:
             return 1.0
-        return float(val.detach().reshape(()).item())
-    if isinstance(val, (int, float)):
+        return val.detach().reshape(())
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
     return None
 
 
-def _branch_gain(layer: nn.Module, kind: str) -> float:
-    """Resolve branch gain for ``kind`` (``'attn'`` or ``'mlp'``) on BAR and non-BAR blocks."""
-    explicit = _scalar_float(getattr(layer, f"{kind}_gain", None))
+def _branch_gain(layer: nn.Module, kind: str) -> float | torch.Tensor:
+    """Resolve branch gain for ``kind`` (``'attn'`` or ``'mlp'``) on BAR and non-BAR blocks.
+
+    Returns Python ``1.0`` sentinel when constant 1.0, or a detached 0-D ``torch.Tensor``
+    without calling ``.item()`` (avoiding per-layer CUDA syncs).
+    """
+    explicit = _scalar_val(getattr(layer, f"{kind}_gain", None))
     if explicit is not None:
         return explicit
-    scale_val = _scalar_float(getattr(layer, f"{kind}_scale", None))
-    branch_val = _scalar_float(getattr(layer, "branch_scale", None))
+    scale_val = _scalar_val(getattr(layer, f"{kind}_scale", None))
+    branch_val = _scalar_val(getattr(layer, "branch_scale", None))
     if scale_val is not None or branch_val is not None:
         if kind == "mlp" and getattr(layer, "mlp", None) is None:
             return 1.0
+        if isinstance(scale_val, torch.Tensor) or isinstance(branch_val, torch.Tensor):
+            s: float | torch.Tensor = 1.0 if scale_val is None else scale_val
+            b: float | torch.Tensor = 1.0 if branch_val is None else branch_val
+            prod = b * s
+            return prod.detach().reshape(()) if isinstance(prod, torch.Tensor) else float(prod)
         return (1.0 if branch_val is None else branch_val) * (1.0 if scale_val is None else scale_val)
     return 1.0
+
+
+def _check_unsupported_config(cfg: Any) -> None:
+    if cfg is None:
+        return
+    for name, ok in (
+        ("num_kv_shared_layers", 0),
+        ("hidden_size_per_layer_input", 0),
+        ("enable_moe_block", False),
+    ):
+        val = getattr(cfg, name, ok)
+        if val not in (ok, None):
+            raise ValueError(f"{name}={val!r} is not supported")
 
 
 def block_to_spec(
@@ -859,8 +942,10 @@ def block_to_spec(
     layer_type: str | None = None,
     routing_block_size: int = 0,
     num_layers: int = 1,
+    rotary_takes_layer_type: bool | None = None,
 ) -> BlockSpec:
     """Convert one decoder layer ``nn.Module`` into a pure-tensor :class:`BlockSpec`."""
+    _check_unsupported_config(config)
     p = parts(layer)
     n1 = norm_to_spec(module(layer, p.n1))
     post1 = norm_to_spec(module(layer, p.post1))
@@ -873,12 +958,14 @@ def block_to_spec(
         if p.deltanet:
             mixer_spec = deltanet_to_spec(mix_mod)
         else:
-            lt = getattr(mix_mod, "layer_type", None) or layer_type
+            if getattr(mix_mod, "is_kv_shared_layer", False):
+                raise ValueError(f"Layer {layer_idx}: KV-shared attention layers are not supported")
+            lt = getattr(mix_mod, "layer_type", None) or getattr(mix_mod, "attention_type", None) or layer_type
             use_rot = rotary_emb if getattr(mix_mod, "use_rope", True) else None
             mixer_spec = attention_to_spec(
                 mix_mod,
                 config=config,
-                rotary_fn=_make_rotary_fn(use_rot, lt),
+                rotary_fn=_make_rotary_fn(use_rot, lt, by_type=rotary_takes_layer_type),
             )
 
     mlp_mod = module(layer, "mlp")
@@ -923,11 +1010,17 @@ def _resolve_config(model: nn.Module, stack: nn.Module) -> Any:
     return None
 
 
-def from_module(model: nn.Module) -> StackSpec:
-    """Convert any supported HF or custom decoder ``nn.Module`` into a pure-tensor :class:`StackSpec`."""
+def from_module(model: nn.Module, *, skip_blocks: bool = False) -> StackSpec:
+    """Convert any supported HF or custom decoder ``nn.Module`` into a pure-tensor :class:`StackSpec`.
+
+    When ``skip_blocks=True``, builds only the stack header (embeddings, norms, unembedding,
+    config checks, BAR topology) without converting individual layers — used by host-offloaded
+    streaming so CPU-offloaded layers are never probed or converted before becoming GPU-resident.
+    """
     stack = decoder_stack(model)
     layers = get_layers(model)
     cfg = _resolve_config(model, stack)
+    _check_unsupported_config(cfg)
 
     emb_mod = _input_embedding_module(stack)
     embed_weight = getattr(emb_mod, "weight", None)
@@ -939,6 +1032,7 @@ def from_module(model: nn.Module) -> StackSpec:
 
     rot = getattr(stack, "rotary_emb", None)
     rot_mod = rot if isinstance(rot, nn.Module) else None
+    by_type = rot_mod is not None and "layer_type" in inspect.signature(rot_mod.forward).parameters
     layer_types = getattr(cfg, "layer_types", None) if cfg is not None else None
 
     readout_router = _router_to_spec(getattr(stack, "readout_router", None))
@@ -961,39 +1055,53 @@ def from_module(model: nn.Module) -> StackSpec:
     d_model: int | None = int(embed_weight.shape[1]) if embed_weight is not None else None
     n_layers = len(layers)
 
-    for i, layer in enumerate(layers):
-        lt = layer_types[i] if isinstance(layer_types, (list, tuple)) and i < len(layer_types) else None
-        blk = block_to_spec(
-            layer,
-            i,
-            config=cfg,
-            rotary_emb=rot_mod,
-            layer_type=lt,
-            routing_block_size=rbs,
-            num_layers=n_layers,
-        )
-        if d_model is None:
-            if isinstance(blk.mixer, DeltaNetSpec):
-                d_model = int(blk.mixer.w_out.shape[0])
-            elif isinstance(blk.mixer, AttentionSpec):
-                d_model = int(blk.mixer.wo.shape[0])
-            elif isinstance(blk.mlp, DenseMLPSpec):
-                d_model = int(blk.mlp.wd.shape[0])
-            elif isinstance(blk.mlp, MoESpec):
-                d_model = int(blk.mlp.router_w.shape[1])
-        blocks.append(blk)
+    if not skip_blocks:
+        for i, layer in enumerate(layers):
+            lt = layer_types[i] if isinstance(layer_types, (list, tuple)) and i < len(layer_types) else None
+            blk = block_to_spec(
+                layer,
+                i,
+                config=cfg,
+                rotary_emb=rot_mod,
+                layer_type=lt,
+                routing_block_size=rbs,
+                num_layers=n_layers,
+                rotary_takes_layer_type=by_type,
+            )
+            if d_model is None:
+                if isinstance(blk.mixer, DeltaNetSpec):
+                    d_model = int(blk.mixer.w_out.shape[0])
+                elif isinstance(blk.mixer, AttentionSpec):
+                    d_model = int(blk.mixer.wo.shape[0])
+                elif isinstance(blk.mlp, DenseMLPSpec):
+                    d_model = int(blk.mlp.wd.shape[0])
+                elif isinstance(blk.mlp, MoESpec):
+                    d_model = int(blk.mlp.router_w.shape[1])
+            blocks.append(blk)
+    elif d_model is None:
+        hs = getattr(cfg, "hidden_size", getattr(cfg, "d_model", None)) if cfg is not None else None
+        if isinstance(hs, int) and hs > 0:
+            d_model = hs
+        elif n_layers > 0:
+            p0 = parts(layers[0])
+            for path in (p0.out, p0.down):
+                mod0 = module(layers[0], path)
+                if isinstance(mod0, nn.Module):
+                    d_model = int(proj_weight(mod0).shape[0])
+                    break
 
     if d_model is None:
         raise ValueError(f"{type(model).__name__}: could not determine d_model")
 
     softcap_raw = getattr(cfg, "final_logit_softcapping", None) if cfg is not None else None
-    final_softcap = None if softcap_raw is None else float(softcap_raw)
+    final_softcap = None if (softcap_raw is None or float(softcap_raw) == 0.0) else float(softcap_raw)
 
     unembed_weight = _output_embedding_weight(model, stack)
+    unembed_scale = 1.0
     if unembed_weight is not None and cfg is not None:
         mup_ratio = getattr(cfg, "mup_ratio", 1.0)
-        if isinstance(mup_ratio, (int, float)) and float(mup_ratio) != 1.0:
-            unembed_weight = unembed_weight.detach() * float(mup_ratio)
+        if isinstance(mup_ratio, (int, float)) and not isinstance(mup_ratio, bool) and float(mup_ratio) != 1.0:
+            unembed_scale = float(mup_ratio)
 
     return StackSpec(
         blocks=tuple(blocks),
@@ -1003,6 +1111,7 @@ def from_module(model: nn.Module) -> StackSpec:
         embed_norm=norm_to_spec(embed_norm(stack)),
         final_norm=norm_to_spec(final_norm(stack)),
         unembed_weight=unembed_weight,
+        unembed_scale=unembed_scale,
         readout_router=readout_router,
         final_logit_softcap=final_softcap,
         routing_block_size=rbs,

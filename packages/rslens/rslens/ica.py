@@ -448,6 +448,20 @@ def fit_heads(
                     }
                 )
             return out
+        out_full = fit_heads(
+            X,
+            parity,
+            rank_tol=rank_tol,
+            max_iter=max_iter,
+            tol=tol,
+            check_every=check_every,
+            device=eff_device,
+        )
+        if split_name == "rotary":
+            flag = torch.full((hd,), n_a == hd, dtype=torch.bool)
+            for h_dict in out_full:
+                h_dict[split_name] = flag.clone()
+        return out_full
 
     work_dev = torch.device(eff_device)
     H = int(X.shape[1])

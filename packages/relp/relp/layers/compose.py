@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -12,6 +13,7 @@ import torch.nn.functional as F
 
 from relp._device import no_tf32, promote_work_dtype
 from relp.adapters import (
+    _is_conv1d_proj,
     _resolve_config,
     block_to_spec,
     decoder_stack,
@@ -19,6 +21,7 @@ from relp.adapters import (
     get_layers,
     module,
     parts,
+    proj_weight,
 )
 from relp.layers.attention import _attention_primal, _attn_jvp, _attn_vjp, _scores_norm
 from relp.layers.deltanet import _delta_jvp, _delta_primal, _delta_scores_norm, _delta_vjp
@@ -47,14 +50,46 @@ from relp.spec import AttentionSpec, DeltaNetSpec, DenseMLPSpec, MoESpec, StackS
 CovCallback = Callable[[str, int, torch.Tensor, bool], None]
 
 
+def _apply_gain(x: torch.Tensor, gain: float | torch.Tensor) -> torch.Tensor:
+    if isinstance(gain, torch.Tensor):
+        return x * gain.to(device=x.device, dtype=x.dtype)
+    return x * gain if gain != 1.0 else x
+
+
+def _normalize_gain(
+    gain: float | torch.Tensor,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> float | torch.Tensor:
+    """Keep Python ``1.0`` sentinel for unit gain; convert non-1.0 gains to 0-D tensors on ``device``."""
+    if isinstance(gain, torch.Tensor):
+        return gain.detach().to(device=device, dtype=dtype).reshape(())
+    val = float(gain)
+    if val == 1.0:
+        return 1.0
+    return torch.tensor(val, device=device, dtype=dtype)
+
+
 def rows(maps: Sequence[Layer]) -> tuple[int, int, torch.device]:
     """``(N_total, d, device)``: valid row count, residual width, and device of linearized ``maps``."""
     m = maps[0]
     if m.n_rows > 0 and m.d_model > 0 and m.device is not None:
         return m.n_rows, m.d_model, m.device
     for n in (m.n1, m.post1, m.n2, m.post2):
-        if n is not None:
+        if n is not None and n.a.shape[1] > 1:
             return int(n.a.shape[0]), int(n.a.shape[1]), n.a.device
+    for n in (m.n1, m.post1, m.n2, m.post2):
+        if n is not None:
+            d = 0
+            if isinstance(m.mix, Attention):
+                d = int(m.mix.wo.shape[0])
+            elif isinstance(m.mix, DeltaNet):
+                d = int(m.mix.w_out.shape[0])
+            elif isinstance(m.mlp, DenseMLP):
+                d = int(m.mlp.wd.shape[0])
+            elif isinstance(m.mlp, MoE):
+                d = int(m.mlp.w_r.shape[1])
+            return int(n.a.shape[0]), (d if d > 0 else int(n.a.shape[1])), n.a.device
     raise ValueError("Cannot determine (N, d, device) from empty Layer map")
 
 
@@ -133,22 +168,16 @@ def _run(
     exact = rules == "standard"
 
     is_mod = isinstance(model_or_spec, nn.Module)
-    has_offload = is_mod and getattr(model_or_spec, "_offload", None) is not None
-    spec = from_module(model_or_spec) if is_mod else model_or_spec
+    offload_state: _Offload | None = getattr(model_or_spec, "_offload", None) if is_mod else None
+    has_offload = offload_state is not None
+    spec = from_module(model_or_spec, skip_blocks=has_offload) if is_mod else model_or_spec
     if is_mod and not fp8:
         fp8 = bool(getattr(model_or_spec, "_fp8", False))
-
-    n_total_layers = len(spec.blocks)
-    if max_layer is not None:
-        if max_layer < 0 or max_layer >= n_total_layers:
-            raise ValueError(f"max_layer {max_layer} out of range [0, {n_total_layers})")
-        n_run = max_layer + 1
-    else:
-        n_run = n_total_layers
 
     offload_layers: nn.ModuleList | None = None
     offload_cfg: Any = None
     offload_rot_mod: nn.Module | None = None
+    offload_by_type = False
     offload_lt: Any = None
     if has_offload and isinstance(model_or_spec, nn.Module):
         offload_stack = decoder_stack(model_or_spec)
@@ -156,9 +185,26 @@ def _run(
         offload_cfg = _resolve_config(model_or_spec, offload_stack)
         rot_raw = getattr(offload_stack, "rotary_emb", None)
         offload_rot_mod = rot_raw if isinstance(rot_raw, nn.Module) else None
+        offload_by_type = (
+            offload_rot_mod is not None
+            and "layer_type" in inspect.signature(offload_rot_mod.forward).parameters
+        )
         offload_lt = getattr(offload_cfg, "layer_types", None) if offload_cfg is not None else None
 
-    dev, dt = _infer_spec_device_dtype(spec, inputs if embeds is None else embeds)
+    n_total_layers = len(offload_layers) if (has_offload and offload_layers is not None) else len(spec.blocks)
+    if max_layer is not None:
+        if max_layer < 0 or max_layer >= n_total_layers:
+            raise ValueError(f"max_layer {max_layer} out of range [0, {n_total_layers})")
+        n_run = max_layer + 1
+    else:
+        n_run = n_total_layers
+
+    if has_offload and offload_state is not None and spec.embed_weight is None and isinstance(model_or_spec, nn.Module):
+        first_p = next(model_or_spec.parameters(), None)
+        dev = offload_state.device
+        dt = first_p.dtype if first_p is not None else (inputs if embeds is None else embeds).dtype
+    else:
+        dev, dt = _infer_spec_device_dtype(spec, inputs if embeds is None else embeds)
     work = promote_work_dtype(dt)
 
     if embeds is not None:
@@ -198,7 +244,8 @@ def _run(
     t_idx = torch.arange(T, device=dev)[:, None]
     s_idx = torch.arange(tp, device=dev)[None, :]
     causal_mask = torch.full((T, tp), float("-inf"), device=dev, dtype=work).triu(1)
-    bidir_mask = torch.zeros((T, tp), device=dev, dtype=work).masked_fill(s_idx >= T, float("-inf"))
+    bidir_mask: torch.Tensor | None = None
+    rope_cache: dict[Any, tuple[torch.Tensor, torch.Tensor]] = {}
 
     both: torch.Tensor | None = None
     if block is not None:
@@ -210,7 +257,7 @@ def _run(
             raise ValueError(f"bidirectional block starts before first valid position {S}")
         both = F.pad(blk_t[:, :, None] & blk_t[:, None, :], (0, tp - T))  # [B, T, Tp]
 
-    is_bar = spec.readout_router is not None or any(
+    is_bar = spec.readout_router is not None or spec.routing_block_size > 0 or any(
         b.attn_router is not None or b.mlp_router is not None for b in spec.blocks
     )
     bank: list[torch.Tensor] = [h] if is_bar else []
@@ -218,10 +265,11 @@ def _run(
     maps: list[Layer] = []
 
     for i in range(n_run):
-        blk_spec = spec.blocks[i]
         if has_offload and isinstance(model_or_spec, nn.Module) and offload_layers is not None:
-            resident(model_or_spec, i)
-            if i + 1 < n_run:
+            assert offload_state is not None
+            if i >= offload_state.keep:
+                resident(model_or_spec, i)
+            if i + 1 < n_run and i + 1 >= offload_state.keep:
                 prefetch(model_or_spec, i + 1)
             lt = offload_lt[i] if isinstance(offload_lt, (list, tuple)) and i < len(offload_lt) else None
             blk_spec = block_to_spec(
@@ -232,7 +280,10 @@ def _run(
                 layer_type=lt,
                 routing_block_size=spec.routing_block_size,
                 num_layers=n_total_layers,
+                rotary_takes_layer_type=offload_by_type,
             )
+        else:
+            blk_spec = spec.blocks[i]
 
         r_attn: RouterMap | None = None
         r_mlp: RouterMap | None = None
@@ -261,11 +312,40 @@ def _run(
                 a_raw, mix_d = _delta_primal(blk_spec.mixer, x1, S, exact)
                 if blk_spec.n1 is not None and r1 is not None and not exact:
                     mix_d = _delta_scores_norm(mix_d, blk_spec.n1, h_a, r1, S, work)
+                if (
+                    has_offload
+                    and offload_state is not None
+                    and offload_layers is not None
+                    and i >= offload_state.keep
+                ):
+                    mix_mod = module(offload_layers[i], parts(offload_layers[i]).mixer)
+                    if mix_mod is not None and not hasattr(mix_mod, "in_proj_qkv") and hasattr(mix_mod, "q_proj"):
+                        qw = proj_weight(cast(nn.Module, mix_mod.q_proj))
+                        kw = proj_weight(cast(nn.Module, mix_mod.k_proj))
+                        vw = proj_weight(cast(nn.Module, mix_mod.v_proj))
+                        mix_d = mix_d._replace(w_qkv=None, w_qkv_parts=(qw, kw, vw))
+                        if hasattr(mix_mod, "_qkv_cat_cache"):
+                            delattr(mix_mod, "_qkv_cat_cache")
                 mix_map = mix_d
             else:
                 at = blk_spec.mixer
-                cos_t, sin_t = _resolve_rope_tables(at, h_a, T, work)
-                base_m = causal_mask if at.causal else bidir_mask
+                if at.rope_tables is not None:
+                    rope_key: Any = ("tables", id(at.rope_tables[0]), id(at.rope_tables[1]))
+                elif at.rotary_fn is not None:
+                    rope_key = getattr(at.rotary_fn, "_rope_cache_key", id(at.rotary_fn))
+                else:
+                    rope_key = None
+                cached_rope = rope_cache.get(rope_key)
+                if cached_rope is None:
+                    cached_rope = _resolve_rope_tables(at, h_a, T, work)
+                    rope_cache[rope_key] = cached_rope
+                cos_t, sin_t = cached_rope
+                if at.causal:
+                    base_m = causal_mask
+                else:
+                    if bidir_mask is None:
+                        bidir_mask = torch.zeros((T, tp), device=dev, dtype=work).masked_fill(s_idx >= T, float("-inf"))
+                    base_m = bidir_mask
                 if at.sliding_window is not None:
                     if both is not None:
                         mask = base_m.unsqueeze(0).expand(B, T, tp).masked_fill(both, 0.0)
@@ -287,7 +367,7 @@ def _run(
             a_in = torch.zeros_like(h_a)
             a = a_in
 
-        a_scaled = a * blk_spec.attn_gain if blk_spec.attn_gain != 1.0 else a
+        a_scaled = _apply_gain(a, blk_spec.attn_gain)
         if inject_resid is not None and (blk_spec.layer_idx, "attn") in inject_resid:
             a_scaled = a_scaled + _align_inject(inject_resid[(blk_spec.layer_idx, "attn")], B, T, dev, work)
 
@@ -326,7 +406,7 @@ def _run(
             z_in = torch.zeros_like(h_mid)
             z = z_in
 
-        z_scaled = z * blk_spec.mlp_gain if blk_spec.mlp_gain != 1.0 else z
+        z_scaled = _apply_gain(z, blk_spec.mlp_gain)
         if inject_resid is not None and (blk_spec.layer_idx, "mlp") in inject_resid:
             z_scaled = z_scaled + _align_inject(inject_resid[(blk_spec.layer_idx, "mlp")], B, T, dev, work)
 
@@ -344,7 +424,7 @@ def _run(
             if closes:
                 bank.append(partial)
                 partial = None
-            h_out = h_mid
+            h_out = bank[-1] if partial is None else partial
         else:
             h_out = h_mid + z_scaled
             if blk_spec.parallel:
@@ -367,8 +447,8 @@ def _run(
                 r_mlp=r_mlp,
                 opens=opens,
                 closes=closes,
-                attn_gain=blk_spec.attn_gain,
-                mlp_gain=blk_spec.mlp_gain,
+                attn_gain=_normalize_gain(blk_spec.attn_gain, dev, work),
+                mlp_gain=_normalize_gain(blk_spec.mlp_gain, dev, work),
                 n_rows=N_tot,
                 d_model=d_model,
                 device=dev,
@@ -434,6 +514,7 @@ class _Offload:
     device: torch.device
     keep: int
     host: dict[int, list[tuple[torch.Tensor, torch.Tensor]]]
+    conv1d_t: dict[int, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = field(default_factory=dict)
     on: int | None = None
     stream: Any = None
     prefetched: int | None = None
@@ -454,6 +535,7 @@ def offload(model: nn.Module, device: torch.device | str, keep: int) -> nn.Modul
         if id(b) not in layer_buf_ids:
             b.data = b.data.to(dev)
     host: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+    conv1d_t: dict[int, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
     for i, layer in enumerate(layers):
         if i < keep:
             layer.to(dev)
@@ -463,8 +545,18 @@ def offload(model: nn.Module, device: torch.device | str, keep: int) -> nn.Modul
             for t in ts:
                 t.data = t.data.pin_memory()
         host[i] = [(t, t.data) for t in ts]
+        c_entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        for sub in layer.modules():
+            if _is_conv1d_proj(sub):
+                w = cast(torch.Tensor, getattr(sub, "weight"))
+                h_t = w.data.T
+                wt = h_t.detach()
+                setattr(sub, "_offload_weight_t", wt)
+                c_entries.append((wt, w, h_t))
+        if c_entries:
+            conv1d_t[i] = c_entries
     stream = torch.cuda.Stream(dev) if dev.type == "cuda" else None
-    setattr(model, "_offload", _Offload(dev, keep, host, stream=stream))
+    setattr(model, "_offload", _Offload(dev, keep, host, conv1d_t=conv1d_t, stream=stream))
     return model
 
 
@@ -496,6 +588,8 @@ def resident(model: nn.Module, i: int) -> None:
             delattr(mix_mod, "_qkv_cat_cache")
         for t, h in o.host[o.on]:
             t.data = h
+        for wt, _, h_t in o.conv1d_t.get(o.on, ()):
+            wt.data = h_t
     if o.prefetched == i and o.prefetched_ts is not None and o.ready is not None:
         cur = torch.cuda.current_stream(o.device)
         cur.wait_event(o.ready)
@@ -507,6 +601,8 @@ def resident(model: nn.Module, i: int) -> None:
         o.prefetched = o.prefetched_ts = o.ready = None
         for t, h in o.host[i]:
             t.data = h.to(o.device, non_blocking=True)
+    for wt, t, _ in o.conv1d_t.get(i, ()):
+        wt.data = t.data.T
     o.on = i
 
 
@@ -538,7 +634,11 @@ def quantize_mix_fp8(m: Layer, seed: torch.Tensor, *, vjp: bool = False) -> dict
         names = base
     out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     for n in names:
-        w = getattr(mix, n)
+        if isinstance(mix, DeltaNet) and n == "w_qkv" and mix.w_qkv is None:
+            assert mix.w_qkv_parts is not None
+            w = torch.cat(mix.w_qkv_parts, dim=0)
+        else:
+            w = getattr(mix, n)
         sc = _fp8_scale(w)
         out[n + "_t" if vjp else n] = cuda_kernels.sr_fp8(w.T if vjp else w, seed, scale=sc)
     return out
@@ -556,17 +656,21 @@ def mix_jvp(
     if m.mix is None:
         return torch.zeros_like(X, dtype=work)
     rescale = dt == torch.float16
-    xn = _nj(m.n1, X.to(work))
-    c = (m.mix.rx * X.to(work)).mean(dim=-1, keepdim=True) if m.mix.rx is not None else None
     fn = _attn_jvp if isinstance(m.mix, Attention) else _delta_jvp
-    if rescale:
-        sc = xn.abs().amax(dim=(1, 2), keepdim=True)
-        if c is not None:
-            sc = torch.maximum(sc, c.abs().amax(dim=(1, 2), keepdim=True))
-        sc = sc.clamp_min(1e-30)
-        a = fn(m.mix, (xn / sc).to(dt), fp8_w, seed, c=None if c is None else c / sc) * sc  # type: ignore[arg-type]
+    if m.n1 is None and m.mix.rx is None and not rescale:
+        a = fn(m.mix, X if X.dtype == dt else X.to(dt), fp8_w, seed, c=None)  # type: ignore[arg-type]
     else:
-        a = fn(m.mix, xn.to(dt), fp8_w, seed, c=c)  # type: ignore[arg-type]
+        Xw = X if X.dtype == work else X.to(work)
+        xn = _nj(m.n1, Xw)
+        c = (m.mix.rx * Xw).mean(dim=-1, keepdim=True) if m.mix.rx is not None else None
+        if rescale:
+            sc = xn.abs().amax(dim=(1, 2), keepdim=True)
+            if c is not None:
+                sc = torch.maximum(sc, c.abs().amax(dim=(1, 2), keepdim=True))
+            sc = sc.clamp_min(1e-30)
+            a = fn(m.mix, (xn / sc).to(dt), fp8_w, seed, c=None if c is None else c / sc) * sc  # type: ignore[arg-type]
+        else:
+            a = fn(m.mix, xn.to(dt), fp8_w, seed, c=c)  # type: ignore[arg-type]
     return a if m.post1 is None else _nj(m.post1, a)
 
 
@@ -582,8 +686,12 @@ def mix_vjp(
     if m.mix is None:
         return torch.zeros_like(G, dtype=work)
     rescale = dt == torch.float16
-    g = G.to(work) if m.post1 is None else _nt(m.post1, G.to(work))
     fn = _attn_vjp if isinstance(m.mix, Attention) else _delta_vjp
+    if m.post1 is None and not rescale:
+        g = G
+    else:
+        Gw = G if G.dtype == work else G.to(work)
+        g = Gw if m.post1 is None else _nt(m.post1, Gw)
     if rescale:
         sc = g.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-30)
         gx, e = fn(m.mix, g / sc, fp8_w, seed, split_rx=True)  # type: ignore[arg-type]
@@ -657,13 +765,9 @@ def jvp(m: Layer, X: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Push tangents ``X`` ``[k, N, d]`` through one decoder layer; returns ``(out, mid)``."""
     work = promote_work_dtype(_dtype(m))
     Xw = X.to(work)
-    a = mix_jvp(m, Xw)
-    if m.attn_gain != 1.0:
-        a = a * m.attn_gain
+    a = _apply_gain(mix_jvp(m, Xw), m.attn_gain)
     mid = Xw if m.parallel else (Xw + a)
-    z = _mlp_layer_jvp(m, mid)
-    if m.mlp_gain != 1.0:
-        z = z * m.mlp_gain
+    z = _apply_gain(_mlp_layer_jvp(m, mid), m.mlp_gain)
     out = mid + z
     if m.parallel:
         out = out + a
@@ -688,9 +792,9 @@ def vjp(
 
     if m.s is not None:
         Gw = Gw * m.s
-    gm = _mlp_layer_vjp(m, Gw * m.mlp_gain if m.mlp_gain != 1.0 else Gw)
+    gm = _mlp_layer_vjp(m, _apply_gain(Gw, m.mlp_gain))
     if m.parallel:
-        ga = mix_vjp(m, Gw * m.attn_gain if m.attn_gain != 1.0 else Gw)
+        ga = mix_vjp(m, _apply_gain(Gw, m.attn_gain))
         Gw = Gw + gm + ga
         if mid_seed is not None:
             Gw = Gw + mid_seed.to(work)
@@ -700,7 +804,7 @@ def vjp(
     if mid_seed is not None:
         Gw = Gw + mid_seed.to(work)
     mid = mean_rows(Gw)
-    ga = mix_vjp(m, Gw * m.attn_gain if m.attn_gain != 1.0 else Gw)
+    ga = mix_vjp(m, _apply_gain(Gw, m.attn_gain))
     Gw = Gw + ga
     return Gw, mid, mean_rows(Gw)
 
@@ -722,14 +826,10 @@ def stack_jvp(maps: Sequence[Layer], X: torch.Tensor) -> torch.Tensor:
     for m in maps:
         attn_srcs = bank if (m.opens or partial is None) else [*bank, partial]
         dx_a = router_jvp(m.r_attn, attn_srcs)
-        da = mix_jvp(m, dx_a)
-        if m.attn_gain != 1.0:
-            da = da * m.attn_gain
+        da = _apply_gain(mix_jvp(m, dx_a), m.attn_gain)
         partial = da if (m.opens or partial is None) else (partial + da)
         dx_mid = router_jvp(m.r_mlp, [*bank, partial])
-        dz = _mlp_layer_jvp(m, dx_mid)
-        if m.mlp_gain != 1.0:
-            dz = dz * m.mlp_gain
+        dz = _apply_gain(_mlp_layer_jvp(m, dx_mid), m.mlp_gain)
         partial = partial + dz
         if m.closes:
             bank.append(partial)
@@ -750,10 +850,12 @@ def stack_vjp(maps: Sequence[Layer], G: torch.Tensor) -> torch.Tensor:
             cur, _, _ = vjp(m, cur)
         return cur
 
-    # Replay cell topology to size the bank accurately.
+    # Replay cell topology to size the bank and resolve effective opens accurately.
     n_bank = 1
     has_partial = False
+    eff_opens: list[bool] = []
     for m in maps:
+        eff_opens.append(m.opens or (not has_partial))
         has_partial = True
         if m.closes:
             n_bank += 1
@@ -769,21 +871,22 @@ def stack_vjp(maps: Sequence[Layer], G: torch.Tensor) -> torch.Tensor:
     else:
         g_bank = final_dsts
 
-    for m in reversed(maps):
+    for m, opens_i in zip(reversed(maps), reversed(eff_opens)):
         if m.closes:
             g_partial = g_bank.pop()
-        assert g_partial is not None
+        if g_partial is None:
+            g_partial = torch.zeros_like(cur)
         g_dz = g_partial
         g_p1 = g_partial.clone()
-        g_mid = _mlp_layer_vjp(m, g_dz * m.mlp_gain if m.mlp_gain != 1.0 else g_dz)
+        g_mid = _mlp_layer_vjp(m, _apply_gain(g_dz, m.mlp_gain))
         mlp_dsts = [*g_bank, g_p1]
         router_vjp(m.r_mlp, g_mid, mlp_dsts)
         g_bank = mlp_dsts[:-1]
         g_p1 = mlp_dsts[-1]
 
         g_da = g_p1
-        g_a = mix_vjp(m, g_da * m.attn_gain if m.attn_gain != 1.0 else g_da)
-        if m.opens:
+        g_a = mix_vjp(m, _apply_gain(g_da, m.attn_gain))
+        if opens_i:
             router_vjp(m.r_attn, g_a, g_bank)
             g_partial = None
         else:

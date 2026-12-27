@@ -336,7 +336,12 @@ def test_sandwich_gemma_outputs_only_parallel_deltanet_moe_bar_adapters() -> Non
     assert mlp_reads(m.layers[0]) is m.layers[0].pre_feedforward_layernorm
     w0, s0 = mlp_writes(m.layers[0])
     assert w0 is m.layers[0].post_feedforward_layernorm and s0 is m.layers[0].layer_scalar
-    assert b0.n1 is not None and b0.n1.weight is not None and torch.allclose(b0.n1.weight, torch.full((d,), 1.1))
+    ln0 = m.layers[0].input_layernorm
+    assert isinstance(ln0, _ZeroCentredRMSNorm)
+    assert b0.n1 is not None and b0.n1.weight is ln0.weight
+    assert b0.n1.offset == 1.0
+    eff_w = b0.n1.effective_weight(torch.float32)
+    assert eff_w is not None and torch.allclose(eff_w, torch.full((d,), 1.1))
     assert isinstance(b0.mixer, AttentionSpec)
     assert b0.mixer.wv is None and b0.mixer.logit_softcap == 30.0
     assert b0.mixer.v_norm is not None and b0.mixer.v_norm.weight is None

@@ -247,3 +247,332 @@ def test_gdn_ops_mps_parity_and_l2norm_backward() -> None:
     assert x_mps.grad is not None and x_cpu.grad is not None
     assert torch.allclose(y_mps.cpu(), y_cpu, atol=1e-5)
     assert torch.allclose(x_mps.grad.cpu(), x_cpu.grad, atol=1e-5)
+
+
+def test_fla_gdn_recurrence_kwarg_probing_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sprout.gdn_ops as gdn_mod
+
+    B, H, D = 2, 3, 8
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def fake_chunk_full(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_qk_l2norm_in_kernel: bool = False,
+        use_beta_sigmoid_in_kernel: bool = False,
+        allow_neg_eigval: bool = False,
+        use_gate_in_kernel: bool = False,
+        A_log: torch.Tensor | None = None,
+        dt_bias: torch.Tensor | None = None,
+        state_v_first: bool = False,
+        disable_recompute: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        calls.append(
+            (
+                "chunk_full",
+                {
+                    "A_log_dtype": None if A_log is None else A_log.dtype,
+                    "dt_bias_dtype": None if dt_bias is None else dt_bias.dtype,
+                    "use_gate_in_kernel": use_gate_in_kernel,
+                    "use_beta_sigmoid_in_kernel": use_beta_sigmoid_in_kernel,
+                    "allow_neg_eigval": allow_neg_eigval,
+                    "state_v_first": state_v_first,
+                    "disable_recompute": disable_recompute,
+                },
+            )
+        )
+        return v, None
+
+    def fake_rec_fork(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_qk_l2norm_in_kernel: bool = False,
+        use_beta_sigmoid_in_kernel: bool = False,
+        allow_neg_eigval: bool = False,
+        use_gate_in_kernel: bool = False,
+        A_log: torch.Tensor | None = None,
+        dt_bias: torch.Tensor | None = None,
+        state_v_first: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # Intentionally does NOT accept disable_recompute (matching pinned FLA fork).
+        calls.append(
+            (
+                "rec_fork",
+                {
+                    "A_log_dtype": None if A_log is None else A_log.dtype,
+                    "dt_bias_dtype": None if dt_bias is None else dt_bias.dtype,
+                    "use_gate_in_kernel": use_gate_in_kernel,
+                    "state_v_first": state_v_first,
+                },
+            )
+        )
+        return v, None
+
+    def fake_chunk_no_extras(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_qk_l2norm_in_kernel: bool = False,
+        use_beta_sigmoid_in_kernel: bool = False,
+        allow_neg_eigval: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # Has neg_eig/beta_sigmoid, lacks state_v_first, disable_recompute, use_gate_in_kernel.
+        calls.append(("chunk_no_extras", {"g_dtype": g.dtype, "beta_dtype": beta.dtype}))
+        return v, None
+
+    def fake_upstream(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_qk_l2norm_in_kernel: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        calls.append(("upstream", {"g_dtype": g.dtype, "beta_max": float(beta.max().item())}))
+        return v, None
+
+    def _call(
+        T: int,
+        *,
+        output_final_state: bool = False,
+        b_logits: torch.Tensor | None = None,
+    ) -> None:
+        gdn_mod.fla_gdn_recurrence(
+            q=torch.randn((B, T, H, D), dtype=torch.bfloat16),
+            k=torch.randn((B, T, H, D), dtype=torch.bfloat16),
+            v=torch.randn((B, T, H, D), dtype=torch.bfloat16),
+            scale=D**-0.5,
+            b_logits=(
+                torch.randn((B, T, H), dtype=torch.bfloat16) if b_logits is None else b_logits
+            ),
+            raw_decay=torch.randn((B, T, H), dtype=torch.bfloat16),
+            A_log=torch.zeros(H, dtype=torch.bfloat16),
+            dt_bias=torch.zeros(H, dtype=torch.bfloat16),
+            output_final_state=output_final_state,
+        )
+
+    # 1. Pinned fork: T=80 -> chunk_full with FP32 A_log/dt_bias, state_v_first, disable_recompute.
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", fake_chunk_full)
+    monkeypatch.setattr(gdn_mod, "_fla_rec_gdn", fake_rec_fork)
+    _call(80)
+    assert calls[-1][0] == "chunk_full"
+    assert calls[-1][1]["A_log_dtype"] == torch.float32
+    assert calls[-1][1]["dt_bias_dtype"] == torch.float32
+    assert calls[-1][1]["use_gate_in_kernel"] is True
+    assert calls[-1][1]["state_v_first"] is False
+    assert calls[-1][1]["disable_recompute"] is False
+
+    # 2. T <= 16 dispatches to _fla_rec_gdn ONLY under no_grad; under grad it MUST use chunk!
+    with torch.no_grad():
+        _call(8)
+    assert calls[-1][0] == "rec_fork"
+    assert calls[-1][1]["A_log_dtype"] == torch.float32
+    with torch.enable_grad():
+        for short_t in (1, 8, 16):
+            _call(short_t)
+            assert calls[-1][0] == "chunk_full", f"T={short_t} must not dispatch to rec under grad"
+
+    # 3. output_final_state=True and T <= 64 dispatches to rec under no_grad, chunk under grad.
+    with torch.no_grad():
+        _call(32, output_final_state=True)
+    assert calls[-1][0] == "rec_fork"
+    with torch.enable_grad():
+        _call(32, output_final_state=True)
+    assert calls[-1][0] == "chunk_full"
+
+    # 4. Chunk function lacking state_v_first / disable_recompute must not receive them.
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", fake_chunk_no_extras)
+    monkeypatch.setattr(gdn_mod, "_fla_rec_gdn", None)
+    _call(32)
+    assert calls[-1][0] == "chunk_no_extras"
+    assert calls[-1][1]["g_dtype"] == torch.float32
+
+    # 5. Upstream FLA fallback computes beta = 2 * sigmoid(b_logits) and omits custom kwargs.
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", fake_upstream)
+    monkeypatch.setattr(gdn_mod, "_fla_rec_gdn", fake_upstream)
+    _call(12, b_logits=torch.full((B, 12, H), 4.0, dtype=torch.bfloat16))
+    assert calls[-1][0] == "upstream"
+    assert float(calls[-1][1]["beta_max"]) > 1.9  # type: ignore[arg-type]
+
+
+def test_fla_chunk_gdn_kwargs_gate_in_kernel_probing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Custom FLA fork forwards use_gate_in_kernel via **kwargs; upstream FLA must not false-positive."""
+    import functools
+
+    import sprout.gdn_ops as gdn_mod
+
+    fork_calls: list[dict[str, object]] = []
+    upstream_calls: list[dict[str, object]] = []
+
+    fork_ns: dict[str, object] = {"functools": functools, "fork_calls": fork_calls}
+    exec(
+        """
+class ChunkGatedDeltaRuleFunction:
+    @staticmethod
+    def forward(ctx, q, k, v, g, beta, scale, use_gate_in_kernel=False, A_log=None, dt_bias=None):
+        return v, None
+
+def _wrap(fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        return fn(*args, **kwargs)
+    return wrapped
+
+@_wrap
+def chunk_gated_delta_rule(
+    q, k, v, g, beta, scale=None, initial_state=None, output_final_state=False,
+    use_qk_l2norm_in_kernel=False, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
+    **kwargs,
+):
+    fork_calls.append(dict(kwargs))
+    return v, None
+""",
+        fork_ns,
+    )
+
+    upstream_ns: dict[str, object] = {"functools": functools, "upstream_calls": upstream_calls}
+    exec(
+        """
+class ChunkGatedDeltaRuleFunction:
+    @staticmethod
+    def forward(ctx, q, k, v, g, beta, scale):
+        return v, None
+
+def _wrap(fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        return fn(*args, **kwargs)
+    return wrapped
+
+@_wrap
+def chunk_gated_delta_rule(
+    q, k, v, g, beta, scale=None, initial_state=None, output_final_state=False,
+    use_qk_l2norm_in_kernel=False, **kwargs,
+):
+    upstream_calls.append({"kwargs": dict(kwargs), "g_dtype": g.dtype})
+    return v, None
+""",
+        upstream_ns,
+    )
+
+    chunk_fork = fork_ns["chunk_gated_delta_rule"]
+    chunk_upstream = upstream_ns["chunk_gated_delta_rule"]
+
+    assert gdn_mod._fn_has_gate_in_kernel(chunk_fork) is True
+    assert gdn_mod._fn_has_gate_in_kernel(chunk_upstream) is False
+
+    B, T, H, D = 2, 32, 3, 8
+    q = torch.randn((B, T, H, D), dtype=torch.bfloat16)
+    k = torch.randn((B, T, H, D), dtype=torch.bfloat16)
+    v = torch.randn((B, T, H, D), dtype=torch.bfloat16)
+    b_logits = torch.randn((B, T, H), dtype=torch.bfloat16)
+    raw_decay = torch.randn((B, T, H), dtype=torch.bfloat16)
+    A_log = torch.zeros(H, dtype=torch.bfloat16)
+    dt_bias = torch.zeros(H, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", chunk_fork)
+    monkeypatch.setattr(gdn_mod, "_fla_rec_gdn", None)
+    gdn_mod.fla_gdn_recurrence(
+        q=q, k=k, v=v, scale=D**-0.5, b_logits=b_logits, raw_decay=raw_decay, A_log=A_log, dt_bias=dt_bias
+    )
+    assert fork_calls[-1]["use_gate_in_kernel"] is True
+    assert isinstance(fork_calls[-1]["A_log"], torch.Tensor)
+    assert fork_calls[-1]["A_log"].dtype == torch.float32
+    assert isinstance(fork_calls[-1]["dt_bias"], torch.Tensor)
+    assert fork_calls[-1]["dt_bias"].dtype == torch.float32
+
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", chunk_upstream)
+    gdn_mod.fla_gdn_recurrence(
+        q=q, k=k, v=v, scale=D**-0.5, b_logits=b_logits, raw_decay=raw_decay, A_log=A_log, dt_bias=dt_bias
+    )
+    assert upstream_calls[-1]["kwargs"] == {}
+    assert upstream_calls[-1]["g_dtype"] == torch.float32
+
+
+def test_fla_gdn_recurrence_state_param_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FLA dispatch must never silently drop initial_state or output_final_state."""
+    import sprout.gdn_ops as gdn_mod
+
+    def chunk_no_state(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return v, None
+
+    def rec_with_state(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return v, initial_state
+
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", chunk_no_state)
+    monkeypatch.setattr(gdn_mod, "_fla_rec_gdn", rec_with_state)
+    monkeypatch.setattr(gdn_mod, "should_use_fla_gdn", lambda dev, T, D: True)
+
+    B, H, T, D = 1, 2, 8, 8
+    q, k, v, decay, beta = _sample_gdn_inputs(B=B, H=H, T=T, D_k=D, D_v=D, dtype=torch.float32, seed=9)
+    s0 = torch.randn((B, H, D, D), dtype=torch.float32)
+
+    # Direct fla_gdn_recurrence under grad selects chunk_no_state and must raise instead of silently dropping state.
+    with torch.enable_grad(), pytest.raises(ValueError, match="initial_state"):
+        gdn_mod.fla_gdn_recurrence(
+            q=q.transpose(1, 2),
+            k=k.transpose(1, 2),
+            v=v.transpose(1, 2),
+            scale=1.0,
+            beta=beta.transpose(1, 2),
+            decay=decay.transpose(1, 2),
+            initial_state=s0,
+        )
+    with torch.enable_grad(), pytest.raises(ValueError, match="output_final_state"):
+        gdn_mod.fla_gdn_recurrence(
+            q=q.transpose(1, 2),
+            k=k.transpose(1, 2),
+            v=v.transpose(1, 2),
+            scale=1.0,
+            beta=beta.transpose(1, 2),
+            decay=decay.transpose(1, 2),
+            output_final_state=True,
+        )
+
+    # High-level gdn_recurrence under grad must fall back to pure-PyTorch WY (exact match) rather than calling chunk_no_state.
+    with torch.enable_grad():
+        out_got, st_got = gdn_mod.gdn_recurrence(
+            q, k, v, None, beta, decay_h=decay, initial_state=s0, output_final_state=True, allow_fla=True
+        )
+        out_ref, st_ref = gdn_mod.gdn_recurrence(
+            q, k, v, None, beta, decay_h=decay, initial_state=s0, output_final_state=True, allow_fla=False
+        )
+    assert st_got is not None and st_ref is not None
+    assert torch.allclose(out_got, out_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(st_got, st_ref, atol=1e-5, rtol=1e-5)

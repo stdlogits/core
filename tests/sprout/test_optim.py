@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import math
+import warnings
 from typing import Literal, cast
 
 import pytest
@@ -334,9 +336,9 @@ def test_normuonh_exact_shape_bucketing_no_padding_bloat() -> None:
     for p in all_params:
         p.grad = torch.randn_like(p)
     opt.step()
-    assert torch.allclose(bilinears[0].detach().norm(dim=(-2, -1)), r_bil0, atol=1e-5)
-    assert abs(mlp_up[0].detach().norm().item() - r_up0) < 1e-5
-    assert abs(mlp_down[0].detach().norm().item() - r_down0) < 1e-5
+    assert torch.allclose(bilinears[0].detach().norm(dim=(-2, -1)), r_bil0, atol=1e-5, rtol=1e-5)
+    assert abs(mlp_up[0].detach().norm().item() - r_up0) / r_up0 < 1e-5
+    assert abs(mlp_down[0].detach().norm().item() - r_down0) / r_down0 < 1e-5
 
 
 def test_normuonh_and_nadam_compile_matches_eager() -> None:
@@ -365,3 +367,462 @@ def test_normuonh_and_nadam_compile_matches_eager() -> None:
 
     assert torch.allclose(w_comp.detach(), w_eager.detach(), atol=1e-5, rtol=1e-5)
     assert torch.allclose(v_comp.detach(), v_eager.detach(), atol=1e-5, rtol=1e-5)
+
+
+def test_nadam_no_base_lr_vec_mixed_dtype_bucketing_and_chunked_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sprout.optim as optim_mod
+
+    torch.manual_seed(51)
+    p_fp32 = nn.Parameter(torch.randn(16, dtype=torch.float32))
+    p_bf16 = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    p_g2 = nn.Parameter(torch.randn(16, dtype=torch.float32))
+
+    opt = NAdam(
+        [
+            {"params": [p_fp32, p_bf16], "lr": 0.05},
+            {"params": [p_g2], "lr": 0.01},
+        ]
+    )
+    p_fp32.grad = torch.randn_like(p_fp32)
+    p_bf16.grad = torch.randn_like(p_bf16)
+    p_g2.grad = torch.randn_like(p_g2)
+    opt.step()
+
+    # No permanent base_lr_vec; separate homogeneous buckets per (group_idx, p.dtype).
+    assert len(opt._bucket_cache) == 3
+    for b in opt._bucket_cache.values():
+        assert not hasattr(b, "base_lr_vec")
+        dtypes = {p.dtype for p in b.params}
+        assert len(dtypes) == 1
+
+    # Materialize all FP32, then cast only ONE param in the group to BF16 -> re-buckets cleanly.
+    q1 = nn.Parameter(torch.randn(12, dtype=torch.float32))
+    q2 = nn.Parameter(torch.randn(12, dtype=torch.float32))
+    q1_orig = q1.detach().clone()
+    opt_mix = NAdam([q1, q2], lr=0.02)
+    opt_mix.materialize()
+    assert len(opt_mix._bucket_cache) == 1
+    with torch.no_grad():
+        q1.data = q1.data.to(torch.bfloat16)
+    q1.grad = torch.randn_like(q1)
+    q2.grad = torch.randn_like(q2)
+    opt_mix.step()
+    assert len(opt_mix._bucket_cache) == 2
+    assert opt_mix.state[q1]["master"].dtype == torch.float32
+    assert not torch.equal(opt_mix.state[q1]["master"], q1_orig)
+
+    # Chunked huge-param parity (eager & compiled, lr > 0 & lr == 0).
+    for use_compile in (False, True):
+        big_ref = nn.Parameter(torch.randn((16, 8), dtype=torch.float32))
+        big_chk = nn.Parameter(big_ref.detach().clone())
+        opt_ref = NAdam([big_ref], lr=0.03, min_val=-1.0, compile=use_compile)
+        opt_chk = NAdam([big_chk], lr=0.03, min_val=-1.0, compile=use_compile)
+        opt_ref.materialize()
+        opt_chk.materialize()
+        with torch.no_grad():
+            big_ref.data = big_ref.data.to(torch.bfloat16)
+            big_chk.data = big_chk.data.to(torch.bfloat16)
+
+        for step_idx in range(3):
+            g = torch.randn((16, 8), dtype=torch.bfloat16)
+            big_ref.grad = g.clone()
+            big_chk.grad = g.clone()
+            if step_idx == 2:
+                opt_ref.param_groups[0]["lr"] = 0.0
+                opt_chk.param_groups[0]["lr"] = 0.0
+            opt_ref.step()
+            with monkeypatch.context() as mp:
+                mp.setattr(optim_mod, "_NADAM_CHUNK_NUMEL", 32)
+                opt_chk.step()
+        assert torch.allclose(
+            opt_chk.state[big_chk]["master"], opt_ref.state[big_ref]["master"], atol=1e-6
+        )
+        assert torch.equal(big_chk.detach(), big_ref.detach())
+
+
+def test_normuonh_shared_scratch_mixed_dtype_foreach_and_many_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sprout.optim as optim_mod
+
+    torch.manual_seed(61)
+    # 10 distinct canonical shapes -> tests shared scratch sizing AND no Dynamo cache-limit-8 crash.
+    shapes = [(8 + 2 * i, 6 + i) for i in range(10)]
+    params_eager = [nn.Parameter(torch.randn(r, c)) for r, c in shapes]
+    params_comp = [nn.Parameter(p.detach().clone()) for p in params_eager]
+
+    opt_e = NorMuonH(params_eager, lr=0.05, hyperball=True, compile=False)
+    opt_c = NorMuonH(params_comp, lr=0.05, hyperball=True, compile=True)
+    opt_e.materialize()
+    opt_c.materialize()
+
+    # No permanent per-bucket grad_buf or short_inv; scratch is lazily allocated on step().
+    assert len(opt_e._grad_scratch) == 0
+    for b in opt_e._bucket_cache.values():
+        assert not hasattr(b, "grad_buf")
+        assert not hasattr(b, "short_inv")
+
+    with torch.no_grad():
+        for pe, pc in zip(params_eager, params_comp):
+            pe.data = pe.data.to(torch.bfloat16)
+            pc.data = pc.data.to(torch.bfloat16)
+
+    for _ in range(2):
+        for pe, pc in zip(params_eager, params_comp):
+            g = torch.randn_like(pe)
+            pe.grad = g.clone()
+            pc.grad = g.clone()
+        opt_e.step()
+        opt_c.step()
+
+    # Shared scratch buffer is sized to the largest single bucket, NOT the sum of all buckets.
+    max_bucket_numel = max(b.master.numel() for b in opt_e._bucket_cache.values())
+    total_numel = sum(b.master.numel() for b in opt_e._bucket_cache.values())
+    assert total_numel > max_bucket_numel
+    assert list(opt_e._grad_scratch.keys()) == [(torch.device("cpu"), torch.float32)]
+    assert opt_e._grad_scratch[(torch.device("cpu"), torch.float32)].numel() == max_bucket_numel
+
+    # Compiled optimizer uses native BF16 grad scratch (fusing FP32 cast inside compiled kernel).
+    assert list(opt_c._grad_scratch.keys()) == [(torch.device("cpu"), torch.bfloat16)]
+    assert opt_c._grad_scratch[(torch.device("cpu"), torch.bfloat16)].numel() == max_bucket_numel
+
+    for pe, pc in zip(params_eager, params_comp):
+        assert torch.allclose(
+            opt_c.state[pc]["master"], opt_e.state[pe]["master"], atol=1e-5, rtol=1e-5
+        )
+
+    # Mixed-dtype bucket (FP32 tall + BF16 wide sharing canonical shape (12, 8)) uses grouped _foreach_copy_.
+    w_f32 = nn.Parameter(torch.randn(12, 8, dtype=torch.float32))
+    w_bf16 = nn.Parameter(torch.randn(8, 12, dtype=torch.bfloat16))
+    opt_mix = NorMuonH([w_f32, w_bf16], lr=0.05, hyperball=True)
+    w_f32.grad = torch.randn_like(w_f32)
+    w_bf16.grad = torch.randn_like(w_bf16)
+
+    foreach_calls: list[list[torch.dtype]] = []
+    orig_foreach = optim_mod._foreach_copy_
+
+    def spy_foreach(dst: list[torch.Tensor], src: list[torch.Tensor]) -> None:
+        foreach_calls.append([t.dtype for t in dst])
+        orig_foreach(dst, src)
+
+    monkeypatch.setattr(optim_mod, "_foreach_copy_", spy_foreach)
+    opt_mix.step()
+    assert len(foreach_calls) == 2
+    assert {tuple(c) for c in foreach_calls} == {(torch.float32,), (torch.bfloat16,)}
+
+
+@pytest.mark.mps
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_normuonh_and_nadam_evict_stale_buckets_on_device_move() -> None:
+    w = nn.Parameter(torch.randn(12, 8))
+    v = nn.Parameter(torch.randn(16))
+    opt_m = NorMuonH([w], lr=0.05, hyperball=True)
+    opt_n = NAdam([v], lr=0.05)
+
+    w.grad = torch.randn_like(w)
+    v.grad = torch.randn_like(v)
+    opt_m.step()
+    opt_n.step()
+    assert len(opt_m._bucket_cache) == 1
+    assert len(opt_n._bucket_cache) == 1
+
+    # Move params to MPS and step: old CPU buckets and scratch must be evicted.
+    with torch.no_grad():
+        w.data = w.data.to("mps")
+        v.data = v.data.to("mps")
+    w.grad = torch.randn_like(w)
+    v.grad = torch.randn_like(v)
+    opt_m.step()
+    opt_n.step()
+
+    assert len(opt_m._bucket_cache) == 1
+    assert len(opt_n._bucket_cache) == 1
+    assert next(iter(opt_m._bucket_cache.values())).device.type == "mps"
+    assert next(iter(opt_n._bucket_cache.values())).device.type == "mps"
+    assert all(dev.type == "mps" for dev, _ in opt_m._grad_scratch)
+
+
+def test_nadam_no_pinned_host_buffer_consecutive_steps_and_version_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sprout.optim as optim_mod
+
+    torch.manual_seed(71)
+    p_eager = nn.Parameter(torch.randn(64, dtype=torch.float32))
+    p_comp = nn.Parameter(p_eager.detach().clone())
+
+    opt_e = NAdam([p_eager], lr=0.05, min_val=-1.5, compile=False)
+    opt_c = NAdam([p_comp], lr=0.05, min_val=-1.5, compile=True)
+
+    # Consecutive steps with varying LR must match eager exactly with zero mutable host staging buffer.
+    for step_idx, lr in enumerate((0.05, 0.02, 0.08, 0.01, 0.03), start=1):
+        opt_e.param_groups[0]["lr"] = lr
+        opt_c.param_groups[0]["lr"] = lr
+        g = torch.randn_like(p_eager)
+        p_eager.grad = g.clone()
+        p_comp.grad = g.clone()
+        opt_e.step()
+        opt_c.step()
+
+        bucket = next(iter(opt_c._bucket_cache.values()))
+        assert not hasattr(bucket, "step_coeffs_cpu")
+        assert bucket.step_coeffs.device == p_comp.device
+        assert all(v.device == p_comp.device and v.ndim == 0 for v in bucket.step_coeffs_views)
+        assert bucket.step == step_idx
+        assert torch.allclose(p_comp.detach(), p_eager.detach(), atol=1e-6, rtol=1e-6)
+
+    # Chunked huge-param path must use p0.view(-1) so autograd _version tracking is preserved.
+    big = nn.Parameter(torch.randn((16, 8), dtype=torch.float32))
+    opt_big = NAdam([big], lr=0.03)
+    opt_big.materialize()
+    v_before = big._version
+    big.grad = torch.randn_like(big)
+    with monkeypatch.context() as mp:
+        mp.setattr(optim_mod, "_NADAM_CHUNK_NUMEL", 32)
+        opt_big.step()
+    assert big._version > v_before
+
+
+def test_normuonh_max_bucket_elements_partitioning_and_parity() -> None:
+    torch.manual_seed(83)
+    with pytest.raises(ValueError, match="max_bucket_elements"):
+        NorMuonH([nn.Parameter(torch.randn(8, 6))], max_bucket_elements=0)
+
+    # 5 tall (16x8 = 128 elems), 4 wide (8x16 = 128 elems, same canonical shape (16, 8)),
+    # plus 1 oversized 3D tensor (6x16x8 = 768 elems > cap=300) sharing canonical shape (16, 8).
+    def _make_params() -> list[nn.Parameter]:
+        torch.manual_seed(83)
+        tall = [nn.Parameter(torch.randn(16, 8)) for _ in range(5)]
+        wide = [nn.Parameter(torch.randn(8, 16)) for _ in range(4)]
+        oversized = [nn.Parameter(torch.randn(6, 16, 8))]
+        return tall + wide + oversized
+
+    cap = 300  # Fits at most 2 matrices of 128 elems (256 <= 300); oversized (768) gets singleton.
+    for use_compile in (False, True):
+        p_full = _make_params()
+        p_part = _make_params()
+
+        opt_full = NorMuonH(p_full, lr=0.05, hyperball=True, compile=use_compile, max_bucket_elements=None)
+        opt_part = NorMuonH(p_part, lr=0.05, hyperball=True, compile=use_compile, max_bucket_elements=cap)
+        opt_full.materialize()
+        opt_part.materialize()
+
+        assert len(opt_full._bucket_cache) == 1
+        assert len(opt_part._bucket_cache) > 1
+        for b in opt_part._bucket_cache.values():
+            if len(b.params) > 1:
+                assert b.master.numel() <= cap
+            else:
+                # Single matrix larger than cap is never split.
+                assert b.master.numel() == b.params[0].numel()
+        # Oversized 3D tensor must remain intact in its own singleton bucket.
+        oversized_buckets = [
+            b for b in opt_part._bucket_cache.values() if any(p is p_part[-1] for p in b.params)
+        ]
+        assert len(oversized_buckets) == 1 and len(oversized_buckets[0].params) == 1
+
+        for step_idx in range(3):
+            if step_idx == 2:
+                opt_full.param_groups[0]["lr"] = 0.0
+                opt_part.param_groups[0]["lr"] = 0.0
+            for pf, pp in zip(p_full, p_part):
+                g = torch.randn_like(pf)
+                pf.grad = g.clone()
+                pp.grad = g.clone()
+            opt_full.step()
+            opt_part.step()
+
+        # Bounded shared scratch is strictly smaller than unpartitioned bucket scratch.
+        scratch_full = opt_full._grad_scratch[(torch.device("cpu"), torch.float32)].numel()
+        scratch_part = opt_part._grad_scratch[(torch.device("cpu"), torch.float32)].numel()
+        assert scratch_part < scratch_full
+
+        for pf, pp in zip(p_full, p_part):
+            assert torch.allclose(pp.detach(), pf.detach(), atol=1e-6, rtol=1e-6)
+            assert torch.allclose(opt_part.state[pp]["master"], opt_full.state[pf]["master"], atol=1e-6)
+            assert torch.allclose(
+                opt_part.state[pp]["momentum"], opt_full.state[pf]["momentum"], atol=1e-6
+            )
+            assert torch.allclose(
+                opt_part.state[pp]["second_moment"], opt_full.state[pf]["second_moment"], atol=1e-6
+            )
+
+
+@pytest.mark.parametrize("momentum_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_normuonh_bf16_load_state_dict_exact_zero_diff(
+    momentum_dtype: torch.dtype,
+    use_fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5 steps -> state_dict -> fresh BF16 optimizer load_state_dict -> 5 steps gives exact 0.0 diff."""
+    torch.manual_seed(101)
+    w_tall = nn.Parameter(torch.randn(16, 8, dtype=torch.float32))
+    w_wide = nn.Parameter(torch.randn(6, 12, dtype=torch.float32))
+    w_3d = nn.Parameter(torch.eye(6, dtype=torch.float32).unsqueeze(0).expand(3, -1, -1).clone())
+    w_ctrl = nn.Parameter(torch.randn(10, 8, dtype=torch.float32))
+
+    opt = NorMuonH(
+        [
+            {"params": [w_tall, w_wide, w_3d], "lr": 0.05, "hyperball": True},
+            {"params": [w_ctrl], "lr": 0.02, "hyperball": False},
+        ],
+        momentum_dtype=momentum_dtype,
+    )
+    opt.materialize()
+    params = [w_tall, w_wide, w_3d, w_ctrl]
+    with torch.no_grad():
+        for p in params:
+            p.data = p.data.to(torch.bfloat16)
+
+    for _ in range(5):
+        for p in params:
+            p.grad = torch.randn_like(p)
+        opt.step()
+
+    ckpt = copy.deepcopy(opt.state_dict())
+    snap_bf16 = [p.detach().clone() for p in params]
+
+    # Prepare 5 deterministic future gradients.
+    future_grads = [[torch.randn_like(p) for p in params] for _ in range(5)]
+
+    # Continue original optimizer for 5 more steps.
+    for step_grads in future_grads:
+        for p, g in zip(params, step_grads):
+            p.grad = g.clone()
+        opt.step()
+
+    # Fresh BF16 params + fresh optimizer (pre-materialized to verify cache/scratch eviction too).
+    params_res = [nn.Parameter(t.clone()) for t in snap_bf16]
+    opt_res = NorMuonH(
+        [
+            {"params": params_res[:3], "lr": 0.05, "hyperball": True},
+            {"params": params_res[3:], "lr": 0.02, "hyperball": False},
+        ],
+        momentum_dtype=momentum_dtype,
+    )
+    opt_res.materialize()
+
+    with monkeypatch.context() as mp, warnings.catch_warnings():
+        if use_fallback:
+            warnings.simplefilter("ignore", FutureWarning)
+            mp.setattr(torch.optim, "preserve_state_dtype_on_load", None, raising=False)
+        opt_res.load_state_dict(ckpt)
+
+    assert opt_res._fast_plan is None
+    assert len(opt_res._bucket_cache) == 0
+    assert len(opt_res._grad_scratch) == 0
+    for pr in params_res:
+        st = opt_res.state[pr]
+        assert st["master"].dtype == torch.float32
+        assert st["radius"].dtype == torch.float32
+        assert st["second_moment"].dtype == torch.float32
+        assert st["spectral_vector"].dtype == torch.float32
+        assert st["momentum"].dtype == momentum_dtype
+
+    for step_grads in future_grads:
+        for pr, g in zip(params_res, step_grads):
+            pr.grad = g.clone()
+        opt_res.step()
+
+    for p_ref, p_res in zip(params, params_res):
+        assert (p_res.detach().float() - p_ref.detach().float()).abs().max().item() == 0.0
+        assert (
+            (opt_res.state[p_res]["master"] - opt.state[p_ref]["master"]).abs().max().item() == 0.0
+        )
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_nadam_bf16_load_state_dict_exact_zero_diff(
+    use_fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5 steps -> state_dict -> fresh BF16 NAdam load_state_dict -> 5 steps gives exact 0.0 diff."""
+    torch.manual_seed(102)
+    p_gain = nn.Parameter(torch.full((16,), 0.3, dtype=torch.float32))
+    p_emb = nn.Parameter(torch.randn(12, 8, dtype=torch.float32))
+
+    opt = NAdam(
+        [
+            {"params": [p_gain], "lr": 0.05, "min_val": 0.05},
+            {"params": [p_emb], "lr": 0.02, "min_val": None},
+        ]
+    )
+    opt.materialize()
+    params = [p_gain, p_emb]
+    with torch.no_grad():
+        for p in params:
+            p.data = p.data.to(torch.bfloat16)
+
+    for _ in range(5):
+        for p in params:
+            p.grad = torch.randn_like(p)
+        opt.step()
+
+    ckpt = copy.deepcopy(opt.state_dict())
+    snap_bf16 = [p.detach().clone() for p in params]
+    future_grads = [[torch.randn_like(p) for p in params] for _ in range(5)]
+
+    for step_grads in future_grads:
+        for p, g in zip(params, step_grads):
+            p.grad = g.clone()
+        opt.step()
+
+    params_res = [nn.Parameter(t.clone()) for t in snap_bf16]
+    opt_res = NAdam(
+        [
+            {"params": [params_res[0]], "lr": 0.05, "min_val": 0.05},
+            {"params": [params_res[1]], "lr": 0.02, "min_val": None},
+        ]
+    )
+    opt_res.materialize()
+
+    with monkeypatch.context() as mp, warnings.catch_warnings():
+        if use_fallback:
+            warnings.simplefilter("ignore", FutureWarning)
+            mp.setattr(torch.optim, "preserve_state_dtype_on_load", None, raising=False)
+        opt_res.load_state_dict(ckpt)
+
+    assert opt_res._fast_plan is None
+    assert len(opt_res._bucket_cache) == 0
+    for pr in params_res:
+        st = opt_res.state[pr]
+        assert st["master"].dtype == torch.float32
+        assert st["exp_avg"].dtype == torch.float32
+        assert st["exp_avg_sq"].dtype == torch.float32
+
+    for step_grads in future_grads:
+        for pr, g in zip(params_res, step_grads):
+            pr.grad = g.clone()
+        opt_res.step()
+
+    for p_ref, p_res in zip(params, params_res):
+        assert (p_res.detach().float() - p_ref.detach().float()).abs().max().item() == 0.0
+        assert (
+            (opt_res.state[p_res]["master"] - opt.state[p_ref]["master"]).abs().max().item() == 0.0
+        )
+
+
+def test_normuonh_compile_bumps_dynamo_cache_size_limit() -> None:
+    dynamo = getattr(torch, "_dynamo", None)
+    dynamo_cfg = getattr(dynamo, "config", None)
+    if dynamo_cfg is None or not hasattr(dynamo_cfg, "cache_size_limit"):
+        pytest.skip("torch._dynamo.config.cache_size_limit not available")
+
+    w = nn.Parameter(torch.randn(8, 6))
+    orig_limit = int(dynamo_cfg.cache_size_limit)
+    try:
+        dynamo_cfg.cache_size_limit = 8
+        NorMuonH([w], compile=False)
+        assert int(dynamo_cfg.cache_size_limit) == 8
+        NorMuonH([w], compile=True)
+        assert int(dynamo_cfg.cache_size_limit) >= 32
+
+        # Never lowers an already-higher user-configured limit.
+        dynamo_cfg.cache_size_limit = 64
+        NorMuonH([w], compile=True)
+        assert int(dynamo_cfg.cache_size_limit) == 64
+    finally:
+        dynamo_cfg.cache_size_limit = orig_limit

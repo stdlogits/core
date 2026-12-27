@@ -8,6 +8,7 @@ recurrence, and signature-probed optional CUDA ``fla`` dispatch.
 
 from __future__ import annotations
 
+import functools
 import inspect
 from typing import Any, cast
 
@@ -18,75 +19,145 @@ from ._device import solve_triangular_lower_unit, work_dtype
 
 GDN_WY_CHUNK_SIZE = 64
 
-# --- Optional CUDA FLA kernel discovery (graceful fallback if not installed) ---------------------
+# --- Optional CUDA FLA kernel discovery (lazy so `import sprout` stays pure-PyTorch) -------------
 
-try:
-    from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
-        chunk_gated_delta_rule as _fla_chunk_gdn,
-    )
-except (ImportError, OSError):
-    _fla_chunk_gdn = None
+_FLA_LOADED: bool = False
+_fla_chunk_gdn: Any = None
+_fla_rec_gdn: Any = None
+_fla_fused_gdn_gate: Any = None
+_fla_causal_conv1d: Any = None
+_FLA_GDN_HAS_NEG_EIG: bool = False
+_FLA_GDN_HAS_GATE_IN_KERNEL: bool = False
+_FLA_GDN_HAS_INITIAL_STATE: bool = False
+_FLA_GDN_HAS_STATE_V_FIRST: bool = False
+_FLA_GDN_HAS_DISABLE_RECOMPUTE: bool = False
+_FLA_CONV_HAS_FUSED_L2NORM: bool = False
 
-try:
-    from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
-        fused_recurrent_gated_delta_rule as _fla_rec_gdn,
-    )
-except (ImportError, OSError):
-    _fla_rec_gdn = None
 
-try:
-    from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
-        fused_gdn_gate as _fla_fused_gdn_gate,
-    )
-except (ImportError, OSError):
-    _fla_fused_gdn_gate = None
-
-try:
-    from fla.modules.causal_conv1d import (  # type: ignore[import-not-found]
-        causal_conv1d as _fla_causal_conv1d,
-    )
-except (ImportError, OSError):
-    _fla_causal_conv1d = None
+@functools.cache
+def _fn_params(fn: Any) -> frozenset[str]:
+    if fn is None:
+        return frozenset()
+    try:
+        return frozenset(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        return frozenset()
 
 
 def _has_params(fn: Any, names: tuple[str, ...]) -> bool:
+    params = _fn_params(fn)
+    return all(name in params for name in names)
+
+
+@functools.cache
+def _fn_has_gate_in_kernel(fn: Any) -> bool:
+    """Whether a FLA GDN kernel accepts ``use_gate_in_kernel`` / ``A_log`` / ``dt_bias``.
+
+    Handles both direct parameters (``fused_recurrent_gated_delta_rule``) and ``**kwargs``
+    wrappers (``chunk_gated_delta_rule`` in custom FLA forks, which forward those kwargs into
+    ``ChunkGatedDeltaRuleFunction.forward`` / ``chunk_gated_delta_rule_fwd``), without false
+    positives on upstream FLA builds whose underlying forward functions lack them.
+    """
     if fn is None:
         return False
+    gate_params = ("A_log", "dt_bias", "use_gate_in_kernel")
+    if _has_params(fn, gate_params):
+        return True
     try:
-        sig = inspect.signature(fn)
+        raw = inspect.unwrap(fn)
+        sig = inspect.signature(raw)
     except (TypeError, ValueError):
         return False
-    return all(name in sig.parameters for name in names)
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return False
+    globs = getattr(raw, "__globals__", None)
+    if isinstance(globs, dict):
+        fn_cls = globs.get("ChunkGatedDeltaRuleFunction")
+        fwd = getattr(fn_cls, "forward", None) if fn_cls is not None else None
+        if fwd is not None and _has_params(fwd, gate_params):
+            return True
+        fwd_fn = globs.get("chunk_gated_delta_rule_fwd")
+        if fwd_fn is not None and _has_params(fwd_fn, gate_params):
+            return True
+    return False
 
 
-_FLA_GDN_HAS_NEG_EIG = _has_params(
-    _fla_chunk_gdn, ("allow_neg_eigval", "use_beta_sigmoid_in_kernel")
-)
-_FLA_GDN_HAS_GATE_IN_KERNEL = _has_params(
-    _fla_chunk_gdn, ("A_log", "dt_bias", "use_gate_in_kernel")
-)
-_FLA_GDN_HAS_INITIAL_STATE = _has_params(_fla_chunk_gdn, ("initial_state", "output_final_state"))
-_FLA_CONV_HAS_FUSED_L2NORM = _has_params(
-    _fla_causal_conv1d, ("l2norm_head_dim", "l2norm_channels", "split_outputs")
-)
+def _ensure_fla_loaded() -> None:
+    """Lazily import optional CUDA FLA kernels on first CUDA dispatch or availability check."""
+    global _FLA_LOADED
+    global _fla_chunk_gdn, _fla_rec_gdn, _fla_fused_gdn_gate, _fla_causal_conv1d
+    global _FLA_GDN_HAS_NEG_EIG, _FLA_GDN_HAS_GATE_IN_KERNEL, _FLA_GDN_HAS_INITIAL_STATE
+    global _FLA_GDN_HAS_STATE_V_FIRST, _FLA_GDN_HAS_DISABLE_RECOMPUTE, _FLA_CONV_HAS_FUSED_L2NORM
+    if _FLA_LOADED:
+        return
+    _FLA_LOADED = True
+    if _fla_chunk_gdn is None:
+        try:
+            from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
+                chunk_gated_delta_rule as _chunk,
+            )
+
+            _fla_chunk_gdn = _chunk
+        except (ImportError, OSError):
+            pass
+    if _fla_rec_gdn is None:
+        try:
+            from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
+                fused_recurrent_gated_delta_rule as _rec,
+            )
+
+            _fla_rec_gdn = _rec
+        except (ImportError, OSError):
+            pass
+    if _fla_fused_gdn_gate is None:
+        try:
+            from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
+                fused_gdn_gate as _gate,
+            )
+
+            _fla_fused_gdn_gate = _gate
+        except (ImportError, OSError):
+            pass
+    if _fla_causal_conv1d is None:
+        try:
+            from fla.modules.causal_conv1d import (  # type: ignore[import-not-found]
+                causal_conv1d as _conv,
+            )
+
+            _fla_causal_conv1d = _conv
+        except (ImportError, OSError):
+            pass
+
+    _FLA_GDN_HAS_NEG_EIG = _has_params(
+        _fla_chunk_gdn, ("allow_neg_eigval", "use_beta_sigmoid_in_kernel")
+    )
+    _FLA_GDN_HAS_GATE_IN_KERNEL = _fn_has_gate_in_kernel(_fla_chunk_gdn)
+    _FLA_GDN_HAS_INITIAL_STATE = _has_params(_fla_chunk_gdn, ("initial_state", "output_final_state"))
+    _FLA_GDN_HAS_STATE_V_FIRST = _has_params(_fla_chunk_gdn, ("state_v_first",))
+    _FLA_GDN_HAS_DISABLE_RECOMPUTE = _has_params(_fla_chunk_gdn, ("disable_recompute",))
+    _FLA_CONV_HAS_FUSED_L2NORM = _has_params(
+        _fla_causal_conv1d, ("l2norm_head_dim", "l2norm_channels", "split_outputs")
+    )
 
 
 def fla_gdn_available() -> bool:
     """Whether optional CUDA FLA gated delta rule kernels are available."""
+    _ensure_fla_loaded()
     return _fla_chunk_gdn is not None
 
 
 def fla_conv_available() -> bool:
     """Whether optional CUDA FLA causal_conv1d kernels are available."""
+    _ensure_fla_loaded()
     return _fla_causal_conv1d is not None
 
 
 def should_use_fla_gdn(device: torch.device, seq_len: int, head_dim: int) -> bool:
     """Dispatch to FLA on CUDA at shapes (T >= 32 or head_dim >= 32) where it beats WY."""
     return (
-        fla_gdn_available()
-        and device.type == "cuda"
+        device.type == "cuda"
         and (seq_len >= 32 or head_dim >= 32)
+        and fla_gdn_available()
     )
 
 
@@ -99,7 +170,10 @@ def should_use_fla_conv(
     fused_l2norm: bool = False,
 ) -> bool:
     """Dispatch to FLA Triton causal_conv1d on CUDA when shape fits kernel constraints."""
-    if _fla_causal_conv1d is None or device.type != "cuda":
+    if device.type != "cuda":
+        return False
+    _ensure_fla_loaded()
+    if _fla_causal_conv1d is None:
         return False
     if conv_size not in (2, 3, 4) or seq_len < 4:
         return False
@@ -345,13 +419,10 @@ def _fla_gate_call(
 
 def gdn_decay(raw_a: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
     """Compute log-decay ``g = -exp(A_log) * softplus(raw_a + dt_bias)`` (``[B, T, H]``, ``<= 0``)."""
-    if (
-        _fla_fused_gdn_gate is not None
-        and raw_a.device.type == "cuda"
-        and raw_a.dtype != torch.float64
-        and raw_a.ndim == 3
-    ):
-        return _fla_gate_call(raw_a, A_log.float(), dt_bias.float(), torch.float32)
+    if raw_a.device.type == "cuda" and raw_a.dtype != torch.float64 and raw_a.ndim == 3:
+        _ensure_fla_loaded()
+        if _fla_fused_gdn_gate is not None:
+            return _fla_gate_call(raw_a, A_log.float(), dt_bias.float(), torch.float32)
     w_dt = work_dtype(raw_a.dtype)
     a_w = raw_a.to(w_dt)
     al_w = A_log.to(w_dt)
@@ -380,70 +451,86 @@ def fla_gdn_recurrence(
     Accepts ``[B, T, H, D]`` layout for ``q, k, v`` and ``[B, T, H]`` for ``beta``/``b_logits``
     and ``decay``/``raw_decay``.
     """
-    assert _fla_chunk_gdn is not None
+    if _fla_chunk_gdn is None and _fla_rec_gdn is None:
+        _ensure_fla_loaded()
+    assert _fla_chunk_gdn is not None or _fla_rec_gdn is not None
     T = q.shape[1]
     compute_dtype = (
         q.dtype if q.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.float32
     )
 
-    # Signature-probed fast path with fused beta sigmoid / negative eigenvalues / gate in kernel.
-    if _FLA_GDN_HAS_NEG_EIG and b_logits is not None and initial_state is None:
-        kwargs: dict[str, Any] = {
-            "q": q.to(compute_dtype).contiguous(),
-            "k": k.to(compute_dtype).contiguous(),
-            "v": v.to(compute_dtype).contiguous(),
-            "beta": b_logits.float().contiguous(),
-            "scale": scale,
-            "output_final_state": output_final_state,
-            "use_qk_l2norm_in_kernel": False,
-            "use_beta_sigmoid_in_kernel": True,
-            "allow_neg_eigval": True,
-            "state_v_first": False,
-            "disable_recompute": False,
-        }
-        if (
-            _FLA_GDN_HAS_GATE_IN_KERNEL
-            and raw_decay is not None
-            and A_log is not None
-            and dt_bias is not None
-        ):
-            kwargs["g"] = raw_decay.contiguous()
-            kwargs["A_log"] = A_log
-            kwargs["dt_bias"] = dt_bias
-            kwargs["use_gate_in_kernel"] = True
-        else:
-            if decay is None:
-                assert raw_decay is not None and A_log is not None and dt_bias is not None
-                decay = gdn_decay(raw_decay, A_log, dt_bias)
-            kwargs["g"] = decay.float().contiguous()
-            if _FLA_GDN_HAS_GATE_IN_KERNEL:
-                kwargs["use_gate_in_kernel"] = False
-        out, st = _fla_chunk_gdn(**kwargs)
-        return cast(torch.Tensor, out), cast(torch.Tensor | None, st)
+    prefer_rec = (
+        _fla_rec_gdn is not None
+        and not torch.is_grad_enabled()
+        and (T <= 16 or ((output_final_state or initial_state is not None) and T <= 64))
+    )
+    rec_params = _fn_params(_fla_rec_gdn) if prefer_rec else frozenset()
+    rec_ok = (
+        prefer_rec
+        and {"q", "k", "v", "g", "beta", "scale"}.issubset(rec_params)
+        and (initial_state is None or "initial_state" in rec_params)
+        and (not output_final_state or "output_final_state" in rec_params)
+    )
+    fn = _fla_rec_gdn if rec_ok else _fla_chunk_gdn
+    assert fn is not None
+    fn_params = rec_params if rec_ok else _fn_params(fn)
 
-    # Upstream FLA fallback: precomputed g and beta, supporting initial_state and recurrent decode.
-    if decay is None:
-        assert raw_decay is not None and A_log is not None and dt_bias is not None
-        decay = gdn_decay(raw_decay, A_log, dt_bias)
-    if beta is None:
-        assert b_logits is not None
-        beta = 2.0 * torch.sigmoid(b_logits.float())
-    fn = (
-        _fla_rec_gdn
-        if (_fla_rec_gdn is not None and (T <= 16 or (initial_state is not None and T <= 64)))
-        else _fla_chunk_gdn
-    )
-    out, st = fn(
-        q=q.to(compute_dtype).contiguous(),
-        k=k.to(compute_dtype).contiguous(),
-        v=v.to(compute_dtype).contiguous(),
-        g=decay.float().contiguous(),
-        beta=beta.float().contiguous(),
-        scale=scale,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        use_qk_l2norm_in_kernel=False,
-    )
+    has_neg_eig = "allow_neg_eigval" in fn_params and "use_beta_sigmoid_in_kernel" in fn_params
+    has_gate_in_kernel = _fn_has_gate_in_kernel(fn)
+
+    kwargs: dict[str, Any] = {
+        "q": q.to(compute_dtype).contiguous(),
+        "k": k.to(compute_dtype).contiguous(),
+        "v": v.to(compute_dtype).contiguous(),
+        "scale": scale,
+    }
+    if initial_state is not None:
+        if "initial_state" not in fn_params:
+            raise ValueError("Selected FLA GDN kernel does not support initial_state")
+        kwargs["initial_state"] = initial_state
+    elif "initial_state" in fn_params:
+        kwargs["initial_state"] = None
+    if output_final_state:
+        if "output_final_state" not in fn_params:
+            raise ValueError("Selected FLA GDN kernel does not support output_final_state")
+        kwargs["output_final_state"] = True
+    elif "output_final_state" in fn_params:
+        kwargs["output_final_state"] = False
+    if "use_qk_l2norm_in_kernel" in fn_params:
+        kwargs["use_qk_l2norm_in_kernel"] = False
+    if "state_v_first" in fn_params:
+        kwargs["state_v_first"] = False
+    if "disable_recompute" in fn_params:
+        kwargs["disable_recompute"] = False
+
+    if has_neg_eig and b_logits is not None:
+        kwargs["beta"] = b_logits.float().contiguous()
+        kwargs["use_beta_sigmoid_in_kernel"] = True
+        kwargs["allow_neg_eigval"] = True
+    else:
+        if beta is None:
+            assert b_logits is not None
+            beta = 2.0 * torch.sigmoid(b_logits.float())
+        kwargs["beta"] = beta.float().contiguous()
+        if "use_beta_sigmoid_in_kernel" in fn_params:
+            kwargs["use_beta_sigmoid_in_kernel"] = False
+        if "allow_neg_eigval" in fn_params:
+            kwargs["allow_neg_eigval"] = False
+
+    if has_gate_in_kernel and raw_decay is not None and A_log is not None and dt_bias is not None:
+        kwargs["g"] = raw_decay.contiguous()
+        kwargs["A_log"] = A_log.float()
+        kwargs["dt_bias"] = dt_bias.float()
+        kwargs["use_gate_in_kernel"] = True
+    else:
+        if decay is None:
+            assert raw_decay is not None and A_log is not None and dt_bias is not None
+            decay = gdn_decay(raw_decay, A_log, dt_bias)
+        kwargs["g"] = decay.float().contiguous()
+        if has_gate_in_kernel:
+            kwargs["use_gate_in_kernel"] = False
+
+    out, st = fn(**kwargs)
     return cast(torch.Tensor, out), cast(torch.Tensor | None, st)
 
 
@@ -781,35 +868,29 @@ def gdn_recurrence(
             or (raw_decay is not None and A_log is not None and dt_bias is not None)
         )
         and (beta_h is not None or b_logits is not None)
-        and (initial_state is None or _FLA_GDN_HAS_INITIAL_STATE)
     )
     if can_use_fla:
-        decay_bth = (
-            None
-            if (
-                _FLA_GDN_HAS_NEG_EIG
-                and _FLA_GDN_HAS_GATE_IN_KERNEL
-                and initial_state is None
-                and b_logits is not None
-                and raw_decay is not None
-                and A_log is not None
-                and dt_bias is not None
+        need_state_params = (
+            (("initial_state",) if initial_state is not None else ())
+            + (("output_final_state",) if output_final_state else ())
+        )
+        if need_state_params:
+            will_use_rec = (
+                _fla_rec_gdn is not None
+                and not torch.is_grad_enabled()
+                and (T <= 16 or ((output_final_state or initial_state is not None) and T <= 64))
+                and _has_params(_fla_rec_gdn, ("q", "k", "v", "g", "beta", "scale") + need_state_params)
             )
-            else (decay_h.transpose(1, 2) if decay_h is not None else None)
-        )
-        beta_bth = (
-            None
-            if (_FLA_GDN_HAS_NEG_EIG and initial_state is None and b_logits is not None)
-            else (beta_h.transpose(1, 2) if beta_h is not None else None)
-        )
+            can_use_fla = will_use_rec or _has_params(_fla_chunk_gdn, need_state_params)
+    if can_use_fla:
         out, st = fla_gdn_recurrence(
             q=q_h.transpose(1, 2),
             k=k_h.transpose(1, 2),
             v=v_h.transpose(1, 2),
             scale=1.0,
-            beta=beta_bth,
+            beta=None if beta_h is None else beta_h.transpose(1, 2),
             b_logits=b_logits,
-            decay=decay_bth,
+            decay=None if decay_h is None else decay_h.transpose(1, 2),
             raw_decay=raw_decay,
             A_log=A_log,
             dt_bias=dt_bias,

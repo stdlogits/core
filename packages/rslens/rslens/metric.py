@@ -38,15 +38,9 @@ FLOOR: float = 0.1
 _W_CACHE_MAX: int = 4
 
 
-def _eigh_device(d: int, ref_device: torch.device, device: torch.device | str | None = None) -> torch.device:
-    """Resolve FP64 eigendecomposition device: CUDA when ``d >= 128`` (or explicitly on CUDA), else ``f64_device``."""
-    if device is not None:
-        return f64_device(device)
-    if ref_device.type == "cuda":
-        return ref_device
-    if d >= 128 and torch.cuda.is_available():
-        return torch.device("cuda")
-    return f64_device(ref_device)
+def _eigh_device(ref_device: torch.device, device: torch.device | str | None = None) -> torch.device:
+    """Resolve FP64 eigendecomposition device: honor explicit ``device``, else ``f64_device(ref_device)``."""
+    return f64_device(ref_device if device is None else device)
 
 
 def _out_dtype(dtype: torch.dtype, device: torch.device) -> torch.dtype:
@@ -85,22 +79,47 @@ class Sums:
         }
         self.n_docs: list[int] = [0, 0]
 
-    def state(self) -> dict[str, Any]:
-        """Return a plain dict snapshot suitable for serialization."""
-        return {"sums": {k: v.clone() for k, v in self.sums.items()}, "n_docs": list(self.n_docs)}
+    def state(
+        self,
+        device: torch.device | str | None = None,
+        *,
+        clone: bool = False,
+    ) -> dict[str, Any]:
+        """Return a plain dict snapshot suitable for serialization.
+
+        When ``device`` is provided (e.g. ``device="cpu"``), tensors are copied directly to that
+        device without an intermediate same-device ``.clone()`` (0 bytes extra GPU VRAM).
+        When ``device is None``, returns detached views unless ``clone=True``.
+        """
+        if device is not None:
+            dev = torch.device(device)
+            sums = {k: v.detach().to(device=dev, copy=True) for k, v in self.sums.items()}
+        elif clone:
+            sums = {k: v.detach().clone() for k, v in self.sums.items()}
+        else:
+            sums = {k: v.detach() for k, v in self.sums.items()}
+        return {"sums": sums, "n_docs": list(self.n_docs)}
 
     @classmethod
-    def from_state(cls, state: Mapping[str, Any], device: torch.device | str = "cpu") -> Sums:
+    def from_state(
+        cls,
+        state: Mapping[str, Any],
+        device: torch.device | str | None = "cpu",
+        *,
+        clone: bool = False,
+    ) -> Sums:
         """Restore a :class:`Sums` accumulator from :meth:`state`."""
-        dev = torch.device(device)
+        dev = None if device is None else torch.device(device)
         self = cls.__new__(cls)
         raw_sums: Mapping[str, torch.Tensor] = state["sums"]
         self.sums = {}
         for k, v in raw_sums.items():
-            if dev.type == "mps" and v.dtype == torch.float64:
-                self.sums[k] = v.float().to(dev)
+            if dev is None:
+                self.sums[k] = v.detach().clone() if clone else v.detach()
+            elif dev.type == "mps" and v.dtype == torch.float64:
+                self.sums[k] = v.detach().float().to(dev)
             else:
-                self.sums[k] = v.to(dev)
+                self.sums[k] = v.detach().to(dev)
         self.n_docs = [int(x) for x in state["n_docs"]]
         self.n_layers = int(self.sums["mid"].shape[1])
         self.d = int(self.sums["mid"].shape[2])
@@ -231,7 +250,7 @@ def from_cov(
     ref_dev = cov.device
     out_dt = _out_dtype(cov.dtype, ref_dev)
     d = int(cov.shape[0])
-    work = _eigh_device(d, ref_dev, device)
+    work = _eigh_device(ref_dev, device)
     cov_d = cov.detach().to(work).double()
     cov_d = 0.5 * (cov_d + cov_d.T)
 
@@ -265,14 +284,18 @@ def from_cov(
 
 
 @torch.no_grad()
-def unpack_metric(s2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def unpack_metric(
+    s2: torch.Tensor,
+    *,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(L, L_inv)`` satisfying ``L @ L.T == s2`` and ``L_inv @ L == I``."""
     pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(s2, "_metric_pack", None)
     if pack is not None and pack[0].device == s2.device and pack[0].dtype == s2.dtype:
         return pack
     dev = s2.device
     out_dt = _out_dtype(s2.dtype, dev)
-    work = _eigh_device(int(s2.shape[0]), dev)
+    work = _eigh_device(dev, device)
     sd = s2.detach().to(work).double()
     sd = 0.5 * (sd + sd.T)
     diag = sd.diagonal().clamp_min(TINY).sqrt()
@@ -352,8 +375,7 @@ def polar_matrix(
     """
     ref_dev = K.device
     out_dt = _out_dtype(K.dtype, ref_dev)
-    d = int(K.shape[0])
-    work = _eigh_device(d, ref_dev, device)
+    work = _eigh_device(ref_dev, device)
     kd = K.detach().to(work).double()
     gram = kd @ kd.T
     kap, U = torch.linalg.eigh(0.5 * (gram + gram.T))
@@ -389,8 +411,8 @@ def readout_gram(
         If ``True`` (final norm is a LayerNorm), subtract coordinate mean per row before Gram.
     """
     d = int(W_U.shape[1])
-    ref_dev = W_U.device if device is None else torch.device(device)
-    acc_dev = _eigh_device(d, ref_dev, device)
+    mm_dev = W_U.device if device is None else torch.device(device)
+    acc_dev = f64_device(mm_dev)
     step = max(1, int(chunk))
 
     if kept is not None:
@@ -407,13 +429,11 @@ def readout_gram(
     if n_rows == 0:
         return torch.zeros(d, d, dtype=torch.float64, device=acc_dev)
 
-    use_f64_mm = W_U.device.type != "mps" and W_U.dtype == torch.float64
+    use_f64_mm = mm_dev.type != "mps" and W_U.dtype == torch.float64
+    mm_dt = torch.float64 if use_f64_mm else torch.float32
     g_w: torch.Tensor | None = None
     if final_norm_weight is not None:
-        g_w = final_norm_weight.detach().to(
-            device=W_U.device,
-            dtype=torch.float64 if use_f64_mm else torch.float32,
-        )
+        g_w = final_norm_weight.detach().to(device=mm_dev, dtype=mm_dt)
 
     gram = torch.zeros(d, d, dtype=torch.float64, device=acc_dev)
     total = torch.zeros(d, dtype=torch.float64, device=acc_dev)
@@ -421,14 +441,9 @@ def readout_gram(
         for s in range(0, n_rows, step):
             e = min(n_rows, s + step)
             block = W_U[s:e] if row_idx is None else W_U.index_select(0, row_idx[s:e])
-            if use_f64_mm:
-                u = block.detach().double()
-                if g_w is not None:
-                    u = u * g_w
-            else:
-                u = block.detach().float()
-                if g_w is not None:
-                    u = u * g_w
+            u = block.detach().to(device=mm_dev, dtype=mm_dt)
+            if g_w is not None:
+                u = u * g_w
             if centred:
                 u = u - u.mean(dim=-1, keepdim=True)
             g_c = u.T @ u
@@ -460,24 +475,17 @@ def read_metric_matrix(
     """
     ref_dev = J.device
     out_dt = _out_dtype(J.dtype, ref_dev)
-    d = int(J.shape[1])
-    work = _eigh_device(d, ref_dev, device)
+    work = _eigh_device(ref_dev, device)
 
     Jd = J.detach().to(work).double()
     gram_d = gram.detach().to(work).double()
     Q = Jd.T @ gram_d @ Jd
 
-    # Compute L in FP64 directly from S_metric (or cached FP64 factor if available)
     pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(S_metric, "_metric_pack", None)
-    if pack is not None and pack[0].dtype == torch.float64:
-        L = pack[0].to(work)
+    if pack is not None:
+        L = pack[0].detach().to(work).double()
     else:
-        sd = S_metric.detach().to(work).double()
-        sd = 0.5 * (sd + sd.T)
-        diag = sd.diagonal().clamp_min(TINY).sqrt()
-        corr = sd / (diag[:, None] * diag[None, :])
-        lam_s, U_s = torch.linalg.eigh(0.5 * (corr + corr.T))
-        L = diag[:, None] * (U_s * lam_s.clamp_min(TINY).sqrt())
+        L = unpack_metric(S_metric, device=device)[0].detach().to(work).double()
 
     Qs = L.T @ Q @ L
     kap, U = torch.linalg.eigh(0.5 * (Qs + Qs.T))

@@ -306,3 +306,65 @@ def test_random_orthogonal_mps_fp32_and_mps_generator() -> None:
     q_cpu = Q.cpu()
     assert torch.allclose(q_cpu.transpose(-2, -1) @ q_cpu, eye, atol=1e-5)
     assert torch.allclose(q_cpu @ q_cpu.transpose(-2, -1), eye, atol=1e-5)
+
+
+def test_qk_dot_concentration_diagonal_chunking_parity_and_device_accum() -> None:
+    from sprout.diagnostics import _bilinear_concentration_head, _diagonal_concentration_head
+
+    gen_data = torch.Generator().manual_seed(88)
+    B, T, H, D = 3, 9, 2, 6
+    q = torch.randn((B, T, H, D), generator=gen_data, dtype=torch.float64)
+    k = torch.randn((B, T, H, D), generator=gen_data, dtype=torch.float64)
+
+    res_auto = qk_dot_concentration(
+        q, k, qk_bilinear=None, generator=torch.Generator().manual_seed(321), top_k=4, chunk_size=None
+    )
+    res_c1 = qk_dot_concentration(
+        q, k, qk_bilinear=None, generator=torch.Generator().manual_seed(321), top_k=4, chunk_size=1
+    )
+    res_c3 = qk_dot_concentration(
+        q, k, qk_bilinear=None, generator=torch.Generator().manual_seed(321), top_k=4, chunk_size=3
+    )
+    for key in ("top1_dot", "topk_dot", "rot_top1_dot", "rot_topk_dot"):
+        assert math.isclose(float(res_auto[key]), float(res_c1[key]), rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(float(res_auto[key]), float(res_c3[key]), rel_tol=1e-12, abs_tol=1e-12)
+
+    # Brute-force unchunked 5D reference check.
+    prod = (q.permute(0, 2, 1, 3).unsqueeze(3) * k.permute(0, 2, 1, 3).unsqueeze(2)).abs()
+    denom = prod.sum(dim=-1).clamp_min(1e-12)
+    ref_top1 = float((prod.max(dim=-1).values / denom).mean().item())
+    ref_topk = float((prod.topk(4, dim=-1).values.sum(dim=-1) / denom).mean().item())
+    assert math.isclose(float(res_c1["top1_dot"]), ref_top1, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(float(res_c1["topk_dot"]), ref_topk, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Head helpers return 0-D device tensors (no per-chunk .item() syncs).
+    t1_d, tk_d = _diagonal_concentration_head(q[:, :, 0, :], k[:, :, 0, :], 4, chunk_size=2)
+    assert isinstance(t1_d, torch.Tensor) and t1_d.ndim == 0
+    assert isinstance(tk_d, torch.Tensor) and tk_d.ndim == 0
+    bm = torch.randn((D, D), generator=gen_data, dtype=torch.float64)
+    t1_b, tk_b = _bilinear_concentration_head(q[:, :, 0, :], k[:, :, 0, :], bm, 4, chunk_size=2)
+    assert isinstance(t1_b, torch.Tensor) and t1_b.ndim == 0
+    assert isinstance(tk_b, torch.Tensor) and tk_b.ndim == 0
+
+
+@pytest.mark.parametrize("shape", [(2, 0, 3, 4), (0, 5, 3, 4)])
+@pytest.mark.parametrize("use_bilinear", [False, True])
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_qk_dot_concentration_empty_inputs_no_crash(
+    shape: tuple[int, int, int, int],
+    use_bilinear: bool,
+    chunk_size: int | None,
+) -> None:
+    B, T, H, D = shape
+    q = torch.empty((B, T, H, D), dtype=torch.float32)
+    k = torch.empty((B, T, H, D), dtype=torch.float32)
+    bm = torch.eye(D, dtype=torch.float32).unsqueeze(0).expand(H, -1, -1).clone() if use_bilinear else None
+
+    res = qk_dot_concentration(
+        q, k, qk_bilinear=bm, generator=torch.Generator().manual_seed(0), chunk_size=chunk_size
+    )
+    for key in ("top1_dot", "topk_dot", "rot_top1_dot", "rot_topk_dot"):
+        assert res[key] == 0.0
+
+    with pytest.raises(ValueError, match="chunk_size"):
+        qk_dot_concentration(q, k, qk_bilinear=bm, chunk_size=0)

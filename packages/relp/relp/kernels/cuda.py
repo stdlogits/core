@@ -7,6 +7,7 @@ Importing this module on CPU/MPS machines without Triton installed is safe: ``av
 
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import Any
 
@@ -1055,7 +1056,8 @@ def unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
     C = 16
     nb = (T + C - 1) // C
     out = torch.zeros_like(Lc)
-    _tril_inv_16[(M * nb,)](Lc, out, T * T, T, T, nb, C=C, num_warps=2)
+    with torch.cuda.device(Lc.device) if Lc.is_cuda else contextlib.nullcontext():
+        _tril_inv_16[(M * nb,)](Lc, out, T * T, T, T, nb, C=C, num_warps=2)
     was = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
@@ -1096,21 +1098,22 @@ def causal_conv1d_ntc(
     tc = xc if tail is None else tail.contiguous()
     tail_rep = 1 if tail is None else B // tc.shape[0]
     BT, BC = 32, 64
-    _causal_conv1d_ntc[(triton.cdiv(T, BT), triton.cdiv(C, BC), B)](
-        xc,
-        tc,
-        wc.contiguous(),
-        out,
-        B,
-        T,
-        C,
-        tail_rep,
-        K=K,
-        HAS_TAIL=(tail is not None),
-        BT=BT,
-        BC=BC,
-        num_warps=4,
-    )
+    with torch.cuda.device(xc.device) if xc.is_cuda else contextlib.nullcontext():
+        _causal_conv1d_ntc[(triton.cdiv(T, BT), triton.cdiv(C, BC), B)](
+            xc,
+            tc,
+            wc.contiguous(),
+            out,
+            B,
+            T,
+            C,
+            tail_rep,
+            K=K,
+            HAS_TAIL=(tail is not None),
+            BT=BT,
+            BC=BC,
+            num_warps=4,
+        )
     return out
 
 
@@ -1141,29 +1144,30 @@ def apply_conv_triton(
     BLOCK_T = 32 if T_x >= 32 else max(8, int(triton.next_power_of_2(max(1, T_x))))
     BLOCK_C = 64 if C_x >= 64 else max(16, int(triton.next_power_of_2(max(1, C_x))))
     grid = (B_x * K_d, triton.cdiv(T_x, BLOCK_T), triton.cdiv(C_x, BLOCK_C))
-    _conv1d_dw_causal_kernel[grid](
-        x,
-        conv_w,
-        out,
-        T_x,
-        C_x,
-        K_d,
-        sxb,
-        sxt,
-        sxk,
-        sxc,
-        conv_w.stride(0),
-        conv_w.stride(1),
-        sob,
-        sot,
-        sok,
-        soc,
-        K_SIZE=K,
-        IS_TRANSPOSE=is_transpose,
-        IS_FP64=(x.dtype == torch.float64),
-        BLOCK_T=BLOCK_T,
-        BLOCK_C=BLOCK_C,
-    )
+    with torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext():
+        _conv1d_dw_causal_kernel[grid](
+            x,
+            conv_w,
+            out,
+            T_x,
+            C_x,
+            K_d,
+            sxb,
+            sxt,
+            sxk,
+            sxc,
+            conv_w.stride(0),
+            conv_w.stride(1),
+            sob,
+            sot,
+            sok,
+            soc,
+            K_SIZE=K,
+            IS_TRANSPOSE=is_transpose,
+            IS_FP64=(x.dtype == torch.float64),
+            BLOCK_T=BLOCK_T,
+            BLOCK_C=BLOCK_C,
+        )
     return out
 
 
@@ -1190,31 +1194,51 @@ def delta_lw(
     L = torch.empty(B, hv, T, T, device=qk_k.device, dtype=torch.float32)
     W = torch.empty(B, hv, T, T, device=qk_k.device, dtype=qk_k.dtype if w_dtype is None else w_dtype)
     BT, BS = 32, 64
-    _delta_lw[(triton.cdiv(T, BS), triton.cdiv(T, BT), B * hv)](
-        qk_k.contiguous(),
-        kk_k.contiguous(),
-        gc.contiguous(),
-        beta.contiguous(),
-        L,
-        W,
-        T,
-        HK=hk,
-        HV=hv,
-        REP=hv // hk,
-        BT=BT,
-        BS=BS,
-        num_warps=4,
-    )
+    with torch.cuda.device(qk_k.device) if qk_k.is_cuda else contextlib.nullcontext():
+        _delta_lw[(triton.cdiv(T, BS), triton.cdiv(T, BT), B * hv)](
+            qk_k.contiguous(),
+            kk_k.contiguous(),
+            gc.contiguous(),
+            beta.contiguous(),
+            L,
+            W,
+            T,
+            HK=hk,
+            HV=hv,
+            REP=hv // hk,
+            BT=BT,
+            BS=BS,
+            num_warps=4,
+        )
     return L, W
 
 
 def _rows(x: torch.Tensor) -> torch.Tensor:
-    return x.contiguous()
+    """``x`` with unit stride along features (the kernels' loads assume it)."""
+    return x if x.stride(-1) == 1 else x.contiguous()
 
 
-def _delta_cfg(name: str, dk: int, dv: int) -> tuple[int, int, dict[str, int]]:
+def _delta_cfg(
+    name: str, dk: int, dv: int, device: torch.device | None = None
+) -> tuple[int, int, dict[str, int]]:
     BK, BV, nw, ns = DELTA_CFG[name]
     BK, BV = min(BK, dk & -dk), min(BV, dv & -dv)
+    if (
+        name == "vjp_r"
+        and ns > 1
+        and BK >= 128
+        and BV >= 128
+        and device is not None
+        and device.type == "cuda"
+    ):
+        # _vjp_r at BK=128, BV=128, num_stages=2 needs ~172 KB shared memory (> 101 KB on RTX 4090
+        # and > 164 KB on A100); fall back to num_stages=1 (~82 KB) on GPUs under 192 KB opt-in.
+        props = torch.cuda.get_device_properties(device)
+        max_smem = int(
+            getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+        )
+        if max_smem < 196608:
+            ns = 1
     return BK, BV, {"num_warps": nw, "num_stages": ns}
 
 
@@ -1240,32 +1264,33 @@ def _delta_conv_in_op(
     ok_ = torch.empty(b, N, hk, DK, device=x.device, dtype=torch.float32)
     ov = torch.empty(b, N, hv, dv, device=x.device, dtype=torch.float32)
     BT, nw, CB = CONV_CFG["in"]
-    _conv_in[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](
-        x,
-        wc,
-        sc,
-        q0,
-        rq0,
-        k0,
-        rk0,
-        oq,
-        ok_,
-        ov,
-        N,
-        SCALE=DK**-0.5,
-        CH=CH,
-        HK=hk,
-        HV=hv,
-        DK=DK,
-        DV=dv,
-        PK=triton.next_power_of_2(DK),
-        PV=triton.next_power_of_2(dv),
-        K=wc.shape[-1],
-        BT=BT,
-        B=b,
-        CB=CB,
-        num_warps=nw,
-    )
+    with torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext():
+        _conv_in[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](
+            x,
+            wc,
+            sc,
+            q0,
+            rq0,
+            k0,
+            rk0,
+            oq,
+            ok_,
+            ov,
+            N,
+            SCALE=DK**-0.5,
+            CH=CH,
+            HK=hk,
+            HV=hv,
+            DK=DK,
+            DV=dv,
+            PK=triton.next_power_of_2(DK),
+            PV=triton.next_power_of_2(dv),
+            K=wc.shape[-1],
+            BT=BT,
+            B=b,
+            CB=CB,
+            num_warps=nw,
+        )
     return oq, ok_, ov
 
 
@@ -1317,32 +1342,33 @@ def _delta_conv_out_op(
     CH = 2 * hk * DK + hv * DV
     out = torch.empty(b, N, CH, device=gv.device, dtype=dtype)
     BT, nw, CB = CONV_CFG["out"]
-    _conv_out[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](
-        gq,
-        gk,
-        gv,
-        wc,
-        sc,
-        q0,
-        rq0,
-        k0,
-        rk0,
-        out,
-        N,
-        SCALE=DK**-0.5,
-        CH=CH,
-        HK=hk,
-        HV=hv,
-        DK=DK,
-        DV=DV,
-        PK=triton.next_power_of_2(DK),
-        PV=triton.next_power_of_2(DV),
-        K=wc.shape[-1],
-        BT=BT,
-        B=b,
-        CB=CB,
-        num_warps=nw,
-    )
+    with torch.cuda.device(gv.device) if gv.is_cuda else contextlib.nullcontext():
+        _conv_out[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](
+            gq,
+            gk,
+            gv,
+            wc,
+            sc,
+            q0,
+            rq0,
+            k0,
+            rk0,
+            out,
+            N,
+            SCALE=DK**-0.5,
+            CH=CH,
+            HK=hk,
+            HV=hv,
+            DK=DK,
+            DV=DV,
+            PK=triton.next_power_of_2(DK),
+            PV=triton.next_power_of_2(DV),
+            K=wc.shape[-1],
+            BT=BT,
+            B=b,
+            CB=CB,
+            num_warps=nw,
+        )
     return out
 
 
@@ -1404,43 +1430,44 @@ def _delta_jvp_op(
     NT = tp // C
     BK, BV, launch = _delta_cfg("jvp", DK, DV)
     out = torch.empty(b, N, hv, DV, device=dv.device, dtype=torch.float32)
-    _jvp[(DV // BV, b * hv)](
-        q,
-        k,
-        u,
-        vmc,
-        beta,
-        gc,
-        hku,
-        tinv,
-        qkd,
-        kkd,
-        qh,
-        kh,
-        dq,
-        dk,
-        dv,
-        db,
-        dg,
-        out,
-        *dq.stride()[:3],
-        *dk.stride()[:3],
-        *dv.stride()[:3],
-        *db.stride()[:2],
-        *dg.stride()[:2],
-        *out.stride()[:3],
-        s0,
-        N,
-        HV=hv,
-        REP=hv // dq.shape[2],
-        NT=NT,
-        C=C,
-        DK=DK,
-        DV=DV,
-        BK=BK,
-        BV=BV,
-        **launch,
-    )
+    with torch.cuda.device(dv.device) if dv.is_cuda else contextlib.nullcontext():
+        _jvp[(DV // BV, b * hv)](
+            q,
+            k,
+            u,
+            vmc,
+            beta,
+            gc,
+            hku,
+            tinv,
+            qkd,
+            kkd,
+            qh,
+            kh,
+            dq,
+            dk,
+            dv,
+            db,
+            dg,
+            out,
+            *dq.stride()[:3],
+            *dk.stride()[:3],
+            *dv.stride()[:3],
+            *db.stride()[:2],
+            *dg.stride()[:2],
+            *out.stride()[:3],
+            s0,
+            N,
+            HV=hv,
+            REP=hv // dq.shape[2],
+            NT=NT,
+            C=C,
+            DK=DK,
+            DV=DV,
+            BK=BK,
+            BV=BV,
+            **launch,
+        )
     return out
 
 
@@ -1519,75 +1546,77 @@ def _delta_vjp_op(
     _, tp, DK = q.shape
     C = int(tinv.shape[-1])
     NT = tp // C
-    BK, BV, launch = _delta_cfg("vjp_r", DK, DV)
+    BK, BV, launch = _delta_cfg("vjp_r", DK, DV, go.device)
     nv = DV // BV
     gdv = torch.empty(b, N, hv, DV, device=go.device, dtype=torch.float32)
     gbp = torch.empty(nv, b, N, hv, device=go.device, dtype=torch.float32)
     gks_p = torch.empty(nv, b, N, hv, DK, device=go.device, dtype=torch.float32)
-    _vjp_r[(nv, b * hv)](
-        q,
-        k,
-        u,
-        vmc,
-        beta,
-        gc,
-        tinv,
-        qkd,
-        go,
-        gdv,
-        gbp,
-        gks_p,
-        *go.stride()[:3],
-        *gdv.stride()[:3],
-        *gbp.stride()[:3],
-        *gks_p.stride()[:4],
-        s0,
-        N,
-        HV=hv,
-        NT=NT,
-        C=C,
-        DK=DK,
-        DV=DV,
-        BK=BK,
-        BV=BV,
-        **launch,
-    )
+    with torch.cuda.device(go.device) if go.is_cuda else contextlib.nullcontext():
+        _vjp_r[(nv, b * hv)](
+            q,
+            k,
+            u,
+            vmc,
+            beta,
+            gc,
+            tinv,
+            qkd,
+            go,
+            gdv,
+            gbp,
+            gks_p,
+            *go.stride()[:3],
+            *gdv.stride()[:3],
+            *gbp.stride()[:3],
+            *gks_p.stride()[:4],
+            s0,
+            N,
+            HV=hv,
+            NT=NT,
+            C=C,
+            DK=DK,
+            DV=DV,
+            BK=BK,
+            BV=BV,
+            **launch,
+        )
     gks = gks_p[0] if nv == 1 else gks_p.sum(0)
     BK, BV, launch = _delta_cfg("vjp_k", DK, DV)
     gq = torch.empty(b, N, hv, DK, device=go.device, dtype=torch.float32)
     gk = torch.empty(b, N, hv, DK, device=go.device, dtype=torch.float32)
     gcp = torch.empty(DK // BK, b, N, hv, device=go.device, dtype=torch.float32)
     CB = VJPK_COPIES
-    _vjp_k[(DK // BK, NT, triton.cdiv(b, CB) * hv)](
-        q,
-        k,
-        u,
-        gc,
-        hku,
-        go,
-        gdv,
-        gks,
-        gq,
-        gk,
-        gcp,
-        *go.stride()[:3],
-        *gdv.stride()[:3],
-        *gks.stride()[:3],
-        *gq.stride()[:3],
-        *gcp.stride()[:3],
-        s0,
-        N,
-        HV=hv,
-        NT=NT,
-        C=C,
-        DK=DK,
-        DV=DV,
-        BK=BK,
-        BV=BV,
-        B=b,
-        CB=CB,
-        **launch,
-    )
+    with torch.cuda.device(go.device) if go.is_cuda else contextlib.nullcontext():
+        _vjp_k[(DK // BK, NT, triton.cdiv(b, CB) * hv)](
+            q,
+            k,
+            u,
+            gc,
+            hku,
+            go,
+            gdv,
+            gks,
+            gq,
+            gk,
+            gcp,
+            *go.stride()[:3],
+            *gdv.stride()[:3],
+            *gks.stride()[:3],
+            *gq.stride()[:3],
+            *gcp.stride()[:3],
+            s0,
+            N,
+            HV=hv,
+            NT=NT,
+            C=C,
+            DK=DK,
+            DV=DV,
+            BK=BK,
+            BV=BV,
+            B=b,
+            CB=CB,
+            **launch,
+        )
     return gq, gk, gdv, gbp.sum(0), gcp.sum(0)
 
 
@@ -1666,10 +1695,11 @@ def delta_sides(
     s0_rep = (B // s0_c.shape[0]) if init else 1
     grid = (B * HV, triton.cdiv(DV, BV))
     meta = dict(HV=HV, REP=HV // HK, DK=DK, DV=DV, BK=triton.next_power_of_2(DK), BV=BV, INIT=init, num_warps=nw)
-    _sides[grid](k, q, v, beta, decay, s0_c, o, o, u, sT, o, T, s0_rep, READ=False, KEEP=keep, FINAL=final, **meta)
-    gr = (gate * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + eps)).contiguous()
-    rsq = torch.zeros(B, T, HK, DK, device=v.device, dtype=torch.float32)
-    _sides[grid](k, q, v, beta, decay, s0_c, gr, o, o, o, rsq, T, s0_rep, READ=True, KEEP=False, FINAL=False, **meta)
+    with torch.cuda.device(v.device) if v.is_cuda else contextlib.nullcontext():
+        _sides[grid](k, q, v, beta, decay, s0_c, o, o, u, sT, o, T, s0_rep, READ=False, KEEP=keep, FINAL=final, **meta)
+        gr = (gate * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + eps)).contiguous()
+        rsq = torch.zeros(B, T, HK, DK, device=v.device, dtype=torch.float32)
+        _sides[grid](k, q, v, beta, decay, s0_c, gr, o, o, o, rsq, T, s0_rep, READ=True, KEEP=False, FINAL=False, **meta)
     return o, rsq.view(B, T, HK * DK).sqrt(), u if keep else None, gr, sT if final else None
 
 
@@ -1681,7 +1711,10 @@ def moe_combine(inv: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> torch.Te
     _, b, D = y.shape
     y, inv, w = y.contiguous(), inv.contiguous(), w.contiguous()
     out = torch.empty(b, N, D, device=y.device, dtype=torch.float32)
-    _combine[(N, b)](y, inv, w, out, N, B=b, D=D, K=K, KP=triton.next_power_of_2(K), BD=math.gcd(D, 1024), num_warps=4)
+    with torch.cuda.device(y.device) if y.is_cuda else contextlib.nullcontext():
+        _combine[(N, b)](
+            y, inv, w, out, N, B=b, D=D, K=K, KP=triton.next_power_of_2(K), BD=math.gcd(D, 1024), num_warps=4
+        )
     return out
 
 
@@ -1702,7 +1735,7 @@ def moe_up(
 ) -> torch.Tensor:
     """Fused MoE gather + first matmul + RelP factors on CUDA."""
     _require_triton()
-    pos, offs, cg, cu, x = pos.contiguous(), offs.contiguous(), cg.contiguous(), cu.contiguous(), x.contiguous()
+    pos, offs, cg, cu, x = pos.contiguous(), offs.contiguous(), cg.contiguous(), cu.contiguous(), _rows(x)
     b, _, D = x.shape
     M, I = cg.shape
     if I % 16 != 0 or D % 16 != 0:
@@ -1721,29 +1754,30 @@ def moe_up(
     tile_r0 = (rstart[ec] + (t - cum[ec] + nt[ec]) * BM).to(torch.int32)
     tile_e = torch.where(te < E, ec, -1).to(torch.int32)
     h = torch.empty(M * b, I if jvp else 2 * I, device=x.device, dtype=x.dtype)
-    _moe_up[(T, I // BN)](
-        x,
-        w,
-        tile_e,
-        tile_r0,
-        rend.to(torch.int32),
-        pos,
-        cg,
-        cu,
-        h,
-        x.stride(0),
-        x.stride(1),
-        *w.stride(),
-        b,
-        D=D,
-        I=I,
-        JVP=jvp,
-        BM=BM,
-        BN=BN,
-        BK=BK,
-        num_warps=nw,
-        num_stages=ns,
-    )
+    with torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext():
+        _moe_up[(T, I // BN)](
+            x,
+            w,
+            tile_e,
+            tile_r0,
+            rend.to(torch.int32),
+            pos,
+            cg,
+            cu,
+            h,
+            x.stride(0),
+            x.stride(1),
+            *w.stride(),
+            b,
+            D=D,
+            I=I,
+            JVP=jvp,
+            BM=BM,
+            BN=BN,
+            BK=BK,
+            num_warps=nw,
+            num_stages=ns,
+        )
     return h
 
 
@@ -1774,26 +1808,32 @@ def build_rows_bf16(
     wu_c = wg_c if wu is None else wu.contiguous()
     cg_c = cg.contiguous()
     cu_c = cg_c if cu is None else cu.contiguous()
-    n2_c = cg_c if n2_a is None else n2_a.contiguous()
     n, (F, D) = cg_c.shape[0], wg_c.shape
+    if n2_a is None:
+        n2_c = cg_c
+    elif n2_a.shape[-1] == 1:
+        n2_c = n2_a.expand(n, D).contiguous()
+    else:
+        n2_c = n2_a.contiguous()
     out = torch.empty(F, n * D, device=wg_c.device, dtype=torch.bfloat16)
     BD, BF = 64, 64
-    _build_rows_bf16[(triton.cdiv(D, BD), triton.cdiv(F, BF))](
-        wg_c,
-        wu_c,
-        cg_c,
-        cu_c,
-        n2_c,
-        out,
-        F,
-        n,
-        D,
-        HAS_U=(wu is not None),
-        HAS_N2=(n2_a is not None),
-        BF=BF,
-        BD=BD,
-        num_warps=4,
-    )
+    with torch.cuda.device(wg_c.device) if wg_c.is_cuda else contextlib.nullcontext():
+        _build_rows_bf16[(triton.cdiv(D, BD), triton.cdiv(F, BF))](
+            wg_c,
+            wu_c,
+            cg_c,
+            cu_c,
+            n2_c,
+            out,
+            F,
+            n,
+            D,
+            HAS_U=(wu is not None),
+            HAS_N2=(n2_a is not None),
+            BF=BF,
+            BD=BD,
+            num_warps=4,
+        )
     return out
 
 
@@ -1819,7 +1859,8 @@ def sr_fp8(
     xc = x.contiguous()
     s = (xc.abs().amax().float().clamp_min(1e-12) / 448.0) if scale is None else scale
     y = torch.empty(xc.shape, device=xc.device, dtype=torch.float8_e4m3fn)
-    _sr_fp8_1d[(triton.cdiv(xc.numel(), 4096),)](xc, y, 1.0 / s, xc.numel(), seed, BLOCK=4096, num_warps=8)
+    with torch.cuda.device(xc.device) if xc.is_cuda else contextlib.nullcontext():
+        _sr_fp8_1d[(triton.cdiv(xc.numel(), 4096),)](xc, y, 1.0 / s, xc.numel(), seed, BLOCK=4096, num_warps=8)
     return y, s
 
 
@@ -1897,8 +1938,13 @@ def contract_fp8_sr(
     wd_c = wd.contiguous()
     cg_c = cg.contiguous()
     cu_c = None if cu is None else cu.contiguous()
-    n2_c = None if n2_a is None else n2_a.contiguous()
     n, (F, D) = cg_c.shape[0], wg_c.shape
+    if n2_a is None:
+        n2_c = None
+    elif n2_a.shape[-1] == 1:
+        n2_c = n2_a.expand(n, D).contiguous()
+    else:
+        n2_c = n2_a.contiguous()
     if D % 16 != 0 or F % 16 != 0:
         raise ValueError(f"contract_fp8_sr requires D and F divisible by 16, got D={D}, F={F}")
     wg_m = wg_c.abs().amax(1).float() if w_max is None else w_max[0]
@@ -1913,24 +1959,25 @@ def contract_fp8_sr(
     seed.add_(1)
     rows8 = torch.empty(n * D, F, device=wd_c.device, dtype=torch.float8_e4m3fn)
     BD, BF = 64, 64
-    _build_rows_fp8_sr[(triton.cdiv(D, BD), triton.cdiv(F, BF))](
-        wg_c,
-        wg_c if wu_c is None else wu_c,
-        cg_c,
-        cg_c if cu_c is None else cu_c,
-        cg_c if n2_c is None else n2_c,
-        rows8,
-        1.0 / s_row,
-        F,
-        n,
-        D,
-        HAS_U=(wu_c is not None),
-        HAS_N2=(n2_c is not None),
-        seed_ptr=seed,
-        BF=BF,
-        BD=BD,
-        num_warps=8,
-    )
+    with torch.cuda.device(wd_c.device) if wd_c.is_cuda else contextlib.nullcontext():
+        _build_rows_fp8_sr[(triton.cdiv(D, BD), triton.cdiv(F, BF))](
+            wg_c,
+            wg_c if wu_c is None else wu_c,
+            cg_c,
+            cg_c if cu_c is None else cu_c,
+            cg_c if n2_c is None else n2_c,
+            rows8,
+            1.0 / s_row,
+            F,
+            n,
+            D,
+            HAS_U=(wu_c is not None),
+            HAS_N2=(n2_c is not None),
+            seed_ptr=seed,
+            BF=BF,
+            BD=BD,
+            num_warps=8,
+        )
     w8, sw = sr_fp8(wd_c, seed) if wd8 is None else wd8
     scaled_mm: Any = getattr(torch, "_scaled_mm")
     M = scaled_mm(w8, rows8.T, scale_a=sw, scale_b=s_row, out_dtype=wd_c.dtype, use_fast_accum=False)
@@ -1974,39 +2021,40 @@ def stats_and_hist(
     split_p = max(1, min(triton.cdiv(P, 256), 256 // max(1, n_blocks)))
     p_per_cta = triton.cdiv(P, split_p)
     grid = (n_blocks, split_p)
-    if x.dtype == torch.bfloat16 and cnt_out.dim() == 3:
-        _bf16_stats_hist[grid](
-            x,
-            bins,
-            sum_out,
-            sumsq_out,
-            cnt_out.view(-1),
-            P,
-            N,
-            p_per_cta,
-            BP=BP,
-            BN=BN,
-            SPLIT=(split_p > 1),
-            num_warps=4,
-        )
-    else:
-        _float_stats_hist[grid](
-            x,
-            edges.contiguous(),
-            sum_out,
-            sumsq_out,
-            cnt_out.view(-1),
-            P,
-            N,
-            p_per_cta,
-            NB=len(edges) + 1,
-            OFFSET=offset,
-            SIGNED=(cnt_out.dim() == 3),
-            BP=BP,
-            BN=BN,
-            SPLIT=(split_p > 1),
-            num_warps=4,
-        )
+    with torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext():
+        if x.dtype == torch.bfloat16 and cnt_out.dim() == 3:
+            _bf16_stats_hist[grid](
+                x,
+                bins,
+                sum_out,
+                sumsq_out,
+                cnt_out.view(-1),
+                P,
+                N,
+                p_per_cta,
+                BP=BP,
+                BN=BN,
+                SPLIT=(split_p > 1),
+                num_warps=4,
+            )
+        else:
+            _float_stats_hist[grid](
+                x,
+                edges.contiguous(),
+                sum_out,
+                sumsq_out,
+                cnt_out.view(-1),
+                P,
+                N,
+                p_per_cta,
+                NB=len(edges) + 1,
+                OFFSET=offset,
+                SIGNED=(cnt_out.dim() == 3),
+                BP=BP,
+                BN=BN,
+                SPLIT=(split_p > 1),
+                num_warps=4,
+            )
 
 
 def bf16_stats_and_hist(
@@ -2025,20 +2073,21 @@ def bf16_stats_and_hist(
     BN, BP = 32, 64
     n_blocks = triton.cdiv(N, BN)
     split_p = max(1, min(triton.cdiv(P, 256), 256 // max(1, n_blocks)))
-    _bf16_stats_hist[(n_blocks, split_p)](
-        x,
-        bins,
-        sum_out,
-        sumsq_out,
-        cnt_out.view(-1),
-        P,
-        N,
-        triton.cdiv(P, split_p),
-        BP=BP,
-        BN=BN,
-        SPLIT=(split_p > 1),
-        num_warps=4,
-    )
+    with torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext():
+        _bf16_stats_hist[(n_blocks, split_p)](
+            x,
+            bins,
+            sum_out,
+            sumsq_out,
+            cnt_out.view(-1),
+            P,
+            N,
+            triton.cdiv(P, split_p),
+            BP=BP,
+            BN=BN,
+            SPLIT=(split_p > 1),
+            num_warps=4,
+        )
 
 
 __all__ = [

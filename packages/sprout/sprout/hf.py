@@ -137,7 +137,9 @@ class SproutConfig(PreTrainedConfig):
         self.linear_key_head_dim = linear_key_head_dim
         self.linear_value_head_dim = linear_value_head_dim
         self.linear_conv_kernel_dim = linear_conv_kernel_dim
-        self.routing_block_size = routing_block_size
+        if int(routing_block_size) < 1:
+            raise ValueError(f"routing_block_size must be >= 1, got {routing_block_size}")
+        self.routing_block_size = int(routing_block_size)
         self.qk_silu = qk_silu
         self.qk_bilinear = qk_bilinear
         self.gdn_qk_bilinear = gdn_qk_bilinear
@@ -145,7 +147,7 @@ class SproutConfig(PreTrainedConfig):
         self.rms_norm_eps = rms_norm_eps
         self.hidden_act = hidden_act
         if layer_types is None:
-            rbs = max(1, int(routing_block_size))
+            rbs = self.routing_block_size
             layer_types = [
                 "full_attention" if (i + 1) % rbs == 0 else "linear_attention"
                 for i in range(int(num_hidden_layers))
@@ -159,37 +161,188 @@ class SproutConfig(PreTrainedConfig):
 
 
 class SproutCache:
-    """Lightweight hybrid decoding cache (KV + GDN conv/recurrent states) supporting prefix sweeps."""
+    """Lightweight hybrid decoding cache (KV + GDN conv/recurrent states) supporting prefix sweeps.
+
+    Pre-allocates and geometrically doubles per-layer KV buffers so incremental decoding writes
+    in-place (amortized O(1) per token instead of O(T^2) ``torch.cat`` copies) while exposing
+    exact active-length views via ``key_cache`` / ``value_cache``.
+    """
 
     is_compileable: bool = False
+    _INITIAL_CAPACITY: int = 256
 
-    def __init__(self, num_layers: int, readonly: bool = False) -> None:
+    def __init__(
+        self, num_layers: int, readonly: bool = False, initial_capacity: int = _INITIAL_CAPACITY
+    ) -> None:
+        if initial_capacity < 1:
+            raise ValueError(f"initial_capacity must be >= 1, got {initial_capacity}")
         self.key_cache: list[torch.Tensor | None] = [None] * num_layers
         self.value_cache: list[torch.Tensor | None] = [None] * num_layers
+        self._k_bufs: list[torch.Tensor | None] = [None] * num_layers
+        self._v_bufs: list[torch.Tensor | None] = [None] * num_layers
+        self._layer_lens: list[int] = [0] * num_layers
+        self._initial_capacity: int = int(initial_capacity)
         self.conv_states: list[torch.Tensor | None] = [None] * num_layers
         self.recurrent_states: list[torch.Tensor | None] = [None] * num_layers
         self.has_previous_state: bool = False
         self.readonly: bool = readonly
         self._seen: int = 0
 
+    def _is_owned_view(self, idx: int) -> bool:
+        kc = self.key_cache[idx]
+        vc = self.value_cache[idx]
+        k_buf = self._k_bufs[idx]
+        v_buf = self._v_bufs[idx]
+        if kc is None or vc is None or k_buf is None or v_buf is None:
+            return False
+        prev = self._layer_lens[idx]
+        return (
+            kc.shape[-2] == prev
+            and vc.shape[-2] == prev
+            and kc.shape[:-2] == k_buf.shape[:-2]
+            and vc.shape[:-2] == v_buf.shape[:-2]
+            and kc.untyped_storage().data_ptr() == k_buf.untyped_storage().data_ptr()
+            and vc.untyped_storage().data_ptr() == v_buf.untyped_storage().data_ptr()
+        )
+
+    def _sync_layer(self, idx: int) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+        """Reconcile private backing buffers with callers that assign ``key_cache``/``value_cache`` directly."""
+        kc = self.key_cache[idx]
+        vc = self.value_cache[idx]
+        if kc is None or vc is None:
+            self._k_bufs[idx] = None
+            self._v_bufs[idx] = None
+            self._layer_lens[idx] = 0
+            return None, None, 0
+        if self._is_owned_view(idx):
+            return self._k_bufs[idx], self._v_bufs[idx], self._layer_lens[idx]
+        self._k_bufs[idx] = None
+        self._v_bufs[idx] = None
+        self._layer_lens[idx] = int(kc.shape[-2])
+        return None, None, int(kc.shape[-2])
+
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        del layer_idx
-        return self._seen
+        if self._seen > 0:
+            return self._seen
+        if 0 <= layer_idx < len(self.key_cache):
+            kc = self.key_cache[layer_idx]
+            if kc is not None and kc.shape[-2] > 0:
+                return int(kc.shape[-2])
+            if self._layer_lens[layer_idx] > 0:
+                return self._layer_lens[layer_idx]
+        return max((int(k.shape[-2]) for k in self.key_cache if k is not None), default=0)
+
+    def crop(self, max_length: int) -> None:
+        """Crop cached KV views to ``max_length`` (negative values remove from the end).
+
+        For hybrid caches with active GDN states, ``crop(0)`` resets all GDN conv and recurrent
+        states cleanly; non-zero crops raise ``ValueError`` because recurrent states cannot be
+        rewound without recomputing from the prefix.
+        """
+        cur_len = self.get_seq_length()
+        if max_length < 0:
+            max_length = max(0, cur_len + max_length)
+        if max_length >= cur_len:
+            return
+        has_gdn = any(s is not None for s in self.conv_states) or any(
+            s is not None for s in self.recurrent_states
+        )
+        if has_gdn:
+            if max_length == 0:
+                self.conv_states = [None] * len(self.conv_states)
+                self.recurrent_states = [None] * len(self.recurrent_states)
+                self.has_previous_state = False
+            else:
+                raise ValueError(
+                    "Cannot crop a hybrid SproutCache with active GDN states to a non-zero "
+                    f"length ({max_length} < {cur_len}); only crop(0) is exact."
+                )
+        if self._seen > max_length:
+            self._seen = max_length
+        for idx in range(len(self._k_bufs)):
+            k_buf, v_buf, cur_i = self._sync_layer(idx)
+            if cur_i > max_length:
+                self._layer_lens[idx] = max_length
+                if k_buf is not None and v_buf is not None:
+                    self.key_cache[idx] = k_buf[..., :max_length, :]
+                    self.value_cache[idx] = v_buf[..., :max_length, :]
+                else:
+                    kc = self.key_cache[idx]
+                    vc = self.value_cache[idx]
+                    if kc is not None and vc is not None:
+                        self.key_cache[idx] = kc[..., :max_length, :]
+                        self.value_cache[idx] = vc[..., :max_length, :]
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        prev_k = self.key_cache[layer_idx]
-        prev_v = self.value_cache[layer_idx]
-        if prev_k is None or prev_v is None:
-            k_out, v_out = key_states, value_states
-        else:
-            k_out = torch.cat([prev_k, key_states], dim=-2)
-            v_out = torch.cat([prev_v, value_states], dim=-2)
-        if not self.readonly:
-            self.key_cache[layer_idx] = k_out
-            self.value_cache[layer_idx] = v_out
-        return k_out, v_out
+        if self.readonly:
+            prev_k = self.key_cache[layer_idx]
+            prev_v = self.value_cache[layer_idx]
+            if prev_k is None or prev_v is None:
+                return key_states, value_states
+            return (
+                torch.cat((prev_k, key_states), dim=-2),
+                torch.cat((prev_v, value_states), dim=-2),
+            )
+
+        k_buf, v_buf, prev = self._sync_layer(layer_idx)
+        ext_k = self.key_cache[layer_idx] if (k_buf is None and prev > 0) else None
+        ext_v = self.value_cache[layer_idx] if (v_buf is None and prev > 0) else None
+        t_new = key_states.shape[-2]
+        end = prev + t_new
+
+        if k_buf is None or v_buf is None:
+            cap = max(end, self._initial_capacity)
+            k_buf = torch.empty(
+                (*key_states.shape[:-2], cap, key_states.shape[-1]),
+                dtype=key_states.dtype,
+                device=key_states.device,
+            )
+            v_buf = torch.empty(
+                (*value_states.shape[:-2], cap, value_states.shape[-1]),
+                dtype=value_states.dtype,
+                device=value_states.device,
+            )
+            if ext_k is not None and ext_v is not None:
+                k_buf[..., :prev, :].copy_(ext_k)
+                v_buf[..., :prev, :].copy_(ext_v)
+            self._k_bufs[layer_idx] = k_buf
+            self._v_bufs[layer_idx] = v_buf
+        elif (
+            end > k_buf.shape[-2]
+            or k_buf.shape[:-2] != key_states.shape[:-2]
+            or k_buf.dtype != key_states.dtype
+            or k_buf.device != key_states.device
+        ):
+            cap = k_buf.shape[-2]
+            while cap < end:
+                cap *= 2
+            new_k = torch.empty(
+                (*key_states.shape[:-2], cap, key_states.shape[-1]),
+                dtype=key_states.dtype,
+                device=key_states.device,
+            )
+            new_v = torch.empty(
+                (*value_states.shape[:-2], cap, value_states.shape[-1]),
+                dtype=value_states.dtype,
+                device=value_states.device,
+            )
+            if prev > 0:
+                new_k[..., :prev, :].copy_(k_buf[..., :prev, :])
+                new_v[..., :prev, :].copy_(v_buf[..., :prev, :])
+            k_buf, v_buf = new_k, new_v
+            self._k_bufs[layer_idx] = k_buf
+            self._v_bufs[layer_idx] = v_buf
+
+        k_buf[..., prev:end, :] = key_states
+        v_buf[..., prev:end, :] = value_states
+        self._layer_lens[layer_idx] = end
+        k_view = k_buf[..., :end, :]
+        v_view = v_buf[..., :end, :]
+        self.key_cache[layer_idx] = k_view
+        self.value_cache[layer_idx] = v_view
+        return k_view, v_view
 
 
 class SproutAttention(nn.Module):
@@ -250,9 +403,7 @@ class SproutAttention(nn.Module):
         if past_key_values is not None:
             k, v = past_key_values.update(k, v, self.layer_idx)
         kv_len = k.shape[2]
-        if self.num_key_value_groups > 1:
-            k = k.repeat_interleave(self.num_key_value_groups, dim=1)
-            v = v.repeat_interleave(self.num_key_value_groups, dim=1)
+        gqa = self.num_key_value_groups > 1
 
         attn_impl = str(getattr(self.config, "_attn_implementation", "") or "")
         need_weights = output_attentions or attn_impl.startswith("eager")
@@ -261,22 +412,29 @@ class SproutAttention(nn.Module):
                 m = attention_mask[:, :, :, :kv_len]
                 if m.is_floating_point() and m.dtype != q.dtype:
                     m = m.to(q.dtype)
-                o = F.scaled_dot_product_attention(q, k, v, attn_mask=m, scale=self.scaling)
+                o = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=m, scale=self.scaling, enable_gqa=gqa
+                )
                 o = torch.nan_to_num(o, nan=0.0)
             elif past_key_values is None or T == kv_len:
                 o = F.scaled_dot_product_attention(
-                    q, k, v, is_causal=(T > 1), scale=self.scaling
+                    q, k, v, is_causal=(T > 1), scale=self.scaling, enable_gqa=gqa
                 )
             elif T == 1:
-                o = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=self.scaling)
+                o = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=False, scale=self.scaling, enable_gqa=gqa
+                )
             else:
                 q_pos = torch.arange(kv_len - T, kv_len, device=q.device)[:, None]
                 k_pos = torch.arange(kv_len, device=q.device)[None]
                 o = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=(k_pos <= q_pos), scale=self.scaling
+                    q, k, v, attn_mask=(k_pos <= q_pos), scale=self.scaling, enable_gqa=gqa
                 )
             attn_weights: torch.Tensor | None = None
         else:
+            if gqa:
+                k = k.repeat_interleave(self.num_key_value_groups, dim=1)
+                v = v.repeat_interleave(self.num_key_value_groups, dim=1)
             scores = torch.matmul(q.to(w_dt), k.to(w_dt).transpose(2, 3)) * self.scaling
             if attention_mask is not None:
                 m = attention_mask[:, :, :, :kv_len]
@@ -408,10 +566,8 @@ class SproutGatedDeltaNet(nn.Module):
         raw_a = self.a_proj(x)
         raw_b = self.b_proj(x)
         g_logits = self.g_proj(x).view(B, T, self.num_v_heads, self.head_v_dim)
-        defer_gates_to_fla = (
-            prev_state is None
-            and x.dtype != torch.float64
-            and should_use_fla_gdn(x.device, T, self.head_k_dim)
+        defer_gates_to_fla = x.dtype != torch.float64 and should_use_fla_gdn(
+            x.device, T, self.head_k_dim
         )
         decay_h: torch.Tensor | None = (
             None if defer_gates_to_fla else gdn_decay(raw_a, self.A_log, self.dt_bias).transpose(1, 2)
@@ -709,7 +865,7 @@ class SproutForCausalLM(SproutPreTrainedModel, GenerationMixin):
     """Causal LM head over :class:`SproutModel`."""
 
     config_class = SproutConfig
-    _tied_weights_keys: dict[str, str] = {}
+    _tied_weights_keys: dict[str, str] = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config: SproutConfig) -> None:
         super().__init__(config)
@@ -843,11 +999,12 @@ def convert_state_dict(
 
     sd: dict[str, torch.Tensor] = {
         "model.embed_tokens.weight": raw_state["embed_tokens.weight"],
-        "lm_head.weight": raw_state["lm_head.weight"],
         "model.norm.weight": raw_state["final_norm.weight"],
         "model.readout_router.query": raw_state["readout_router.query"],
         "model.readout_router.bias": raw_state["readout_router.bias"],
     }
+    if not (cfg.tie_word_embeddings and "lm_head.weight" not in raw_state):
+        sd["lm_head.weight"] = raw_state["lm_head.weight"]
     attn_gate_idx = 0
     for l in range(cfg.num_hidden_layers):
         src = f"blocks.{l}."
@@ -986,14 +1143,25 @@ def load_sprout_checkpoint(
     with torch.device("meta"):
         lm = SproutForCausalLM(cfg)
     keep = set(lm.state_dict())
-    load_sd = {
-        k: (v.to(resolved_dtype) if resolved_dtype is not None else v).clone()
-        for k, v in sd.items()
-        if k in keep
-    }
+    load_sd: dict[str, torch.Tensor] = {}
+    for k, v in sd.items():
+        if k not in keep:
+            continue
+        if k.endswith((".A_log", ".dt_bias")) or k in ("A_log", "dt_bias"):
+            target_dt: torch.dtype | None = work_dtype(
+                v.dtype if resolved_dtype is None else resolved_dtype
+            )
+        else:
+            target_dt = resolved_dtype
+        load_sd[k] = v.to(dtype=target_dt, copy=True) if target_dt is not None else v.clone()
     missing, unexpected = lm.load_state_dict(load_sd, strict=False, assign=True)
-    if missing or unexpected:
-        raise RuntimeError(f"Sprout state_dict mismatch: missing={missing}, unexpected={unexpected}")
+    missing_set = set(missing)
+    if cfg.tie_word_embeddings:
+        lm.tie_weights(missing_keys=missing_set, recompute_mapping=True)
+    if missing_set or unexpected:
+        raise RuntimeError(
+            f"Sprout state_dict mismatch: missing={sorted(missing_set)}, unexpected={unexpected}"
+        )
     if device is not None:
         lm = cast(SproutForCausalLM, nn.Module.to(lm, device=torch.device(device)))
     return lm

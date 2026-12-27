@@ -9,8 +9,10 @@ without stack/unstack overhead.
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import Any, Literal, overload
+import types
+from typing import Any, Literal, cast, overload
 
 import torch
 import torch.nn.functional as F
@@ -98,12 +100,187 @@ class HeadRMSNorm(nn.Module):
         return (y * self.weight.to(w_dt)).to(x.dtype)
 
 
+def _route_impl(
+    qw: torch.Tensor,
+    bw: torch.Tensor,
+    eps: float,
+    *sources: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dt = sources[0].dtype
+    w_dt = qw.dtype
+    if len(sources) == 2:
+        s0, s1 = sources[0], sources[1]
+        s0_w = s0 if s0.dtype == w_dt else s0.to(w_dt)
+        s1_w = s1 if s1.dtype == w_dt else s1.to(w_dt)
+        l0 = torch.matmul(s0_w, qw) * torch.rsqrt(s0_w.square().mean(dim=-1) + eps)
+        l1 = torch.matmul(s1_w, qw) * torch.rsqrt(s1_w.square().mean(dim=-1) + eps)
+        w1 = torch.sigmoid(l1 - l0 + (bw[1] - bw[0]))
+        routed = s0 + w1.to(dt).unsqueeze(-1) * (s1 - s0)
+        weights = torch.stack((1.0 - w1, w1), dim=0)
+        return routed, weights
+
+    logits: list[torch.Tensor] = []
+    for i, s in enumerate(sources):
+        sw = s if s.dtype == w_dt else s.to(w_dt)
+        dots = torch.matmul(sw, qw)
+        inv_rms = torch.rsqrt(sw.square().mean(dim=-1) + eps)
+        logits.append(dots * inv_rms + bw[i])
+    weights = torch.stack(logits, dim=0).softmax(dim=0)
+    routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
+    for i in range(1, len(sources)):
+        routed = routed + weights[i].to(dt).unsqueeze(-1) * sources[i]
+    return routed, weights
+
+
+@functools.cache
+def _route_cuda_for(n_sources: int) -> Any:
+    # Distinct __code__ object per arity so Dynamo gives each source count its own frame cache.
+    code = _route_impl.__code__.replace(co_name=f"_route_{n_sources}")
+    fn = types.FunctionType(code, _route_impl.__globals__, f"_route_{n_sources}")
+    return torch.compile(fn, dynamic=True)
+
+
+class _BlockRouterFn(torch.autograd.Function):
+    """Memory-efficient autograd path for :class:`BlockRouter`.
+
+    Saves only the original native-dtype ``sources`` (zero extra ``[B, T, d]`` bytes since the
+    BAR bank already holds them), ``query``, and ``[n_sources, ...]`` work-dtype
+    ``(dots, inv_rms, weights)`` instead of retaining ``n_sources`` FP32 ``[B, T, d]`` copies.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        query: torch.Tensor,
+        bias: torch.Tensor | None,
+        eps: float,
+        *sources: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n_sources = len(sources)
+        dt = sources[0].dtype
+        dev = sources[0].device
+        lead_shape = sources[0].shape[:-1]
+        w_dt = work_dtype(dt)
+        qw = query if query.dtype == w_dt else query.to(w_dt)
+        bw = None if bias is None else (bias if bias.dtype == w_dt else bias.to(w_dt))
+
+        dots = torch.empty((n_sources, *lead_shape), dtype=w_dt, device=dev)
+        inv_rms = torch.empty((n_sources, *lead_shape), dtype=w_dt, device=dev)
+        for i, s in enumerate(sources):
+            sw = s if s.dtype == w_dt else s.to(w_dt)
+            dots[i] = torch.matmul(sw, qw)
+            inv_rms[i] = torch.rsqrt(sw.square().mean(dim=-1) + eps)
+
+        if n_sources == 2:
+            diff = dots[1] * inv_rms[1] - dots[0] * inv_rms[0]
+            if bw is not None:
+                diff = diff + (bw[1] - bw[0])
+            w1 = torch.sigmoid(diff)
+            weights = torch.stack((1.0 - w1, w1), dim=0)
+            routed = sources[0] + w1.to(dt).unsqueeze(-1) * (sources[1] - sources[0])
+        else:
+            logits = dots * inv_rms
+            if bw is not None:
+                logits = logits + bw.view((n_sources,) + (1,) * len(lead_shape))
+            weights = logits.softmax(dim=0)
+            routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
+            for i in range(1, n_sources):
+                routed.addcmul_(weights[i].to(dt).unsqueeze(-1), sources[i])
+
+        ctx.work_dtype = w_dt
+        ctx.bias_dtype = None if bias is None else bias.dtype
+        ctx.save_for_backward(query, dots, inv_rms, weights, *sources)
+        return routed, weights
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_out: torch.Tensor | None,
+        grad_weights: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, ...]:
+        saved: tuple[torch.Tensor, ...] = ctx.saved_tensors
+        query, dots, inv_rms, weights = saved[0], saved[1], saved[2], saved[3]
+        sources = saved[4:]
+        n_sources = len(sources)
+        if grad_out is None and grad_weights is None:
+            return (None,) * (3 + n_sources)
+
+        w_dt: torch.dtype = ctx.work_dtype
+        d_model = sources[0].shape[-1]
+        qw = query if query.dtype == w_dt else query.to(w_dt)
+        g_rw = (
+            None
+            if grad_out is None
+            else (grad_out if grad_out.dtype == w_dt else grad_out.to(w_dt))
+        )
+        g_ww = (
+            None
+            if grad_weights is None
+            else (grad_weights if grad_weights.dtype == w_dt else grad_weights.to(w_dt))
+        )
+
+        if g_rw is not None:
+            dw = torch.empty_like(weights)
+            for i, s in enumerate(sources):
+                sw = s if s.dtype == w_dt else s.to(w_dt)
+                dw[i] = (g_rw * sw).sum(dim=-1)
+            if g_ww is not None:
+                dw.add_(g_ww)
+        else:
+            assert g_ww is not None
+            dw = g_ww
+
+        dot_w_dw = (weights * dw).sum(dim=0, keepdim=True)
+        d_logits = weights * (dw - dot_w_dw)
+
+        bias_dtype: torch.dtype | None = ctx.bias_dtype
+        d_bias: torch.Tensor | None
+        if bias_dtype is not None and ctx.needs_input_grad[1]:
+            reduce_dims = tuple(range(1, d_logits.ndim))
+            d_bias_w = d_logits.sum(dim=reduce_dims) if reduce_dims else d_logits
+            d_bias = d_bias_w if d_bias_w.dtype == bias_dtype else d_bias_w.to(bias_dtype)
+        else:
+            d_bias = None
+
+        need_dq: bool = ctx.needs_input_grad[0]
+        d_query_w = torch.zeros_like(qw) if need_dq else None
+        d_sources: list[torch.Tensor | None] = []
+        inv_d = 1.0 / d_model
+        for i, s in enumerate(sources):
+            need_ds: bool = ctx.needs_input_grad[3 + i]
+            if not need_dq and not need_ds:
+                d_sources.append(None)
+                continue
+            sw = s if s.dtype == w_dt else s.to(w_dt)
+            inv_rms_i = inv_rms[i]
+            c_i = d_logits[i] * inv_rms_i
+            if d_query_w is not None:
+                d_query_w.add_(torch.matmul(c_i.reshape(-1), sw.reshape(-1, d_model)))
+            if need_ds:
+                alpha_i = -(c_i * dots[i] * (inv_rms_i * inv_rms_i) * inv_d)
+                ds_w = sw * alpha_i.unsqueeze(-1)
+                ds_w.addcmul_(c_i.unsqueeze(-1), qw)
+                if g_rw is not None:
+                    ds_w.addcmul_(weights[i].unsqueeze(-1), g_rw)
+                d_sources.append(ds_w if ds_w.dtype == s.dtype else ds_w.to(s.dtype))
+            else:
+                d_sources.append(None)
+
+        d_query: torch.Tensor | None
+        if d_query_w is not None:
+            d_query = d_query_w if d_query_w.dtype == query.dtype else d_query_w.to(query.dtype)
+        else:
+            d_query = None
+        return (d_query, d_bias, None, *d_sources)
+
+
 class BlockRouter(nn.Module):
     """Single-head Block Attention Residuals (BAR) router.
 
     Scores RMS-normalized bank sources with a learned query vector and static per-source bias,
     then mixes the unnormalized sources with the resulting softmax weights. Uses a fused sigmoid
-    fast path when ``n_sources == 2``.
+    fast path when ``n_sources == 2`` and an arity-keyed compiled CUDA inference path without
+    materializing ``[N, B, T, d]`` stacked tensors.
     """
 
     def __init__(
@@ -157,31 +334,25 @@ class BlockRouter(nn.Module):
         if len(sources) != self.n_sources:
             raise ValueError(f"BlockRouter expected {self.n_sources} sources, got {len(sources)}")
         want_weights = self.default_return_weights if return_weights is None else return_weights
-        dt = sources[0].dtype
-        w_dt = work_dtype(dt)
-        if self.n_sources == 2:
-            s0, s1 = sources[0], sources[1]
-            q = self.query.to(w_dt)
-            s0_w = s0.to(w_dt)
-            s1_w = s1.to(w_dt)
-            l0 = (s0_w * q).sum(dim=-1) * torch.rsqrt(s0_w.square().mean(dim=-1) + self.eps)
-            l1 = (s1_w * q).sum(dim=-1) * torch.rsqrt(s1_w.square().mean(dim=-1) + self.eps)
-            b = self.bias.to(w_dt)
-            w1 = torch.sigmoid(l1 - l0 + (b[1] - b[0]))
-            out = s0 + w1.to(dt).unsqueeze(-1) * (s1 - s0)
-            if not want_weights:
-                return out
-            weights = torch.stack((1.0 - w1, w1), dim=0)
-            return out, weights
-
-        values = torch.stack(tuple(sources), dim=0)  # [N, B, T, d]
-        values_w = values.to(w_dt)
-        q = self.query.to(w_dt)
-        dots = (values_w * q).sum(dim=-1)
-        inv_rms = torch.rsqrt(values_w.square().mean(dim=-1) + self.eps)
-        logits = dots * inv_rms + self.bias.to(w_dt)[:, None, None]
-        weights = logits.softmax(dim=0)
-        out = (weights.to(dt).unsqueeze(-1) * values).sum(dim=0)
+        if (
+            sources[0].is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            w_dt = work_dtype(sources[0].dtype)
+            qw = self.query if self.query.dtype == w_dt else self.query.to(w_dt)
+            bw = self.bias if self.bias.dtype == w_dt else self.bias.to(w_dt)
+            out, weights = _route_cuda_for(self.n_sources)(qw, bw, self.eps, *sources)
+        elif torch.is_grad_enabled():
+            out, weights = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                _BlockRouterFn.apply(self.query, self.bias, self.eps, *sources),
+            )
+        else:
+            w_dt = work_dtype(sources[0].dtype)
+            qw = self.query if self.query.dtype == w_dt else self.query.to(w_dt)
+            bw = self.bias if self.bias.dtype == w_dt else self.bias.to(w_dt)
+            out, weights = _route_impl(qw, bw, self.eps, *sources)
         if not want_weights:
             return out
         return out, weights
@@ -631,7 +802,6 @@ class BGDNMixer(nn.Module):
         defer_gates_to_fla = (
             not return_cache
             and not fast_last
-            and initial_state is None
             and q_f_unit.dtype != torch.float64
             and should_use_fla_gdn(q_f_unit.device, T, D_k)
         )
@@ -729,7 +899,6 @@ class SwiGLUMLP(nn.Module):
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        w_dt = work_dtype(x.dtype)
         if self.d_model <= _FUSE_LINEAR_MAX_DIM:
             gate, up = F.linear(
                 x, torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
@@ -737,7 +906,7 @@ class SwiGLUMLP(nn.Module):
         else:
             gate = self.gate_proj(x)
             up = self.up_proj(x)
-        units = self.act_fn(gate.to(w_dt)).to(x.dtype) * up
+        units = self.act_fn(gate) * up
         out = self.down_proj(units)
         if not return_cache:
             return out

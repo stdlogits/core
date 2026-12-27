@@ -1,9 +1,9 @@
 """Pure-tensor zero-copy decoder specifications (IR) for RelP ops, linearized maps, and tracing.
 
 Specs hold direct tensor views of model weights with zero ``nn.Module`` references (except an
-optional lightweight ``rotary_fn`` callable for custom RoPE tables). Norms store their
-offset-adjusted scale (``1 + w`` already folded for zero-centred norms like Gemma 2/3 and
-Qwen3.5); ``weight=None`` represents a weightless unit-scale norm.
+optional lightweight ``rotary_fn`` callable for custom RoPE tables). Zero-centred norms
+(``1 + w`` like Gemma 2/3 and Qwen3.5) store ``offset=1.0`` on :class:`NormSpec` instead of
+materializing an added copy; ``weight=None`` represents a weightless unit-scale norm.
 """
 
 from __future__ import annotations
@@ -24,14 +24,23 @@ DeltaGateAct = Literal["silu", "sigmoid"]
 class NormSpec:
     """An RMSNorm (``centred=False``) or LayerNorm (``centred=True``).
 
-    ``weight`` is already offset-adjusted (``1 + w`` for zero-centred norms); ``None`` means a
-    weightless unit-scale norm. ``bias`` is only used by LayerNorms.
+    ``weight`` is a zero-copy view of the raw weight tensor (``None`` for a weightless unit-scale
+    norm); ``offset`` is ``1.0`` for zero-centred ``1 + w`` norms (Gemma 2/3, Qwen3.5) and ``0.0``
+    otherwise. ``bias`` is only used by LayerNorms.
     """
 
     weight: Tensor | None
     eps: float = 1e-6
     centred: bool = False
     bias: Tensor | None = None
+    offset: float = 0.0
+
+    def effective_weight(self, dtype: torch.dtype | None = None) -> Tensor | None:
+        """Return ``weight + offset`` (cast to ``dtype`` if given), or ``None`` if weightless."""
+        if self.weight is None:
+            return None
+        w = self.weight if dtype is None else self.weight.to(dtype)
+        return w + self.offset if self.offset != 0.0 else w
 
 
 @dataclass(frozen=True, eq=False)
@@ -197,8 +206,8 @@ class BlockSpec:
     parallel: bool = False
     attn_router: RouterSpec | None = None
     mlp_router: RouterSpec | None = None
-    attn_gain: float = 1.0
-    mlp_gain: float = 1.0
+    attn_gain: float | Tensor = 1.0
+    mlp_gain: float | Tensor = 1.0
     opens_cell: bool = False
     closes_cell: bool = False
 
@@ -214,6 +223,7 @@ class StackSpec:
     embed_norm: NormSpec | None = None
     final_norm: NormSpec | None = None
     unembed_weight: Tensor | None = None
+    unembed_scale: float = 1.0
     readout_router: RouterSpec | None = None
     final_logit_softcap: float | None = None
     routing_block_size: int = 0

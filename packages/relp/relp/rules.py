@@ -18,7 +18,9 @@ import contextlib
 import inspect
 import math
 import sys
+import threading
 import types
+import weakref
 from collections.abc import Iterator
 from typing import Any, Literal, NamedTuple, cast
 
@@ -46,6 +48,8 @@ from relp.spec import NormSpec
 HALF_RULE_BETA: float = 0.5
 _GELU_C: float = math.sqrt(2.0 / math.pi)
 _INV_SQRT2: float = 0.5**0.5
+_CHECKED_NORMS: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDictionary()
+_CHECKED_NORMS_LOCK = threading.Lock()
 
 Rules = Literal["relp", "standard"]
 RULES: tuple[Rules, ...] = ("relp", "standard")
@@ -71,14 +75,22 @@ def norm_eps(norm: nn.Module | NormSpec) -> float:
     """Epsilon of an ``nn.Module`` norm or :class:`NormSpec`."""
     if isinstance(norm, NormSpec):
         return norm.eps
-    eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+    eps = getattr(norm, "variance_epsilon", None)
+    if eps is None:
+        eps = getattr(norm, "eps", None)
+    if eps is None:
+        w = getattr(norm, "weight", None)
+        dt = promote_work_dtype(w.dtype) if isinstance(w, torch.Tensor) and w.is_floating_point() else torch.float32
+        return float(torch.finfo(dt).eps)
     return float(eps)
 
 
 def norm_weight(norm: nn.Module | NormSpec) -> torch.Tensor | None:
     """Offset-adjusted scale of ``norm`` (``1 + w`` for zero-centred norms), or ``None`` if weightless."""
     if isinstance(norm, NormSpec):
-        return norm.weight
+        if norm.weight is None or norm.offset == 0.0:
+            return norm.weight
+        return norm.effective_weight(promote_work_dtype(norm.weight.dtype))
     w = getattr(norm, "weight", None)
     if not isinstance(w, torch.Tensor):
         return None
@@ -89,7 +101,7 @@ def norm_weight(norm: nn.Module | NormSpec) -> torch.Tensor | None:
     return w.to(work) + offset
 
 
-def apply_act(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
+def apply_act(act: str | nn.Module | Any, g: torch.Tensor) -> torch.Tensor:
     """Evaluate ``act(g)`` for ``silu``, ``gelu``, ``gelu_tanh``, or ``relu``."""
     kind = infer_act_name(act)
     if kind == "silu":
@@ -103,7 +115,7 @@ def apply_act(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"Unsupported activation {act!r}")
 
 
-def act_factor(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
+def act_factor(act: str | nn.Module | Any, g: torch.Tensor) -> torch.Tensor:
     """RelP identity-rule factor ``phi(g) = act(g) / g`` without dividing by zero."""
     kind = infer_act_name(act)
     if kind == "silu":
@@ -117,7 +129,7 @@ def act_factor(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"RelP identity rule has no factor for {act!r}")
 
 
-def act_derivative(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
+def act_derivative(act: str | nn.Module | Any, g: torch.Tensor) -> torch.Tensor:
     """Exact first derivative ``act'(g)`` for standard (non-RelP) rules."""
     kind = infer_act_name(act)
     if kind == "silu":
@@ -249,24 +261,41 @@ def delta_parts(la: nn.Module) -> DeltaParts:
 
 
 def _check_norm(norm: nn.Module, ref: torch.Tensor) -> None:
+    with _CHECKED_NORMS_LOCK:
+        if _CHECKED_NORMS.get(norm):
+            return
     if is_centred(norm):
         ln = cast(nn.LayerNorm, norm)
         if len(ln.normalized_shape) != 1:
             raise ValueError("Only 1-D LayerNorms over the last dimension are supported")
+        with _CHECKED_NORMS_LOCK:
+            _CHECKED_NORMS[norm] = True
         return
-    if ref.device.type == "meta":
+    raw_w = getattr(norm, "weight", None)
+    src = raw_w if isinstance(raw_w, torch.Tensor) else ref
+    if src.device.type == "meta":
         return
     w = norm_weight(norm)
-    shape = (2, 8) if w is None else ((2, *tuple(w.shape)) if w.ndim >= 2 else (2, int(w.shape[0])))
-    x = torch.randn(*shape, device=ref.device, dtype=ref.dtype)
-    work = promote_work_dtype(ref.dtype)
+    if w is None:
+        ns = getattr(norm, "normalized_shape", None)
+        if isinstance(ns, (tuple, list)) and len(ns) > 0:
+            shape: tuple[int, ...] = (2, *(int(s) for s in ns))
+        else:
+            dim = getattr(norm, "dim", getattr(norm, "hidden_size", 8))
+            shape = (2, int(dim))
+    else:
+        shape = (2, *tuple(w.shape)) if w.ndim >= 2 else (2, int(w.shape[0]))
+    x = torch.randn(*shape, device=src.device, dtype=src.dtype)
+    work = promote_work_dtype(src.dtype)
     with torch.no_grad():
-        y = cast(torch.Tensor, norm(x)).to(work)
+        y = cast(torch.Tensor, norm.forward(x)).to(work)
         xf = x.to(work)
         r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + norm_eps(norm))
         lin = xf * r if w is None else w.to(work) * xf * r
     if not torch.allclose(lin, y, rtol=2e-2, atol=2e-2):
         raise ValueError(f"{type(norm).__name__} is not a supported RMSNorm")
+    with _CHECKED_NORMS_LOCK:
+        _CHECKED_NORMS[norm] = True
 
 
 def check_layer(layer: nn.Module) -> None:
@@ -364,7 +393,8 @@ def _dense_mlp_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
     work = promote_work_dtype(g.dtype)
     gf = g.to(work)
     lin = (gf * act_factor(act, gf).detach()).to(g.dtype)
-    out_act = apply_act(act, gf).to(g.dtype).detach() + (lin - lin.detach())
+    a_primal = cast(torch.Tensor, act(g)) if callable(act) else apply_act(act, gf).to(g.dtype)
+    out_act = a_primal.detach() + (lin - lin.detach())
     return cast(torch.Tensor, d_mod(out_act))
 
 
@@ -374,7 +404,7 @@ def _gated_mlp_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
     u = cast(torch.Tensor, self.up_proj(x))
     work = promote_work_dtype(g.dtype)
     gf = g.to(work)
-    a_val = apply_act(act, gf).to(g.dtype)
+    a_val = cast(torch.Tensor, act(g)) if callable(act) else apply_act(act, gf).to(g.dtype)
     a_lin = (gf * act_factor(act, gf).detach()).to(g.dtype)
     da = a_lin - a_lin.detach()
     du = u - u.detach()
@@ -391,6 +421,8 @@ def _eager_attn_inline(
     *,
     is_causal: bool = True,
     softcap: float | None = None,
+    sliding_window: int | None = None,
+    pos_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     work = promote_work_dtype(q.dtype)
     g = q.shape[1] // k.shape[1]
@@ -398,16 +430,24 @@ def _eager_attn_inline(
         k = k.repeat_interleave(g, dim=1)
         v = v.repeat_interleave(g, dim=1)
     scores = torch.matmul(q.to(work), k.to(work).transpose(2, 3)) * scaling
+    T, kv_len = q.shape[2], k.shape[2]
     if softcap is not None:
         scores = softcap * torch.tanh(scores / softcap)
-    T, kv_len = q.shape[2], k.shape[2]
+    if pos_bias is not None:
+        pb = pos_bias.to(device=scores.device, dtype=work)
+        if pb.ndim == 3:
+            pb = pb.unsqueeze(0)
+        scores = scores + pb[:, :, :T, :kv_len]
     if attention_mask is not None:
         m = attention_mask[:, :, :, :kv_len]
         scores = scores.masked_fill(~m, float("-inf")) if m.dtype == torch.bool else scores + m.to(work)
-    elif is_causal and T > 1:
+    elif is_causal or sliding_window is not None:
         q_pos = torch.arange(kv_len - T, kv_len, device=scores.device)[:, None]
         k_pos = torch.arange(kv_len, device=scores.device)[None]
-        scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        if is_causal and T > 1:
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        if sliding_window is not None:
+            scores = scores.masked_fill(k_pos <= q_pos - sliding_window, float("-inf"))
     w = torch.softmax(scores, dim=-1)
     return torch.matmul(w, v.to(work)).to(q.dtype).transpose(1, 2).contiguous(), w
 
@@ -456,14 +496,30 @@ def _gated_attn_patch(
     hd = int(self.head_dim)
     scaling = float(getattr(self, "scaling", hd**-0.5))
     is_causal = bool(getattr(self, "is_causal", getattr(self, "causal", True)))
+    gate: torch.Tensor | None = None
     if gate_in_q(self):
         q = self.q_proj(q_in).view(*shape, -1, hd * 2)[..., :hd]
         gate = self.q_proj(scores_in).view(*shape, -1, hd * 2)[..., hd:].reshape(*shape, -1)
     else:
-        gp = cast(nn.Module, gate_proj(self))
+        gp = gate_proj(self)
         q = self.q_proj(q_in)
-        gate = gp(scores_in)
-    k = self.k_proj(k_in)
+        if gp is not None:
+            gate = gp(scores_in)
+    k_raw = self.k_proj(k_in)
+    v_proj = getattr(self, "v_proj", None)
+    if v_proj is None:
+        v_raw = k_raw if k_in is hidden_states else self.k_proj(hidden_states)
+    else:
+        v_raw = v_proj(hidden_states)
+    k = k_raw
+    ks = int(getattr(self, "key_shift_dims", 0))
+    if ks > 0:
+        kh = k.reshape(*shape, -1, hd)
+        if kh.shape[-3] > 1:
+            shifted = F.pad(kh[..., :-1, :, :ks], (0, 0, 0, 0, 1, 0))
+        else:
+            shifted = torch.zeros_like(kh[..., :ks])
+        k = torch.cat((shifted, kh[..., ks:]), dim=-1).reshape_as(k)
     if getattr(self, "qk_silu", False):
         q = _silu_id_inline(q.to(work)).to(q.dtype)
         k = _silu_id_inline(k.to(work)).to(k.dtype)
@@ -479,18 +535,44 @@ def _gated_attn_patch(
 
     q = _apply_qk_norm(qn, q)
     k = _apply_qk_norm(kn, k)
+    v = _apply_qk_norm(getattr(self, "v_norm", None), v_raw)
     raw_B = getattr(self, "qk_bilinear", None)
     B_mat = torch.stack(tuple(raw_B), dim=0) if isinstance(raw_B, nn.ParameterList) else raw_B
     if isinstance(B_mat, torch.Tensor):
         q = torch.einsum("bthd,hde->bthe", q.to(work), B_mat.to(work)).to(q.dtype)
-    q, k = q.transpose(1, 2), k.transpose(1, 2)
-    v = self.v_proj(hidden_states).view(heads).transpose(1, 2)
-    if position_embeddings is not None and apply_rope is not None:
-        q, k = apply_rope(q, k, *position_embeddings)
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    if position_embeddings is not None:
+        if apply_rope is not None:
+            q, k = apply_rope(q, k, *position_embeddings)
+        else:
+            cos, sin = position_embeddings
+            cos = cos.to(device=q.device, dtype=q.dtype)
+            sin = sin.to(device=q.device, dtype=q.dtype)
+            if cos.ndim == 3:
+                cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+            elif cos.ndim == 2:
+                cos, sin = cos.unsqueeze(0).unsqueeze(0), sin.unsqueeze(0).unsqueeze(0)
+            rd = int(cos.shape[-1])
+            if rd > 0:
+                def _rot(x: torch.Tensor) -> torch.Tensor:
+                    half = x.shape[-1] // 2
+                    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+                if rd == q.shape[-1]:
+                    q = q * cos + _rot(q) * sin
+                    k = k * cos + _rot(k) * sin
+                else:
+                    q = torch.cat((q[..., :rd] * cos + _rot(q[..., :rd]) * sin, q[..., rd:]), dim=-1)
+                    k = torch.cat((k[..., :rd] * cos + _rot(k[..., :rd]) * sin, k[..., rd:]), dim=-1)
+    sw_raw = getattr(self, "sliding_window", None)
+    sliding_window = None if sw_raw is None else int(sw_raw)
+    pb_raw = getattr(self, "pos_bias", None)
+    pos_bias = pb_raw if isinstance(pb_raw, torch.Tensor) else None
     if (
         eager_fn is not None
         and work == torch.float32
-        and (attention_mask is not None or not is_causal or q.shape[2] <= 1)
+        and pos_bias is None
+        and (attention_mask is not None or (not is_causal and sliding_window is None) or q.shape[2] <= 1)
     ):
         o, _ = eager_fn(self, q, k, v, attention_mask, scaling=scaling)
     else:
@@ -502,10 +584,16 @@ def _gated_attn_patch(
             scaling,
             is_causal=is_causal,
             softcap=getattr(self, "attn_logit_softcapping", None),
+            sliding_window=sliding_window,
+            pos_bias=pos_bias,
         )
     o = o.reshape(*shape, -1)
-    y = o * torch.sigmoid(gate.to(work)).to(o.dtype)
-    out = cast(torch.Tensor, self.o_proj(y))
+    y = o if gate is None else (o * torch.sigmoid(gate.to(work)).to(o.dtype))
+    if y.dtype != hidden_states.dtype:
+        y = y.to(hidden_states.dtype)
+    out_proj = getattr(self, "o_proj", getattr(self, "out_proj", getattr(self, "dense", None)))
+    assert callable(out_proj)
+    out = cast(torch.Tensor, out_proj(y))
     if kwargs.get("last_only", False):
         out = out[:, -1:]
     return (out, None) if getattr(self, "_returns_tuple", True) else out
@@ -583,22 +671,41 @@ def _delta_patch(
 
 def _moe_patch(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
     B, T, D = hidden_states.shape
-    x = hidden_states.view(-1, D)
+    BT = B * T
+    x = hidden_states.view(BT, D)
     scores_in = cast(torch.Tensor, self._scores_norm._scores_in) if hasattr(self, "_scores_norm") else hidden_states
-    xs = scores_in.view(-1, D)
+    xs = scores_in.view(BT, D)
     _, w, idx = self.gate(xs)
-    out = torch.zeros_like(x)
     ex = self.experts
     act = ex.act_fn
     work = promote_work_dtype(x.dtype)
-    for e in idx.unique().tolist():
-        tok, slot = torch.where(idx == e)
-        gate, up = F.linear(x[tok], ex.gate_up_proj[e]).chunk(2, dim=-1)
-        gf = gate.to(work)
-        act_lin = (gf * act_factor(act, gf).detach()).to(gate.dtype)
-        a_val = apply_act(act, gf).to(gate.dtype).detach() + (act_lin - act_lin.detach())
-        eo = F.linear(_half_inline(a_val, up), ex.down_proj[e])
-        out = out.index_add(0, tok, eo * w[tok, slot, None].to(eo.dtype))
+    if BT == 0:
+        out = torch.zeros_like(x)
+    else:
+        E = int(ex.gate_up_proj.shape[0])
+        k = int(idx.shape[-1])
+        flat_idx = idx.reshape(-1)
+        order = torch.argsort(flat_idx, stable=True)
+        inv_order = torch.empty_like(order)
+        inv_order[order] = torch.arange(order.numel(), device=order.device)
+        counts: list[int] = torch.bincount(flat_idx, minlength=E).tolist()
+        x_ord = x[order // k]
+        w_ord = w.reshape(-1)[order].to(x.dtype)
+        eo_parts: list[torch.Tensor] = []
+        start = 0
+        for e, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            end = start + cnt
+            gate, up = F.linear(x_ord[start:end], ex.gate_up_proj[e]).chunk(2, dim=-1)
+            gf = gate.to(work)
+            act_lin = (gf * act_factor(act, gf).detach()).to(gate.dtype)
+            a_primal = cast(torch.Tensor, act(gate)) if callable(act) else apply_act(act, gf).to(gate.dtype)
+            a_val = a_primal.detach() + (act_lin - act_lin.detach())
+            eo = F.linear(_half_inline(a_val, up), ex.down_proj[e])
+            eo_parts.append(eo * w_ord[start:end, None])
+            start = end
+        out = torch.cat(eo_parts, dim=0)[inv_order].view(BT, k, D).sum(dim=1)
     shared = getattr(self, "shared_expert", None)
     if isinstance(shared, nn.Module):
         sh_out = cast(torch.Tensor, shared(x))
@@ -644,9 +751,23 @@ def relp_rules(
             patched.append((la, _delta_patch))
         elif p.mixer is not None:
             at = cast(nn.Module, module(layer, p.mixer))
-            if is_gated(at):
+            use_attn_patch = (
+                is_gated(at)
+                or bool(getattr(at, "qk_silu", False))
+                or (
+                    getattr(at, "v_proj", None) is None
+                    and getattr(at, "k_norm", None) is None
+                    and hasattr(at, "k_proj")
+                )
+            )
+            if use_attn_patch:
                 n1 = cast(nn.Module | None, module(layer, p.n1))
-                if n1 is not None:
+                need_scores = (
+                    is_gated(at)
+                    or getattr(at, "q_norm", None) is None
+                    or getattr(at, "k_norm", None) is None
+                )
+                if n1 is not None and need_scores:
                     patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm_patch)]
                     setattr(at, "_scores_norm", n1)
                 sig_params = inspect.signature(at.forward).parameters

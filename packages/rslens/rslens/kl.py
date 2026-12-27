@@ -18,6 +18,7 @@ from relp._device import f64_device
 
 _READS_F32_CACHE_MAX: int = 2
 _READS_F32_CACHE_MAX_BYTES: int = 512 * (1 << 20)
+_VOCAB_CHUNK_BYTES: int = 256 * (1 << 20)
 _LOGIT_CHUNK_BYTES: int = 256 * (1 << 20)
 _READS_F32_CACHE: OrderedDict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], torch.Tensor, int]] = OrderedDict()
 
@@ -127,7 +128,8 @@ def logsumexp_f32(lc: torch.Tensor) -> torch.Tensor:
             return torch.logsumexp(lc.float(), dim=-1)
         out = torch.empty(m_rows, dtype=torch.float32, device=lc.device)
         block_v = 4096 if vocab >= 4096 else max(128, int(_triton.next_power_of_2(vocab)))
-        _logsumexp_row_kernel[(m_rows,)](lc, out, lc.stride(0), vocab, BLOCK_V=block_v)
+        with torch.cuda.device(lc.device):
+            _logsumexp_row_kernel[(m_rows,)](lc, out, lc.stride(0), vocab, BLOCK_V=block_v)
         return out
     return torch.logsumexp(lc.float(), dim=-1)
 
@@ -263,7 +265,8 @@ def kl_vec(
         else:
             lp = F.log_softmax(rc, dim=-1)
         lq = F.log_softmax(cc, dim=-1)
-        out[s:e] = (lp.exp() * (lp - lq)).sum(dim=-1).clamp_min(0.0)
+        p = lp.exp()
+        out[s:e] = torch.where(p > 0.0, p * (lp - lq), torch.zeros_like(p)).sum(dim=-1).clamp_min(0.0)
     return out
 
 
@@ -301,6 +304,226 @@ def kl_stats(
     return max(0.0, float(mean_t.item())), max(0.0, float(tail_t.item()))
 
 
+def _should_chunk_reads(reads: torch.Tensor, calc_dt: torch.dtype) -> bool:
+    """Whether ``reads`` needs vocab-chunked upcasting instead of materializing a full ``calc_dt`` copy."""
+    if reads.dtype == calc_dt:
+        return False
+    elem_bytes = 8 if calc_dt == torch.float64 else 4
+    return int(reads.numel()) * elem_bytes > _READS_F32_CACHE_MAX_BYTES
+
+
+def _reads_vocab_chunk(d: int, calc_dt: torch.dtype) -> int:
+    """Vocab rows per chunk keeping cast ``reads`` slices bounded (~256 MiB, <=16384 rows)."""
+    elem_bytes = 8 if calc_dt == torch.float64 else 4
+    budget = min(_VOCAB_CHUNK_BYTES, max(1, _READS_F32_CACHE_MAX_BYTES // 2))
+    return max(1, min(16384, budget // max(1, d * elem_bytes)))
+
+
+def _online_lse_chunk(
+    hc: torch.Tensor,
+    reads: torch.Tensor,
+    calc_dt: torch.dtype,
+    v_step: int,
+) -> torch.Tensor:
+    """Exact row-wise ``logsumexp(hc @ reads.T, dim=-1)`` chunked along vocab without upcasting all of ``reads``."""
+    vocab = int(reads.shape[0])
+    m_rows = int(hc.shape[0])
+    dev = hc.device
+    if vocab == 0:
+        return torch.full((m_rows,), float("-inf"), dtype=calc_dt, device=dev)
+    m_acc: torch.Tensor | None = None
+    s_acc: torch.Tensor | None = None
+    for v0 in range(0, vocab, v_step):
+        v1 = min(vocab, v0 + v_step)
+        w_blk = reads[v0:v1].detach().to(device=dev, dtype=calc_dt)
+        lc = hc @ w_blk.T
+        blk_max = lc.max(dim=-1).values
+        if m_acc is None or s_acc is None:
+            safe = torch.where(torch.isfinite(blk_max), blk_max, torch.zeros_like(blk_max))
+            s_acc = torch.exp(lc - safe[:, None]).sum(dim=-1)
+            m_acc = blk_max
+        else:
+            new_max = torch.maximum(m_acc, blk_max)
+            safe = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+            s_acc = s_acc * torch.exp(m_acc - safe) + torch.exp(lc - safe[:, None]).sum(dim=-1)
+            m_acc = new_max
+    assert m_acc is not None and s_acc is not None
+    return m_acc + torch.log(s_acc)
+
+
+def _online_ref_chunk(
+    hc: torch.Tensor,
+    reads: torch.Tensor,
+    cand_reads: torch.Tensor | None,
+    calc_dt: torch.dtype,
+    v_step: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact single-pass shift-invariant ``(H_ref, E_ref_w)`` chunked along vocab."""
+    vocab = int(reads.shape[0])
+    m_rows = int(hc.shape[0])
+    d_cand = int(reads.shape[1]) if cand_reads is None else int(cand_reads.shape[1])
+    dev = hc.device
+    if vocab == 0:
+        return (
+            torch.zeros(m_rows, dtype=calc_dt, device=dev),
+            torch.zeros((m_rows, d_cand), dtype=calc_dt, device=dev),
+        )
+    m_acc: torch.Tensor | None = None
+    z_acc: torch.Tensor | None = None
+    a_acc: torch.Tensor | None = None
+    e_acc: torch.Tensor | None = None
+    for v0 in range(0, vocab, v_step):
+        v1 = min(vocab, v0 + v_step)
+        w_blk = reads[v0:v1].detach().to(device=dev, dtype=calc_dt)
+        w_cand_blk = (
+            w_blk
+            if cand_reads is None
+            else cand_reads[v0:v1].detach().to(device=dev, dtype=calc_dt)
+        )
+        lc = hc @ w_blk.T
+        blk_max = lc.max(dim=-1).values
+        if m_acc is None or z_acc is None or a_acc is None or e_acc is None:
+            safe = torch.where(torch.isfinite(blk_max), blk_max, torch.zeros_like(blk_max))
+            u = lc - safe[:, None]
+            w = torch.exp(u)
+            wu = torch.where(torch.isfinite(lc), w * u, torch.zeros_like(u))
+            m_acc = blk_max
+            z_acc = w.sum(dim=-1)
+            a_acc = wu.sum(dim=-1)
+            e_acc = w @ w_cand_blk
+        else:
+            new_max = torch.maximum(m_acc, blk_max)
+            safe = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+            prev_fin = torch.isfinite(m_acc)
+            delta = torch.where(prev_fin, m_acc - safe, torch.zeros_like(safe))
+            alpha = torch.where(prev_fin, torch.exp(delta), torch.zeros_like(safe))
+            u = lc - safe[:, None]
+            w = torch.exp(u)
+            wu = torch.where(torch.isfinite(lc), w * u, torch.zeros_like(u))
+            a_acc = alpha * (a_acc + delta * z_acc) + wu.sum(dim=-1)
+            z_acc = alpha * z_acc + w.sum(dim=-1)
+            e_acc = alpha[:, None] * e_acc + (w @ w_cand_blk)
+            m_acc = new_max
+    assert z_acc is not None and a_acc is not None and e_acc is not None
+    ent = (torch.log(z_acc) - a_acc / z_acc).clamp_min(0.0)
+    expw = e_acc / z_acc[:, None]
+    return ent, expw
+
+
+def _online_lse_vocab_outer(
+    hf: torch.Tensor,
+    reads: torch.Tensor,
+    calc_dt: torch.dtype,
+    v_step: int,
+    pos_step: int,
+) -> torch.Tensor:
+    """Exact row-wise ``logsumexp(hf @ reads.T, dim=-1)`` casting each vocab slice of ``reads`` once."""
+    vocab = int(reads.shape[0])
+    n_tok = int(hf.shape[0])
+    dev = reads.device
+    if n_tok == 0:
+        return torch.empty(0, dtype=calc_dt, device=dev)
+    if vocab == 0:
+        return torch.full((n_tok,), float("-inf"), dtype=calc_dt, device=dev)
+    m_acc = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    z_acc = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    for v0 in range(0, vocab, v_step):
+        v1 = min(vocab, v0 + v_step)
+        w_blk_T = reads[v0:v1].detach().to(device=dev, dtype=calc_dt).T
+        for s in range(0, n_tok, pos_step):
+            e = min(n_tok, s + pos_step)
+            hc = hf[s:e]
+            if hc.device != dev or hc.dtype != calc_dt:
+                hc = hc.to(device=dev, dtype=calc_dt)
+            lc = hc @ w_blk_T
+            blk_max = lc.max(dim=-1).values
+            if v0 == 0:
+                safe = torch.where(torch.isfinite(blk_max), blk_max, torch.zeros_like(blk_max))
+                z_acc[s:e] = torch.exp(lc - safe[:, None]).sum(dim=-1)
+                m_acc[s:e] = blk_max
+            else:
+                m_prev = m_acc[s:e]
+                new_max = torch.maximum(m_prev, blk_max)
+                safe = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+                prev_fin = torch.isfinite(m_prev)
+                alpha = torch.where(prev_fin, torch.exp(m_prev - safe), torch.zeros_like(safe))
+                z_acc[s:e] = z_acc[s:e] * alpha + torch.exp(lc - safe[:, None]).sum(dim=-1)
+                m_acc[s:e] = new_max
+    return m_acc + torch.log(z_acc)
+
+
+def _online_ref_vocab_outer(
+    hf: torch.Tensor,
+    reads: torch.Tensor,
+    cand_reads: torch.Tensor | None,
+    calc_dt: torch.dtype,
+    v_step: int,
+    pos_step: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact single-pass shift-invariant ``(H_ref, E_ref_w)`` casting each vocab slice of ``reads`` once."""
+    vocab = int(reads.shape[0])
+    n_tok = int(hf.shape[0])
+    d_cand = int(reads.shape[1]) if cand_reads is None else int(cand_reads.shape[1])
+    dev = reads.device
+    if n_tok == 0:
+        return (
+            torch.empty(0, dtype=calc_dt, device=dev),
+            torch.empty((0, d_cand), dtype=calc_dt, device=dev),
+        )
+    if vocab == 0:
+        return (
+            torch.zeros(n_tok, dtype=calc_dt, device=dev),
+            torch.zeros((n_tok, d_cand), dtype=calc_dt, device=dev),
+        )
+    m_acc = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    z_acc = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    a_acc = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    e_acc = torch.empty((n_tok, d_cand), dtype=calc_dt, device=dev)
+    for v0 in range(0, vocab, v_step):
+        v1 = min(vocab, v0 + v_step)
+        w_blk = reads[v0:v1].detach().to(device=dev, dtype=calc_dt)
+        w_blk_T = w_blk.T
+        w_cand_blk = (
+            w_blk
+            if cand_reads is None
+            else cand_reads[v0:v1].detach().to(device=dev, dtype=calc_dt)
+        )
+        for s in range(0, n_tok, pos_step):
+            e = min(n_tok, s + pos_step)
+            hc = hf[s:e]
+            if hc.device != dev or hc.dtype != calc_dt:
+                hc = hc.to(device=dev, dtype=calc_dt)
+            lc = hc @ w_blk_T
+            blk_max = lc.max(dim=-1).values
+            if v0 == 0:
+                safe = torch.where(torch.isfinite(blk_max), blk_max, torch.zeros_like(blk_max))
+                u = lc - safe[:, None]
+                w = torch.exp(u)
+                wu = torch.where(torch.isfinite(lc), w * u, torch.zeros_like(u))
+                m_acc[s:e] = blk_max
+                z_acc[s:e] = w.sum(dim=-1)
+                a_acc[s:e] = wu.sum(dim=-1)
+                e_acc[s:e] = w @ w_cand_blk
+            else:
+                m_prev = m_acc[s:e]
+                z_prev = z_acc[s:e]
+                new_max = torch.maximum(m_prev, blk_max)
+                safe = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+                prev_fin = torch.isfinite(m_prev)
+                delta = torch.where(prev_fin, m_prev - safe, torch.zeros_like(safe))
+                alpha = torch.where(prev_fin, torch.exp(delta), torch.zeros_like(safe))
+                u = lc - safe[:, None]
+                w = torch.exp(u)
+                wu = torch.where(torch.isfinite(lc), w * u, torch.zeros_like(u))
+                a_acc[s:e] = alpha * (a_acc[s:e] + delta * z_prev) + wu.sum(dim=-1)
+                z_acc[s:e] = alpha * z_prev + w.sum(dim=-1)
+                e_acc[s:e].mul_(alpha[:, None]).addmm_(w, w_cand_blk)
+                m_acc[s:e] = new_max
+    ent = (torch.log(z_acc) - a_acc / z_acc).clamp_min(0.0)
+    e_acc.div_(z_acc[:, None])
+    return ent, e_acc
+
+
 @torch.no_grad()
 def precompute_hidden_kl_ref(
     ref_logits: torch.Tensor,
@@ -319,7 +542,9 @@ def precompute_hidden_kl_ref(
     dev = reads.device
     use_f64 = dev.type != "mps" and reads.dtype == torch.float64 and lg.dtype == torch.float64
     calc_dt = torch.float64 if use_f64 else torch.float32
-    wu = reads.detach() if use_f64 else _reads_f32_cached(reads)
+    chunk_vocab = _should_chunk_reads(reads, calc_dt)
+    wu = None if chunk_vocab else (reads.detach() if use_f64 else _reads_f32_cached(reads))
+    v_step = _reads_vocab_chunk(d, calc_dt) if chunk_vocab else vocab
     flat = lg.reshape(-1, vocab)
     n_tok = int(flat.shape[0])
     ref_ent = torch.empty(n_tok, dtype=calc_dt, device=dev)
@@ -330,8 +555,15 @@ def precompute_hidden_kl_ref(
         rc = flat[s:e].to(device=dev, dtype=calc_dt)
         lp = F.log_softmax(rc, dim=-1)
         p = lp.exp()
-        ref_ent[s:e] = -(p * lp).sum(dim=-1)
-        ref_expw[s:e] = p @ wu
+        ref_ent[s:e] = -torch.where(p > 0.0, p * lp, torch.zeros_like(p)).sum(dim=-1)
+        if wu is not None:
+            ref_expw[s:e] = p @ wu
+        else:
+            acc_w = torch.zeros((e - s, d), dtype=calc_dt, device=dev)
+            for v0 in range(0, vocab, v_step):
+                v1 = min(vocab, v0 + v_step)
+                acc_w.addmm_(p[:, v0:v1], reads[v0:v1].detach().to(device=dev, dtype=calc_dt))
+            ref_expw[s:e] = acc_w
     return ref_ent.reshape(lead_shape), ref_expw.reshape(*lead_shape, d)
 
 
@@ -359,23 +591,33 @@ def precompute_hidden_kl_ref_from_hidden(
     dt = reads.dtype
     use_f64 = dev.type != "mps" and dt == torch.float64
     calc_dt = torch.float64 if use_f64 else torch.float32
+    d_cand = d_ref if cand_reads is None else int(cand_reads.shape[1])
+
+    hf = h_t.reshape(-1, d_ref)
+    n_tok = int(hf.shape[0])
+
+    chunk_vocab = _should_chunk_reads(reads, calc_dt) or (
+        cand_reads is not None and _should_chunk_reads(cand_reads, calc_dt)
+    )
+    if chunk_vocab:
+        v_step = _reads_vocab_chunk(max(d_ref, d_cand), calc_dt)
+        step = _default_pos_chunk(v_step, pos_chunk, elem_bytes=8 if use_f64 else 4)
+        ref_ent, ref_expw = _online_ref_vocab_outer(hf, reads, cand_reads, calc_dt, v_step, step)
+        return ref_ent.reshape(lead_shape), ref_expw.reshape(*lead_shape, d_cand)
+
+    ref_ent = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    ref_expw = torch.empty((n_tok, d_cand), dtype=calc_dt, device=dev)
+
     wu_t = reads.detach() if use_f64 else _reads_f32_cached(reads)
     wu_T = wu_t.T
     if cand_reads is None:
         wu_cand_acc = wu_t
-        d_cand = d_ref
+    elif (not use_f64) and cand_reads.device == dev:
+        wu_cand_acc = _reads_f32_cached(cand_reads)
     else:
-        if (not use_f64) and cand_reads.device == dev:
-            wu_cand_acc = _reads_f32_cached(cand_reads)
-        else:
-            wc = cand_reads.detach()
-            wu_cand_acc = wc if (wc.device == dev and wc.dtype == calc_dt) else wc.to(device=dev, dtype=calc_dt)
-        d_cand = int(wu_cand_acc.shape[1])
+        wc = cand_reads.detach()
+        wu_cand_acc = wc if (wc.device == dev and wc.dtype == calc_dt) else wc.to(device=dev, dtype=calc_dt)
 
-    hf = h_t.reshape(-1, d_ref)
-    n_tok = int(hf.shape[0])
-    ref_ent = torch.empty(n_tok, dtype=calc_dt, device=dev)
-    ref_expw = torch.empty((n_tok, d_cand), dtype=calc_dt, device=dev)
     step = _default_pos_chunk(vocab, pos_chunk, elem_bytes=8 if use_f64 else 4)
     for s in range(0, n_tok, step):
         e = min(n_tok, s + step)
@@ -385,7 +627,7 @@ def precompute_hidden_kl_ref_from_hidden(
         lc = hc @ wu_T
         lp = F.log_softmax(lc, dim=-1)
         p = lp.exp()
-        ref_ent[s:e] = -(p * lp).sum(dim=-1)
+        ref_ent[s:e] = -torch.where(p > 0.0, p * lp, torch.zeros_like(p)).sum(dim=-1)
         ref_expw[s:e] = p @ wu_cand_acc
     return ref_ent.reshape(lead_shape), ref_expw.reshape(*lead_shape, d_cand)
 
@@ -411,24 +653,20 @@ def hidden_lse(
     if n_tok == 0:
         return torch.empty(0, dtype=calc_dt, device=dev)
 
-    use_triton_half = _HAS_TRITON and dev.type == "cuda" and dt in (torch.bfloat16, torch.float16)
-    if use_triton_half:
-        wu_T = reads.detach().T
-        mm_dt = dt
-        step = _default_pos_chunk(vocab, pos_chunk, elem_bytes=2)
-    else:
-        wu_T = (reads.detach() if use_f64 else _reads_f32_cached(reads)).T
-        mm_dt = calc_dt
-        step = _default_pos_chunk(vocab, pos_chunk, elem_bytes=8 if use_f64 else 4)
+    if _should_chunk_reads(reads, calc_dt):
+        v_step = _reads_vocab_chunk(d, calc_dt)
+        step = _default_pos_chunk(v_step, pos_chunk, elem_bytes=8 if use_f64 else 4)
+        return _online_lse_vocab_outer(hf, reads, calc_dt, v_step, step)
 
     out = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    wu_T = (reads.detach() if use_f64 else _reads_f32_cached(reads)).T
+    step = _default_pos_chunk(vocab, pos_chunk, elem_bytes=8 if use_f64 else 4)
     for s in range(0, n_tok, step):
         e = min(n_tok, s + step)
         hc = hf[s:e]
-        if hc.device != dev or hc.dtype != mm_dt:
-            hc = hc.to(device=dev, dtype=mm_dt)
-        lc = hc @ wu_T
-        out[s:e] = torch.logsumexp(lc, dim=-1) if use_f64 else logsumexp_f32(lc)
+        if hc.device != dev or hc.dtype != calc_dt:
+            hc = hc.to(device=dev, dtype=calc_dt)
+        out[s:e] = torch.logsumexp(hc @ wu_T, dim=-1)
     return out
 
 
@@ -483,25 +721,29 @@ def kl_vec_hidden(
         dot = (expw_f.to(calc_dt) * hf_c).sum(dim=-1)
         return (lse_f.to(calc_dt) - dot - ent_f.to(calc_dt)).clamp_min(0.0)
 
-    use_triton_half = _HAS_TRITON and dev.type == "cuda" and dt in (torch.bfloat16, torch.float16)
-    if use_triton_half:
-        wu_T = reads.detach().T
-        mm_dt = dt
-        step = _default_pos_chunk(vocab, pos_chunk, elem_bytes=2)
-    else:
-        wu_T = (reads.detach() if use_f64 else _reads_f32_cached(reads)).T
-        mm_dt = calc_dt
-        step = _default_pos_chunk(vocab, pos_chunk, elem_bytes=8 if use_f64 else 4)
-
     kl_out = torch.empty(n_tok, dtype=calc_dt, device=dev)
+    if _should_chunk_reads(reads, calc_dt):
+        v_step = _reads_vocab_chunk(d, calc_dt)
+        step = _default_pos_chunk(v_step, pos_chunk, elem_bytes=8 if use_f64 else 4)
+        lse = _online_lse_vocab_outer(hf, reads, calc_dt, v_step, step)
+        for s in range(0, n_tok, step):
+            e = min(n_tok, s + step)
+            hc = hf[s:e]
+            if hc.device != dev or hc.dtype != calc_dt:
+                hc = hc.to(device=dev, dtype=calc_dt)
+            dot = (expw_f[s:e].to(calc_dt) * hc).sum(dim=-1)
+            kl_out[s:e] = (lse[s:e] - dot - ent_f[s:e].to(calc_dt)).clamp_min(0.0)
+        return kl_out
+
+    wu_T = (reads.detach() if use_f64 else _reads_f32_cached(reads)).T
+    step = _default_pos_chunk(vocab, pos_chunk, elem_bytes=8 if use_f64 else 4)
     for s in range(0, n_tok, step):
         e = min(n_tok, s + step)
-        hc_raw = hf[s:e]
-        hc_mm = hc_raw if (hc_raw.device == dev and hc_raw.dtype == mm_dt) else hc_raw.to(device=dev, dtype=mm_dt)
-        lc = hc_mm @ wu_T
-        lse = torch.logsumexp(lc, dim=-1) if use_f64 else logsumexp_f32(lc)
-        hc_acc = hc_mm if mm_dt == calc_dt else hc_raw.to(device=dev, dtype=calc_dt)
-        dot = (expw_f[s:e].to(calc_dt) * hc_acc).sum(dim=-1)
+        hc = hf[s:e]
+        if hc.device != dev or hc.dtype != calc_dt:
+            hc = hc.to(device=dev, dtype=calc_dt)
+        lse = torch.logsumexp(hc @ wu_T, dim=-1)
+        dot = (expw_f[s:e].to(calc_dt) * hc).sum(dim=-1)
         kl_out[s:e] = (lse - dot - ent_f[s:e].to(calc_dt)).clamp_min(0.0)
     return kl_out
 

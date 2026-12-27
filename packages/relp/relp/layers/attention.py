@@ -148,12 +148,13 @@ def _attention_primal(
     else:
         cap = float(spec.logit_softcap or 1.0)
         c_rows = capped[:, :, S:].reshape(BHk, g * N, tp)
-        score_factor = (float(spec.scaling) * (1.0 - (c_rows / cap).square())).contiguous()
+        score_factor = (float(spec.scaling) * (1.0 - (c_rows / cap).square())).to(dt).contiguous()
 
     def _norm_w(ns: NormSpec | None) -> torch.Tensor | None:
         if ns is None:
             return None
-        return torch.ones(hd, device=x.device, dtype=work) if ns.weight is None else ns.weight.to(work)
+        w = ns.effective_weight(work)
+        return torch.ones(hd, device=x.device, dtype=work) if w is None else w
 
     def _flat_valid(t: torch.Tensor | None) -> torch.Tensor | None:
         if t is None:
@@ -162,8 +163,8 @@ def _attention_primal(
         return sl.reshape(B * N, *sl.shape[2:]).contiguous()
 
     v_norm_w: torch.Tensor | None = None
-    if spec.v_norm is not None and spec.v_norm.weight is not None:
-        v_norm_w = spec.v_norm.weight.to(work)
+    if spec.v_norm is not None:
+        v_norm_w = spec.v_norm.effective_weight(work)
 
     sg_v = _flat_valid(sg)
     dsg_v = None if sg_v is None else (sg_v * (1.0 - sg_v))
@@ -200,7 +201,7 @@ def _attention_primal(
         gate_in_q=spec.gate_in_q,
         wqkv_layout=spec.wqkv_layout,
         key_shift=ks,
-        p_valid=p[:, :, S:, S:T].reshape(BHk, g * N, N).to(dt).contiguous(),
+        p_valid=None,
         q_silu_d=q_silu_d,
         k_silu_d=k_silu_d,
         B=B_f,
@@ -223,7 +224,8 @@ def _scores_norm(
     if norm.centred:
         x = x - x.mean(dim=-1, keepdim=True)
     rr = r[:, S:].reshape(-1, 1).to(work)
-    u = x * rr if norm.weight is None else norm.weight.to(work) * x * rr
+    nw = norm.effective_weight(work)
+    u = x * rr if nw is None else nw * x * rr
     rx = x * rr.square()
     N_tot = int(x.shape[0])
     BHk, _, hd = m.qr.shape
@@ -343,7 +345,7 @@ def _attn_jvp(
             dgate = dgate - c * m.gu
 
     if m.key_shift > 0:
-        dk_b = dk.view(k_dir, B_doc, N_doc, Hk, hd)
+        dk_b = dk.reshape(k_dir, B_doc, N_doc, Hk, hd)
         dk = torch.cat(
             (F.pad(dk_b[:, :, :-1, :, : m.key_shift], (0, 0, 0, 0, 1, 0)), dk_b[:, :, :, :, m.key_shift :]),
             dim=-1,
@@ -356,20 +358,20 @@ def _attn_jvp(
     if m.B is not None:
         dq = torch.einsum("bnhk,hke->bnhe", dq, m.B)
 
-    dq_r = _rope(dq.view(k_dir * B_doc, N_doc, Hq, hd), m.cos, m.sin).to(dt)
-    dq_m = dq_r.view(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir * gn, hd)
+    dq_r = _rope(dq.reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, m.sin).to(dt)
+    dq_m = dq_r.reshape(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir * gn, hd)
 
     if m.k_silu_d is not None:
         dk = dk * m.k_silu_d
     if m.wkn is not None and m.k is not None and m.rk is not None:
         dk = _qk_jvp(dk, m.k, m.rk, m.wkn)
-    dk_r = _rope(dk.view(k_dir * B_doc, N_doc, Hk, hd), m.cos, m.sin).to(dt)
-    dk_t = dk_r.view(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 4, 0, 2).reshape(BHk, hd, k_dir * N_doc)
+    dk_r = _rope(dk.reshape(k_dir * B_doc, N_doc, Hk, hd), m.cos, m.sin).to(dt)
+    dk_t = dk_r.reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 4, 0, 2).reshape(BHk, hd, k_dir * N_doc)
 
     if m.rv is not None and m.v is not None:
         vw: torch.Tensor | float = 1.0 if m.v_norm_w is None else m.v_norm_w
         dv = _norm_jvp(dv, m.v, m.rv, vw)
-    dv_t = dv.to(dt).view(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 2, 0, 4).reshape(BHk, N_doc, k_dir * hd)
+    dv_t = dv.to(dt).reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 2, 0, 4).reshape(BHk, N_doc, k_dir * hd)
 
     keys = slice(m.s0, m.s0 + N_doc)
     tp = int(m.kr.shape[1])
@@ -452,7 +454,7 @@ def _attn_vjp(
         .to(work)
     )
 
-    gq = _rope(gq.to(work).view(k_dir * B_doc, N_doc, Hq, hd), m.cos, -m.sin).view(k_dir, N_tot, Hq, hd)
+    gq = _rope(gq.to(work).reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, -m.sin).reshape(k_dir, N_tot, Hq, hd)
     if m.B is not None:
         gq = torch.einsum("bnhe,hke->bnhk", gq, m.B)
     if m.wqn is not None and m.q is not None and m.rq is not None:
@@ -460,13 +462,13 @@ def _attn_vjp(
     if m.q_silu_d is not None:
         gq = gq * m.q_silu_d
 
-    gk = _rope(gk.to(work).view(k_dir * B_doc, N_doc, Hk, hd), m.cos, -m.sin).view(k_dir, N_tot, Hk, hd)
+    gk = _rope(gk.to(work).reshape(k_dir * B_doc, N_doc, Hk, hd), m.cos, -m.sin).reshape(k_dir, N_tot, Hk, hd)
     if m.wkn is not None and m.k is not None and m.rk is not None:
         gk = _qk_vjp(gk, m.k, m.rk, m.wkn)
     if m.k_silu_d is not None:
         gk = gk * m.k_silu_d
     if m.key_shift > 0:
-        gk_b = gk.view(k_dir, B_doc, N_doc, Hk, hd)
+        gk_b = gk.reshape(k_dir, B_doc, N_doc, Hk, hd)
         gk = torch.cat(
             (F.pad(gk_b[:, :, 1:, :, : m.key_shift], (0, 0, 0, 0, 0, 1)), gk_b[:, :, :, :, m.key_shift :]),
             dim=-1,

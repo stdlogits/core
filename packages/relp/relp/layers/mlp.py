@@ -111,7 +111,7 @@ def _moe_primal(
     pos_all = order // k
     offs_all = torch.bincount(flat_idx, minlength=E).cumsum(0).to(torch.int32)
     gu = _gmm(x_dt[pos_all], spec.gate_up_proj, offs_all)
-    gate, up = gu[:, :I].to(work), gu[:, I:].to(work)
+    gate, up = gu[:, :I], gu[:, I:]
     eo = _gmm((apply_act(spec.act_name, gate) * up).to(dt), spec.down_proj, offs_all)
     w_all = w_slot.flatten()[order]
     out_flat = torch.zeros(BT, d, device=x.device, dtype=work)
@@ -142,7 +142,7 @@ def _moe_primal(
     keep = t_of_pos >= S
     new_pos = b_of_pos[keep] * N + (t_of_pos[keep] - S)
 
-    g_v, u_v = gate[keep], up[keep]
+    g_v, u_v = gate[keep].to(work), up[keep].to(work)
     if exact:
         cg_v = act_derivative(spec.act_name, g_v) * u_v
         cu_v = apply_act(spec.act_name, g_v)
@@ -199,7 +199,8 @@ def _moe_scores_norm(
     if norm.centred:
         x = x - x.mean(dim=-1, keepdim=True)
     rr = r[:, S:].reshape(-1, 1).to(work)
-    u = x * rr if norm.weight is None else norm.weight.to(work) * x * rr
+    nw = norm.effective_weight(work)
+    u = x * rr if nw is None else nw * x * rr
     su = None if m.ws is None else F.linear(u, m.ws.to(work))
     return m._replace(rx=x * rr.square(), ru=F.linear(u, m.w_r.to(work)), su=su)
 
@@ -345,7 +346,7 @@ def mlp_chunk_vjp(c: MLPChunk, Gc: torch.Tensor) -> torch.Tensor:
 
 
 def _combine(m: MoE, y: torch.Tensor) -> torch.Tensor:
-    work = promote_work_dtype(m.w_gu.dtype)
+    work = promote_work_dtype(y.dtype if m.w_gu is None else m.w_gu.dtype)
     if work == torch.float32 and cuda_kernels.available() and y.is_cuda:
         return cuda_kernels.moe_combine(m.inv, m.slot_w, y)
     return (y[m.inv].to(work) * m.slot_w[..., None, None]).sum(dim=1).transpose(0, 1)

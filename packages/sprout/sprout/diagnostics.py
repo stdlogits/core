@@ -197,21 +197,67 @@ def unit_cleanliness(
     }
 
 
+def _diagonal_concentration_head(
+    qh: torch.Tensor,
+    kh: torch.Tensor,
+    k_take: int,
+    chunk_size: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked exact top-1 and top-k L1 mass fraction for one diagonal head ``[B, T, D_h]``."""
+    b, t_q, d_h = qh.shape
+    t_k = kh.shape[1]
+    if chunk_size is not None and chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    top1_acc = torch.zeros((), dtype=torch.float64, device=qh.device)
+    topk_acc = torch.zeros((), dtype=torch.float64, device=qh.device)
+    if b == 0 or t_q == 0 or t_k == 0:
+        return top1_acc, topk_acc
+    target_elems = 8 * 1024 * 1024  # ~64 MiB in FP64
+    if chunk_size is not None:
+        q_chunk = min(t_q, chunk_size)
+        k_chunk = min(t_k, max(1, target_elems // max(1, q_chunk * d_h)))
+    else:
+        k_chunk = min(t_k, max(1, target_elems // max(1, d_h)))
+        q_chunk = min(t_q, max(1, target_elems // max(1, k_chunk * d_h)))
+
+    qh_abs = qh.abs()
+    kh_abs = kh.abs()
+
+    total_pairs = b * t_q * t_k
+    for bi in range(b):
+        qb = qh_abs[bi]
+        kb = kh_abs[bi]
+        for q0 in range(0, t_q, q_chunk):
+            q_blk = qb[q0 : q0 + q_chunk]  # [cq, D_h]
+            for k0 in range(0, t_k, k_chunk):
+                k_blk = kb[k0 : k0 + k_chunk]  # [ck, D_h]
+                prod = q_blk[:, None, :] * k_blk[None, :, :]  # [cq, ck, D_h]
+                denom = prod.sum(dim=-1).clamp_min(1e-12)
+                top1_acc += (prod.max(dim=-1).values / denom).sum()
+                topk_acc += (prod.topk(k_take, dim=-1).values.sum(dim=-1) / denom).sum()
+    norm = max(1, total_pairs)
+    return top1_acc / norm, topk_acc / norm
+
+
 def _bilinear_concentration_head(
     qh: torch.Tensor,
     kh: torch.Tensor,
     bh: torch.Tensor,
     k_take: int,
     chunk_size: int | None = None,
-) -> tuple[float, float]:
-    """Chunked exact top-1 and top-k L1 mass fraction for one head ``[B, T, D_h]``."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked exact top-1 and top-k L1 mass fraction for one bilinear head ``[B, T, D_h]``."""
     b, t_q, d_h = qh.shape
     t_k = kh.shape[1]
+    if chunk_size is not None and chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    top1_acc = torch.zeros((), dtype=torch.float64, device=qh.device)
+    topk_acc = torch.zeros((), dtype=torch.float64, device=qh.device)
+    if b == 0 or t_q == 0 or t_k == 0:
+        return top1_acc, topk_acc
     dd = d_h * d_h
     target_elems = 8 * 1024 * 1024  # ~64 MiB in FP64
     if chunk_size is not None:
-        if chunk_size < 1:
-            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
         q_chunk = min(t_q, chunk_size)
         k_chunk = min(t_k, max(1, target_elems // max(1, q_chunk * dd)))
     else:
@@ -222,8 +268,6 @@ def _bilinear_concentration_head(
     kh_abs = kh.abs()
     bh_abs = bh.abs()
 
-    top1_sum = 0.0
-    topk_sum = 0.0
     total_pairs = b * t_q * t_k
     for bi in range(b):
         qb = qh_abs[bi]
@@ -235,12 +279,10 @@ def _bilinear_concentration_head(
                 k_blk = kb[k0 : k0 + k_chunk]  # [ck, D_h]
                 prod = (qb_mat[:, None, :, :] * k_blk[None, :, None, :]).flatten(-2)
                 denom = prod.sum(dim=-1).clamp_min(1e-12)
-                top1_sum += float((prod.max(dim=-1).values / denom).sum().item())
-                topk_sum += float(
-                    (prod.topk(k_take, dim=-1).values.sum(dim=-1) / denom).sum().item()
-                )
+                top1_acc += (prod.max(dim=-1).values / denom).sum()
+                topk_acc += (prod.topk(k_take, dim=-1).values.sum(dim=-1) / denom).sum()
     norm = max(1, total_pairs)
-    return top1_sum / norm, topk_sum / norm
+    return top1_acc / norm, topk_acc / norm
 
 
 def qk_dot_concentration(
@@ -278,37 +320,34 @@ def qk_dot_concentration(
     max_terms = d_h if qk_bilinear is None else d_h * d_h
     k_take = min(3, d_h) if top_k is None else min(top_k, max_terms)
 
-    if qk_bilinear is None:
-        prod = (qf.permute(0, 2, 1, 3).unsqueeze(3) * kf.permute(0, 2, 1, 3).unsqueeze(2)).abs()
-        denom = prod.sum(dim=-1).clamp_min(1e-12)
-        top1 = float((prod.max(dim=-1).values / denom).mean().item())
-        topk = float((prod.topk(k_take, dim=-1).values.sum(dim=-1) / denom).mean().item())
+    top1_sum = torch.zeros((), dtype=torch.float64, device=dev)
+    topk_sum = torch.zeros((), dtype=torch.float64, device=dev)
+    rot_top1_sum = torch.zeros((), dtype=torch.float64, device=dev)
+    rot_topk_sum = torch.zeros((), dtype=torch.float64, device=dev)
 
-        rot_top1_list: list[float] = []
-        rot_topk_list: list[float] = []
+    if qk_bilinear is None:
         for hi in range(h):
+            qh = qf[:, :, hi, :]
+            kh = kf[:, :, hi, :]
+            t1, tk = _diagonal_concentration_head(qh, kh, k_take, chunk_size=chunk_size)
+            top1_sum += t1
+            topk_sum += tk
+
             r = random_orthogonal(d_h, generator=generator, dtype=torch.float64, device=dev)
-            qr = qf[:, :, hi, :] @ r
-            kr = kf[:, :, hi, :] @ r
-            pr = (qr.unsqueeze(2) * kr.unsqueeze(1)).abs()
-            dr = pr.sum(dim=-1).clamp_min(1e-12)
-            rot_top1_list.append(float((pr.max(dim=-1).values / dr).mean().item()))
-            rot_topk_list.append(
-                float((pr.topk(k_take, dim=-1).values.sum(dim=-1) / dr).mean().item())
-            )
+            qr = qh @ r
+            kr = kh @ r
+            rt1, rtk = _diagonal_concentration_head(qr, kr, k_take, chunk_size=chunk_size)
+            rot_top1_sum += rt1
+            rot_topk_sum += rtk
     else:
         bf = qk_bilinear.detach().to(device=dev).to(dtype=torch.float64)
-        top1_list: list[float] = []
-        topk_list: list[float] = []
-        rot_top1_list = []
-        rot_topk_list = []
         for hi in range(h):
             qh = qf[:, :, hi, :]
             kh = kf[:, :, hi, :]
             bh = bf[hi]
             t1, tk = _bilinear_concentration_head(qh, kh, bh, k_take, chunk_size=chunk_size)
-            top1_list.append(t1)
-            topk_list.append(tk)
+            top1_sum += t1
+            topk_sum += tk
 
             rq = random_orthogonal(d_h, generator=generator, dtype=torch.float64, device=dev)
             rk = random_orthogonal(d_h, generator=generator, dtype=torch.float64, device=dev)
@@ -316,17 +355,18 @@ def qk_dot_concentration(
             kr = kh @ rk
             br = rq.T @ bh @ rk
             rt1, rtk = _bilinear_concentration_head(qr, kr, br, k_take, chunk_size=chunk_size)
-            rot_top1_list.append(rt1)
-            rot_topk_list.append(rtk)
-        top1 = sum(top1_list) / h
-        topk = sum(topk_list) / h
+            rot_top1_sum += rt1
+            rot_topk_sum += rtk
 
+    top1, topk, rot_top1, rot_topk = (
+        torch.stack((top1_sum, topk_sum, rot_top1_sum, rot_topk_sum)) / max(1, h)
+    ).tolist()
     return {
         "top_k": k_take,
-        "top1_dot": top1,
-        "topk_dot": topk,
-        "rot_top1_dot": sum(rot_top1_list) / h,
-        "rot_topk_dot": sum(rot_topk_list) / h,
+        "top1_dot": float(top1),
+        "topk_dot": float(topk),
+        "rot_top1_dot": float(rot_top1),
+        "rot_topk_dot": float(rot_topk),
     }
 
 

@@ -104,10 +104,11 @@ def _prepare_tensors_for_save(
         if dtype is not None and t.is_floating_point() and t.dtype != dtype:
             t = t.to(dtype=dtype)
         t = t.contiguous()
-        ptr = int(t.data_ptr())
-        if ptr in seen_ptrs:
-            t = t.clone()
-        seen_ptrs.add(int(t.data_ptr()))
+        if t.numel() > 0:
+            sptr = int(t.untyped_storage().data_ptr())
+            if sptr in seen_ptrs:
+                t = t.clone()
+            seen_ptrs.add(int(t.untyped_storage().data_ptr()))
         clean[str(name)] = t
     return clean
 
