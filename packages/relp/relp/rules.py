@@ -1,0 +1,731 @@
+"""RelP derivative rules, activation/norm helpers, and autograd context manager for ``nn.Module`` stacks.
+
+RelP (arXiv:2508.21258) replaces selected local derivatives while keeping forward values exact:
+- **LN rule**: residual-stream norms hold their ``rsqrt`` constant (LayerNorm keeps its linear centring).
+- **Identity rule**: activations ``act(g) = g * phi(g)`` linearize as ``phi(g) * dg``.
+- **Half rule**: elementwise products of two feature factors pass ``beta = 0.5`` of each factor's change
+  (SwiGLU ``act(g) * up``; DeltaNet ``norm(o) * silu(z)`` uses ``beta_o = 0.5, beta_z = 1.0`` in
+  Jacobian/transport mode).
+
+Mixing weights, sigmoid output gates, routers, and per-head/score norms (``q_norm``, ``k_norm``,
+``v_norm``, DeltaNet L2 and output norms) keep their true derivative. Un-normed mixing/routing
+controls read their input norm's true derivative (``scores_norm``).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import math
+import sys
+import types
+from collections.abc import Iterator
+from typing import Any, Literal, NamedTuple, cast
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from relp._device import promote_work_dtype
+from relp.adapters import (
+    _cat_qkv_cached,
+    _first_attr,
+    decoder_stack,
+    embed_norm,
+    final_norm,
+    get_layers,
+    infer_act_name,
+    module,
+    parts,
+    probe_norm_offset,
+    proj_bias,
+    proj_weight,
+)
+from relp.spec import NormSpec
+
+HALF_RULE_BETA: float = 0.5
+_GELU_C: float = math.sqrt(2.0 / math.pi)
+_INV_SQRT2: float = 0.5**0.5
+
+Rules = Literal["relp", "standard"]
+RULES: tuple[Rules, ...] = ("relp", "standard")
+
+RELP_RULES: dict[str, bool | float] = {
+    "ln_rule": True,
+    "identity_rule": True,
+    "half_rule": True,
+    "half_rule_beta": HALF_RULE_BETA,
+    "include_qk_norms": False,
+    "scores_norm": True,
+}
+
+
+def is_centred(norm: nn.Module | NormSpec) -> bool:
+    """Whether ``norm`` subtracts the last-dimension mean before scaling (LayerNorm vs RMSNorm)."""
+    if isinstance(norm, NormSpec):
+        return norm.centred
+    return isinstance(norm, nn.LayerNorm)
+
+
+def norm_eps(norm: nn.Module | NormSpec) -> float:
+    """Epsilon of an ``nn.Module`` norm or :class:`NormSpec`."""
+    if isinstance(norm, NormSpec):
+        return norm.eps
+    eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+    return float(eps)
+
+
+def norm_weight(norm: nn.Module | NormSpec) -> torch.Tensor | None:
+    """Offset-adjusted scale of ``norm`` (``1 + w`` for zero-centred norms), or ``None`` if weightless."""
+    if isinstance(norm, NormSpec):
+        return norm.weight
+    w = getattr(norm, "weight", None)
+    if not isinstance(w, torch.Tensor):
+        return None
+    offset = probe_norm_offset(norm)
+    if offset == 0.0:
+        return w
+    work = promote_work_dtype(w.dtype)
+    return w.to(work) + offset
+
+
+def apply_act(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
+    """Evaluate ``act(g)`` for ``silu``, ``gelu``, ``gelu_tanh``, or ``relu``."""
+    kind = infer_act_name(act)
+    if kind == "silu":
+        return F.silu(g)
+    if kind == "gelu_tanh":
+        return 0.5 * g * (1.0 + torch.tanh(_GELU_C * (g + 0.044715 * g.pow(3))))
+    if kind == "gelu":
+        return 0.5 * g * (1.0 + torch.erf(g * _INV_SQRT2))
+    if kind == "relu":
+        return F.relu(g)
+    raise ValueError(f"Unsupported activation {act!r}")
+
+
+def act_factor(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
+    """RelP identity-rule factor ``phi(g) = act(g) / g`` without dividing by zero."""
+    kind = infer_act_name(act)
+    if kind == "silu":
+        return torch.sigmoid(g)
+    if kind == "gelu_tanh":
+        return 0.5 * (1.0 + torch.tanh(_GELU_C * (g + 0.044715 * g.pow(3))))
+    if kind == "gelu":
+        return 0.5 * (1.0 + torch.erf(g * _INV_SQRT2))
+    if kind == "relu":
+        return (g > 0).to(g.dtype)
+    raise ValueError(f"RelP identity rule has no factor for {act!r}")
+
+
+def act_derivative(act: str | nn.Module, g: torch.Tensor) -> torch.Tensor:
+    """Exact first derivative ``act'(g)`` for standard (non-RelP) rules."""
+    kind = infer_act_name(act)
+    if kind == "silu":
+        s = torch.sigmoid(g)
+        return s * (1.0 + g * (1.0 - s))
+    if kind == "gelu_tanh":
+        inner = _GELU_C * (g + 0.044715 * g.pow(3))
+        t = torch.tanh(inner)
+        return 0.5 * (1.0 + t) + 0.5 * g * (1.0 - t * t) * _GELU_C * (1.0 + 3.0 * 0.044715 * g * g)
+    if kind == "gelu":
+        cdf = 0.5 * (1.0 + torch.erf(g * _INV_SQRT2))
+        pdf = torch.exp(-0.5 * g * g) / math.sqrt(2.0 * math.pi)
+        return cdf + g * pdf
+    if kind == "relu":
+        return (g > 0).to(g.dtype)
+    raise ValueError(f"No derivative implemented for {act!r}")
+
+
+def residual_norms(layer: nn.Module) -> list[nn.Module]:
+    """Residual-stream norms of ``layer`` (which take the LN rule)."""
+    p = parts(layer)
+    return [cast(nn.Module, module(layer, n)) for n in p.norms]
+
+
+def attention_module(layer: nn.Module) -> nn.Module | None:
+    """Softmax attention submodule of ``layer`` (or ``None`` if DeltaNet or mixer-less)."""
+    p = parts(layer)
+    if p.mixer is None or p.deltanet:
+        return None
+    return cast(nn.Module, module(layer, p.mixer))
+
+
+def mlp_act(mlp: nn.Module) -> Any:
+    """Activation module/callable of a dense MLP (defaults to ``'silu'`` for gated MLPs without ``act_fn``)."""
+    act = getattr(mlp, "act_fn", getattr(mlp, "act", None))
+    if act is None and hasattr(mlp, "gate_proj"):
+        return "silu"
+    return act
+
+
+def gate_proj(at: nn.Module) -> nn.Module | None:
+    """Gated attention's separate gate projection (``attn_gate``, ``g_proj``, or ``gate_proj``), or ``None``."""
+    cand = getattr(at, "attn_gate", getattr(at, "g_proj", getattr(at, "gate_proj", None)))
+    return cand if isinstance(cand, nn.Module) else None
+
+
+def gate_in_q(at: nn.Module) -> bool:
+    """Whether ``q_proj`` packs both query and gate rows per head (Qwen3.5)."""
+    q_proj = getattr(at, "q_proj", None)
+    if not isinstance(q_proj, nn.Module):
+        return False
+    out_mod = next(
+        (getattr(at, p) for p in ("o_proj", "out_proj", "dense", "c_proj") if getattr(at, p, None) is not None),
+        None,
+    )
+    if not isinstance(out_mod, nn.Module):
+        return False
+    return int(proj_weight(q_proj).shape[0]) == 2 * int(proj_weight(out_mod).shape[1])
+
+
+def is_gated(at: nn.Module) -> bool:
+    """Whether attention applies a per-channel sigmoid output gate."""
+    return gate_in_q(at) or gate_proj(at) is not None
+
+
+class DeltaParts(NamedTuple):
+    """Unpacked projections and controls of a Gated DeltaNet ``nn.Module``."""
+
+    qkv: torch.Tensor
+    z: torch.Tensor
+    b: torch.Tensor
+    a: torch.Tensor
+    out: torch.Tensor
+    norm: nn.Module | torch.Tensor | None
+    beta: float
+    gate_act: str = "silu"
+    B: torch.Tensor | None = None
+
+
+def delta_parts(la: nn.Module) -> DeltaParts:
+    """Extract Gated DeltaNet weights from either fused (Qwen3.5) or separate (Olmo/Sprout) modules."""
+    raw_B = getattr(la, "qk_bilinear", None)
+    B: torch.Tensor | None
+    if isinstance(raw_B, torch.Tensor):
+        B = raw_B
+    elif isinstance(raw_B, nn.ParameterList):
+        B = torch.stack(tuple(raw_B), dim=0)
+    else:
+        B = None
+
+    ga = str(getattr(la, "gate_act", "sigmoid" if hasattr(la, "output_norm") else "silu"))
+    if hasattr(la, "in_proj_qkv"):
+        return DeltaParts(
+            qkv=proj_weight(cast(nn.Module, la.in_proj_qkv)),
+            z=proj_weight(cast(nn.Module, la.in_proj_z)),
+            b=proj_weight(cast(nn.Module, la.in_proj_b)),
+            a=proj_weight(cast(nn.Module, la.in_proj_a)),
+            out=proj_weight(cast(nn.Module, la.out_proj)),
+            norm=getattr(la, "norm", None),
+            beta=2.0 if getattr(la, "allow_neg_eigval", False) else 1.0,
+            gate_act=ga,
+            B=B,
+        )
+
+    qw = proj_weight(cast(nn.Module, la.q_proj))
+    kw = proj_weight(cast(nn.Module, la.k_proj))
+    vw = proj_weight(cast(nn.Module, la.v_proj))
+    qkv = _cat_qkv_cached(la, qw, kw, vw)
+
+    out_norm = getattr(la, "o_norm", getattr(la, "output_norm", None))
+    beta = 2.0 if getattr(la, "allow_neg_eigval", hasattr(la, "output_norm")) else 1.0
+    return DeltaParts(
+        qkv=qkv,
+        z=proj_weight(cast(nn.Module, la.g_proj)),
+        b=proj_weight(cast(nn.Module, la.b_proj)),
+        a=proj_weight(cast(nn.Module, la.a_proj)),
+        out=proj_weight(cast(nn.Module, la.o_proj)),
+        norm=out_norm,
+        beta=beta,
+        gate_act=ga,
+        B=B,
+    )
+
+
+def _check_norm(norm: nn.Module, ref: torch.Tensor) -> None:
+    if is_centred(norm):
+        ln = cast(nn.LayerNorm, norm)
+        if len(ln.normalized_shape) != 1:
+            raise ValueError("Only 1-D LayerNorms over the last dimension are supported")
+        return
+    if ref.device.type == "meta":
+        return
+    w = norm_weight(norm)
+    shape = (2, 8) if w is None else ((2, *tuple(w.shape)) if w.ndim >= 2 else (2, int(w.shape[0])))
+    x = torch.randn(*shape, device=ref.device, dtype=ref.dtype)
+    work = promote_work_dtype(ref.dtype)
+    with torch.no_grad():
+        y = cast(torch.Tensor, norm(x)).to(work)
+        xf = x.to(work)
+        r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + norm_eps(norm))
+        lin = xf * r if w is None else w.to(work) * xf * r
+    if not torch.allclose(lin, y, rtol=2e-2, atol=2e-2):
+        raise ValueError(f"{type(norm).__name__} is not a supported RMSNorm")
+
+
+def check_layer(layer: nn.Module) -> None:
+    """Validate that a decoder layer's norms and activations are supported by RelP rules."""
+    p = parts(layer)
+    mlp = module(layer, "mlp")
+    if isinstance(mlp, nn.Module):
+        if p.sparse:
+            ex = cast(nn.Module, getattr(mlp, "experts"))
+            acts: list[Any] = [getattr(ex, "act_fn")]
+            shared = getattr(mlp, "shared_expert", None)
+            if isinstance(shared, nn.Module):
+                acts.append(mlp_act(shared))
+        else:
+            acts = [mlp_act(mlp)]
+        probe = torch.zeros(1)
+        for act in acts:
+            act_factor(act, probe)
+
+    norms: list[nn.Module] = list(residual_norms(layer))
+    if p.deltanet:
+        la = cast(nn.Module, module(layer, p.mixer))
+        act_str = getattr(la, "activation", "silu")
+        if act_str != "silu":
+            raise ValueError(f"DeltaNet activation {act_str!r} has no RelP rule")
+    elif p.mixer is not None:
+        at = cast(nn.Module, module(layer, p.mixer))
+        for n in ("q_norm", "k_norm", "v_norm"):
+            cand = getattr(at, n, None)
+            if isinstance(cand, nn.Module):
+                norms.append(cand)
+
+    ref = next(layer.parameters(), None)
+    if ref is not None:
+        for norm in norms:
+            _check_norm(norm, ref)
+
+
+# --------------------------------------------------------------- module-level RelP patches
+
+def _half_inline(a: torch.Tensor, b: torch.Tensor, beta_a: float = HALF_RULE_BETA, beta_b: float = HALF_RULE_BETA) -> torch.Tensor:
+    da, db = a - a.detach(), b - b.detach()
+    return (a * b).detach() + beta_a * (da * b.detach()) + beta_b * (a.detach() * db)
+
+
+def _silu_id_inline(x: torch.Tensor) -> torch.Tensor:
+    lin = x * torch.sigmoid(x).detach()
+    return F.silu(x).detach() + (lin - lin.detach())
+
+
+def _hf_helper(mod: nn.Module, name: str) -> Any:
+    return getattr(sys.modules.get(type(mod).__module__), name, None)
+
+
+def _norm_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
+    y = cast(torch.Tensor, self._rules_orig_forward(x))
+    work = promote_work_dtype(x.dtype)
+    xf = x.to(work)
+    if is_centred(self):
+        xf = xf - xf.mean(-1, keepdim=True)
+    scale = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + norm_eps(self)).detach()
+    w = norm_weight(self)
+    lin = (xf * scale if w is None else w.to(work) * xf * scale).to(y.dtype)
+    return y.detach() + (lin - lin.detach())
+
+
+def _scores_norm_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
+    self._scores_in = self._rules_orig_forward(x)
+    return _norm_patch(self, x)
+
+
+def _qkv_scores_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
+    scores_in = cast(torch.Tensor, self._scores_norm._scores_in)
+    w, b = proj_weight(self), proj_bias(self)
+    q = F.linear(scores_in, w, b)
+    v = cast(torch.Tensor, self._rules_orig_forward(x))
+    if getattr(self, "_qkv_layout", "interleaved") == "chunked":
+        qq, kk, _ = q.chunk(3, dim=-1)
+        _, _, vv = v.chunk(3, dim=-1)
+        return torch.cat((qq, kk, vv), dim=-1)
+    shape = (*x.shape[:-1], int(self._heads), 3, -1)
+    return torch.cat((q.view(shape)[..., :2, :], v.view(shape)[..., 2:, :]), dim=-2).view(v.shape)
+
+
+def _proj_scores_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
+    return cast(torch.Tensor, self._rules_orig_forward(self._scores_norm._scores_in))
+
+
+def _dense_mlp_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
+    act = mlp_act(self)
+    g_mod = getattr(self, "c_fc", getattr(self, "dense_h_to_4h", None))
+    d_mod = getattr(self, "c_proj", getattr(self, "dense_4h_to_h", None))
+    assert callable(g_mod) and callable(d_mod)
+    g = cast(torch.Tensor, g_mod(x))
+    work = promote_work_dtype(g.dtype)
+    gf = g.to(work)
+    lin = (gf * act_factor(act, gf).detach()).to(g.dtype)
+    out_act = apply_act(act, gf).to(g.dtype).detach() + (lin - lin.detach())
+    return cast(torch.Tensor, d_mod(out_act))
+
+
+def _gated_mlp_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
+    act = mlp_act(self)
+    g = cast(torch.Tensor, self.gate_proj(x))
+    u = cast(torch.Tensor, self.up_proj(x))
+    work = promote_work_dtype(g.dtype)
+    gf = g.to(work)
+    a_val = apply_act(act, gf).to(g.dtype)
+    a_lin = (gf * act_factor(act, gf).detach()).to(g.dtype)
+    da = a_lin - a_lin.detach()
+    du = u - u.detach()
+    prod = (a_val * u).detach() + HALF_RULE_BETA * (da * u.detach() + a_val.detach() * du)
+    return cast(torch.Tensor, self.down_proj(prod))
+
+
+def _eager_attn_inline(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    *,
+    is_causal: bool = True,
+    softcap: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    work = promote_work_dtype(q.dtype)
+    g = q.shape[1] // k.shape[1]
+    if g > 1:
+        k = k.repeat_interleave(g, dim=1)
+        v = v.repeat_interleave(g, dim=1)
+    scores = torch.matmul(q.to(work), k.to(work).transpose(2, 3)) * scaling
+    if softcap is not None:
+        scores = softcap * torch.tanh(scores / softcap)
+    T, kv_len = q.shape[2], k.shape[2]
+    if attention_mask is not None:
+        m = attention_mask[:, :, :, :kv_len]
+        scores = scores.masked_fill(~m, float("-inf")) if m.dtype == torch.bool else scores + m.to(work)
+    elif is_causal and T > 1:
+        q_pos = torch.arange(kv_len - T, kv_len, device=scores.device)[:, None]
+        k_pos = torch.arange(kv_len, device=scores.device)[None]
+        scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+    w = torch.softmax(scores, dim=-1)
+    return torch.matmul(w, v.to(work)).to(q.dtype).transpose(1, 2).contiguous(), w
+
+
+def _delta_rule_inline(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    work = promote_work_dtype(q.dtype)
+    qf = q.to(work) * scale
+    kf, vf, gf, bf = k.to(work), v.to(work), g.to(work), beta.to(work)
+    B, T, Hv, dk = qf.shape
+    dv = vf.shape[-1]
+    state = qf.new_zeros(B, Hv, dk, dv)
+    outs: list[torch.Tensor] = []
+    for t in range(T):
+        state = state * gf[:, t].exp()[:, :, None, None]
+        k_t, v_t, q_t = kf[:, t], vf[:, t], qf[:, t]
+        res = v_t - torch.einsum("bhkv,bhk->bhv", state, k_t)
+        state = state + torch.einsum("bhk,bhv->bhkv", bf[:, t, :, None] * k_t, res)
+        outs.append(torch.einsum("bhk,bhkv->bhv", q_t, state))
+    return torch.stack(outs, dim=1)
+
+
+def _gated_attn_patch(
+    self: Any,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    past_key_values: Any = None,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, None] | torch.Tensor:
+    apply_rope = _hf_helper(self, "apply_rotary_pos_emb")
+    eager_fn = _hf_helper(self, "eager_attention_forward")
+    work = promote_work_dtype(hidden_states.dtype)
+    shape = hidden_states.shape[:-1]
+    scores_in = cast(torch.Tensor, self._scores_norm._scores_in) if hasattr(self, "_scores_norm") else hidden_states
+    qn = getattr(self, "q_norm", None)
+    kn = getattr(self, "k_norm", None)
+    q_in = scores_in if qn is None else hidden_states
+    k_in = scores_in if kn is None else hidden_states
+    hd = int(self.head_dim)
+    scaling = float(getattr(self, "scaling", hd**-0.5))
+    is_causal = bool(getattr(self, "is_causal", getattr(self, "causal", True)))
+    if gate_in_q(self):
+        q = self.q_proj(q_in).view(*shape, -1, hd * 2)[..., :hd]
+        gate = self.q_proj(scores_in).view(*shape, -1, hd * 2)[..., hd:].reshape(*shape, -1)
+    else:
+        gp = cast(nn.Module, gate_proj(self))
+        q = self.q_proj(q_in)
+        gate = gp(scores_in)
+    k = self.k_proj(k_in)
+    if getattr(self, "qk_silu", False):
+        q = _silu_id_inline(q.to(work)).to(q.dtype)
+        k = _silu_id_inline(k.to(work)).to(k.dtype)
+    heads = (*shape, -1, hd)
+
+    def _apply_qk_norm(norm: nn.Module | None, t: torch.Tensor) -> torch.Tensor:
+        if norm is None:
+            return t.reshape(heads)
+        w = getattr(norm, "weight", None)
+        if w is None or w.ndim >= 2 or w.numel() == hd:
+            return cast(torch.Tensor, norm(t.reshape(heads)))
+        return cast(torch.Tensor, norm(t.reshape(*shape, -1))).view(heads)
+
+    q = _apply_qk_norm(qn, q)
+    k = _apply_qk_norm(kn, k)
+    raw_B = getattr(self, "qk_bilinear", None)
+    B_mat = torch.stack(tuple(raw_B), dim=0) if isinstance(raw_B, nn.ParameterList) else raw_B
+    if isinstance(B_mat, torch.Tensor):
+        q = torch.einsum("bthd,hde->bthe", q.to(work), B_mat.to(work)).to(q.dtype)
+    q, k = q.transpose(1, 2), k.transpose(1, 2)
+    v = self.v_proj(hidden_states).view(heads).transpose(1, 2)
+    if position_embeddings is not None and apply_rope is not None:
+        q, k = apply_rope(q, k, *position_embeddings)
+    if (
+        eager_fn is not None
+        and work == torch.float32
+        and (attention_mask is not None or not is_causal or q.shape[2] <= 1)
+    ):
+        o, _ = eager_fn(self, q, k, v, attention_mask, scaling=scaling)
+    else:
+        o, _ = _eager_attn_inline(
+            q,
+            k,
+            v,
+            attention_mask,
+            scaling,
+            is_causal=is_causal,
+            softcap=getattr(self, "attn_logit_softcapping", None),
+        )
+    o = o.reshape(*shape, -1)
+    y = o * torch.sigmoid(gate.to(work)).to(o.dtype)
+    out = cast(torch.Tensor, self.o_proj(y))
+    if kwargs.get("last_only", False):
+        out = out[:, -1:]
+    return (out, None) if getattr(self, "_returns_tuple", True) else out
+
+
+def _delta_patch(
+    self: Any,
+    hidden_states: torch.Tensor,
+    cache_params: Any = None,
+    attention_mask: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    chunk_fn = _hf_helper(self, "torch_chunk_gated_delta_rule")
+    work = promote_work_dtype(hidden_states.dtype)
+    B, T, _ = hidden_states.shape
+    w = delta_parts(self)
+    if hasattr(self, "conv1d"):
+        conv_w = cast(torch.Tensor, self.conv1d.weight)
+        K = int(conv_w.shape[-1])
+        conv_dim = int(conv_w.shape[0])
+    else:
+        conv_w = torch.cat((self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0)
+        K = int(conv_w.shape[-1])
+        conv_dim = int(conv_w.shape[0])
+
+    mixed = F.linear(hidden_states, w.qkv).transpose(1, 2)
+    conv_out = F.conv1d(F.pad(mixed, (K - 1, 0)), conv_w.to(mixed.dtype), groups=conv_dim)
+    mixed = _silu_id_inline(conv_out.to(work)).to(hidden_states.dtype).transpose(1, 2)
+    hk = int(_first_attr(self, "num_k_heads", "n_heads"))
+    hv = int(_first_attr(self, "num_v_heads", "n_v_heads", "n_heads"))
+    dk = int(_first_attr(self, "head_k_dim", "head_dim"))
+    dv = int(_first_attr(self, "head_v_dim", "v_head_dim", "head_dim"))
+    q, k, v = torch.split(mixed, [hk * dk, hk * dk, hv * dv], dim=-1)
+    q, k = q.reshape(B, T, hk, dk), k.reshape(B, T, hk, dk)
+    v = v.reshape(B, T, hv, dv)
+    scores_in = cast(torch.Tensor, self._scores_norm._scores_in) if hasattr(self, "_scores_norm") else hidden_states
+    z = F.linear(scores_in if w.gate_act == "sigmoid" else hidden_states, w.z).reshape(B, T, hv, dv)
+    beta = w.beta * torch.sigmoid(F.linear(scores_in, w.b).to(work))
+    g = -self.A_log.to(work).exp() * F.softplus(F.linear(scores_in, w.a).to(work) + self.dt_bias.to(work))
+    rep = hv // hk
+    eps = float(getattr(self, "eps", 1e-6))
+    if w.B is not None or chunk_fn is None or work == torch.float64:
+        q = q.to(work) * torch.rsqrt(q.to(work).pow(2).sum(-1, keepdim=True) + eps)
+        k = k.to(work) * torch.rsqrt(k.to(work).pow(2).sum(-1, keepdim=True) + eps)
+        if w.B is not None:
+            q = torch.einsum("bthd,hde->bthe", q, w.B.to(work))
+        q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
+        if chunk_fn is not None and work == torch.float32:
+            o, _ = chunk_fn(q, k, v.to(work), g=g, beta=beta, use_qk_l2norm_in_kernel=False)
+        else:
+            o = _delta_rule_inline(q, k, v, g, beta, dk**-0.5)
+    else:
+        q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
+        o, _ = chunk_fn(q, k, v, g=g, beta=beta, use_qk_l2norm_in_kernel=True)
+    o = o.to(work)
+    if isinstance(w.norm, nn.Module):
+        o_eps = norm_eps(w.norm)
+        o_w = norm_weight(w.norm)
+    elif isinstance(w.norm, torch.Tensor):
+        o_eps = eps
+        o_w = w.norm
+    else:
+        o_eps = eps
+        o_w = None
+    r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + o_eps)
+    on = o * r if o_w is None else o_w.to(work) * o * r
+    if w.gate_act == "sigmoid":
+        y = on * torch.sigmoid(z.to(work))
+    else:
+        sz = _silu_id_inline(z.to(work))
+        y = _half_inline(on, sz, beta_a=HALF_RULE_BETA, beta_b=1.0)
+    out = F.linear(y.reshape(B, T, -1).to(hidden_states.dtype), w.out)
+    return out[:, -1:] if kwargs.get("last_only", False) else out
+
+
+def _moe_patch(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+    B, T, D = hidden_states.shape
+    x = hidden_states.view(-1, D)
+    scores_in = cast(torch.Tensor, self._scores_norm._scores_in) if hasattr(self, "_scores_norm") else hidden_states
+    xs = scores_in.view(-1, D)
+    _, w, idx = self.gate(xs)
+    out = torch.zeros_like(x)
+    ex = self.experts
+    act = ex.act_fn
+    work = promote_work_dtype(x.dtype)
+    for e in idx.unique().tolist():
+        tok, slot = torch.where(idx == e)
+        gate, up = F.linear(x[tok], ex.gate_up_proj[e]).chunk(2, dim=-1)
+        gf = gate.to(work)
+        act_lin = (gf * act_factor(act, gf).detach()).to(gate.dtype)
+        a_val = apply_act(act, gf).to(gate.dtype).detach() + (act_lin - act_lin.detach())
+        eo = F.linear(_half_inline(a_val, up), ex.down_proj[e])
+        out = out.index_add(0, tok, eo * w[tok, slot, None].to(eo.dtype))
+    shared = getattr(self, "shared_expert", None)
+    if isinstance(shared, nn.Module):
+        sh_out = cast(torch.Tensor, shared(x))
+        sh_gate = getattr(self, "shared_expert_gate", None)
+        if isinstance(sh_gate, nn.Module):
+            sh_out = torch.sigmoid(cast(torch.Tensor, sh_gate(xs)).to(work)).to(sh_out.dtype) * sh_out
+        out = out + sh_out
+    return out.view(B, T, D)
+
+
+@contextlib.contextmanager
+def relp_rules(
+    model: nn.Module,
+    *,
+    rules: Rules = "relp",
+    patch_final_norm: bool = False,
+) -> Iterator[None]:
+    """Context manager applying ``rules`` (``"relp"`` or ``"standard"``) to a decoder stack.
+
+    When ``patch_final_norm=True``, also applies the LN rule to the stack's ``final_norm`` and
+    ``embed_norm`` (when present) for end-to-end logit RelP; defaults to ``False`` to preserve
+    pre-final-norm residual parity.
+    """
+    if rules not in RULES:
+        raise ValueError(f"rules must be one of {RULES}, got {rules!r}")
+    if rules == "standard":
+        yield
+        return
+
+    layers = get_layers(model)
+    patched: list[tuple[nn.Module, Any]] = []
+    for layer in layers:
+        check_layer(layer)
+        p = parts(layer)
+        for norm in residual_norms(layer):
+            patched.append((norm, _norm_patch))
+        if p.deltanet:
+            la = cast(nn.Module, module(layer, p.mixer))
+            n1 = cast(nn.Module | None, module(layer, p.n1))
+            if n1 is not None:
+                patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm_patch)]
+                setattr(la, "_scores_norm", n1)
+            patched.append((la, _delta_patch))
+        elif p.mixer is not None:
+            at = cast(nn.Module, module(layer, p.mixer))
+            if is_gated(at):
+                n1 = cast(nn.Module | None, module(layer, p.n1))
+                if n1 is not None:
+                    patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm_patch)]
+                    setattr(at, "_scores_norm", n1)
+                sig_params = inspect.signature(at.forward).parameters
+                setattr(at, "_returns_tuple", "attention_mask" in sig_params or "past_key_values" in sig_params)
+                patched.append((at, _gated_attn_patch))
+            elif getattr(at, "q_norm", None) is None or getattr(at, "k_norm", None) is None:
+                n1 = cast(nn.Module | None, module(layer, p.n1))
+                if n1 is not None:
+                    patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm_patch)]
+                    fused = getattr(at, "query_key_value", getattr(at, "c_attn", None))
+                    if isinstance(fused, nn.Module):
+                        setattr(fused, "_scores_norm", n1)
+                        setattr(fused, "_qkv_layout", "chunked" if hasattr(at, "c_attn") else "interleaved")
+                        out_mod = cast(nn.Module, module(layer, p.out))
+                        hd = int(getattr(at, "head_dim", getattr(at, "head_size", 1)))
+                        setattr(fused, "_heads", int(proj_weight(out_mod).shape[1]) // hd)
+                        patched.append((fused, _qkv_scores_patch))
+                    else:
+                        if getattr(at, "q_norm", None) is None and hasattr(at, "q_proj"):
+                            qp = cast(nn.Module, getattr(at, "q_proj"))
+                            setattr(qp, "_scores_norm", n1)
+                            patched.append((qp, _proj_scores_patch))
+                        if getattr(at, "k_norm", None) is None and hasattr(at, "k_proj"):
+                            kp = cast(nn.Module, getattr(at, "k_proj"))
+                            setattr(kp, "_scores_norm", n1)
+                            patched.append((kp, _proj_scores_patch))
+
+        mlp = module(layer, "mlp")
+        if isinstance(mlp, nn.Module):
+            if p.sparse:
+                n2 = cast(nn.Module | None, module(layer, p.n2))
+                if n2 is not None:
+                    patched = [(m, f) for m, f in patched if m is not n2] + [(n2, _scores_norm_patch)]
+                    setattr(mlp, "_scores_norm", n2)
+                patched.append((mlp, _moe_patch))
+                shared = getattr(mlp, "shared_expert", None)
+                if isinstance(shared, nn.Module):
+                    patched.append((shared, _gated_mlp_patch if hasattr(shared, "gate_proj") else _dense_mlp_patch))
+            else:
+                patched.append((mlp, _gated_mlp_patch if hasattr(mlp, "gate_proj") else _dense_mlp_patch))
+
+    if patch_final_norm:
+        stack = decoder_stack(model)
+        ref = next(model.parameters(), None)
+        for extra_norm in (embed_norm(stack), final_norm(stack)):
+            if extra_norm is not None:
+                if ref is not None:
+                    _check_norm(extra_norm, ref)
+                patched.append((extra_norm, _norm_patch))
+
+    for mod, _ in patched:
+        if "forward" in mod.__dict__:
+            raise ValueError(f"{type(mod).__name__} already has an instance-level forward")
+    for mod, fn in patched:
+        setattr(mod, "_rules_orig_forward", mod.forward)
+        mod.forward = types.MethodType(fn, mod)
+    try:
+        yield
+    finally:
+        for mod, _ in patched:
+            delattr(mod, "forward")
+            delattr(mod, "_rules_orig_forward")
+            for attr in ("_scores_norm", "_scores_in", "_heads", "_qkv_layout", "_returns_tuple"):
+                mod.__dict__.pop(attr, None)
+
+
+__all__ = [
+    "DeltaParts",
+    "HALF_RULE_BETA",
+    "RELP_RULES",
+    "RULES",
+    "Rules",
+    "act_derivative",
+    "act_factor",
+    "apply_act",
+    "attention_module",
+    "check_layer",
+    "delta_parts",
+    "gate_in_q",
+    "gate_proj",
+    "is_centred",
+    "is_gated",
+    "mlp_act",
+    "norm_eps",
+    "norm_weight",
+    "relp_rules",
+    "residual_norms",
+]

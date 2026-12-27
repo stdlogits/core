@@ -1,0 +1,866 @@
+"""Shared Bilinear Gated DeltaNet (bGDN) kernels, normalization, and attention masks.
+
+Pure-PyTorch implementation of gain-free RMS normalization, MPS-safe L2 normalization,
+causal depthwise 1D convolution (stateless and stateful for cached decoding), fused QKV
+conv+SiLU+L2Norm, decay gate, exact parallel chunked WY recurrence, sequential reference
+recurrence, and signature-probed optional CUDA ``fla`` dispatch.
+"""
+
+from __future__ import annotations
+
+import inspect
+from typing import Any, cast
+
+import torch
+import torch.nn.functional as F
+
+from ._device import solve_triangular_lower_unit, work_dtype
+
+GDN_WY_CHUNK_SIZE = 64
+
+# --- Optional CUDA FLA kernel discovery (graceful fallback if not installed) ---------------------
+
+try:
+    from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
+        chunk_gated_delta_rule as _fla_chunk_gdn,
+    )
+except (ImportError, OSError):
+    _fla_chunk_gdn = None
+
+try:
+    from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
+        fused_recurrent_gated_delta_rule as _fla_rec_gdn,
+    )
+except (ImportError, OSError):
+    _fla_rec_gdn = None
+
+try:
+    from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
+        fused_gdn_gate as _fla_fused_gdn_gate,
+    )
+except (ImportError, OSError):
+    _fla_fused_gdn_gate = None
+
+try:
+    from fla.modules.causal_conv1d import (  # type: ignore[import-not-found]
+        causal_conv1d as _fla_causal_conv1d,
+    )
+except (ImportError, OSError):
+    _fla_causal_conv1d = None
+
+
+def _has_params(fn: Any, names: tuple[str, ...]) -> bool:
+    if fn is None:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return all(name in sig.parameters for name in names)
+
+
+_FLA_GDN_HAS_NEG_EIG = _has_params(
+    _fla_chunk_gdn, ("allow_neg_eigval", "use_beta_sigmoid_in_kernel")
+)
+_FLA_GDN_HAS_GATE_IN_KERNEL = _has_params(
+    _fla_chunk_gdn, ("A_log", "dt_bias", "use_gate_in_kernel")
+)
+_FLA_GDN_HAS_INITIAL_STATE = _has_params(_fla_chunk_gdn, ("initial_state", "output_final_state"))
+_FLA_CONV_HAS_FUSED_L2NORM = _has_params(
+    _fla_causal_conv1d, ("l2norm_head_dim", "l2norm_channels", "split_outputs")
+)
+
+
+def fla_gdn_available() -> bool:
+    """Whether optional CUDA FLA gated delta rule kernels are available."""
+    return _fla_chunk_gdn is not None
+
+
+def fla_conv_available() -> bool:
+    """Whether optional CUDA FLA causal_conv1d kernels are available."""
+    return _fla_causal_conv1d is not None
+
+
+def should_use_fla_gdn(device: torch.device, seq_len: int, head_dim: int) -> bool:
+    """Dispatch to FLA on CUDA at shapes (T >= 32 or head_dim >= 32) where it beats WY."""
+    return (
+        fla_gdn_available()
+        and device.type == "cuda"
+        and (seq_len >= 32 or head_dim >= 32)
+    )
+
+
+def should_use_fla_conv(
+    device: torch.device,
+    seq_len: int,
+    conv_size: int,
+    head_dim: int,
+    *,
+    fused_l2norm: bool = False,
+) -> bool:
+    """Dispatch to FLA Triton causal_conv1d on CUDA when shape fits kernel constraints."""
+    if _fla_causal_conv1d is None or device.type != "cuda":
+        return False
+    if conv_size not in (2, 3, 4) or seq_len < 4:
+        return False
+    if fused_l2norm:
+        return (
+            _FLA_CONV_HAS_FUSED_L2NORM
+            and head_dim >= 4
+            and (head_dim & (head_dim - 1)) == 0
+            and (seq_len >= 16 or head_dim >= 32)
+        )
+    return seq_len >= 16 or head_dim >= 32
+
+
+# --- Cached masks & normalization ----------------------------------------------------------------
+
+_GDN_TRIL_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_CAUSAL_MASK_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def gdn_tril_mask(
+    size: int, device: torch.device, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    """Cached lower-triangular mask ``[size, size]`` for WY GDN chunks."""
+    key = (device, dtype)
+    cached = _GDN_TRIL_CACHE.get(key)
+    if cached is None or cached.shape[0] < size:
+        cached = torch.tril(torch.ones((size, size), dtype=dtype, device=device), diagonal=0)
+        _GDN_TRIL_CACHE[key] = cached
+    return cached if cached.shape[0] == size else cached[:size, :size]
+
+
+def causal_mask(size: int, device: torch.device) -> torch.Tensor:
+    """Cached strict upper-triangular boolean causal mask ``[size, size]``."""
+    cached = _CAUSAL_MASK_CACHE.get(device)
+    if cached is None or cached.shape[0] < size:
+        cached = torch.triu(
+            torch.ones((size, size), dtype=torch.bool, device=device), diagonal=1
+        )
+        _CAUSAL_MASK_CACHE[device] = cached
+    return cached if cached.shape[0] == size else cached[:size, :size]
+
+
+def rms_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Gain-free RMS normalization computed in at least FP32 (preserving FP64)."""
+    w_dt = work_dtype(x.dtype)
+    return F.rms_norm(x.to(w_dt), (x.shape[-1],), None, eps).to(x.dtype)
+
+
+class _L2NormFn(torch.autograd.Function):
+    """Exact analytical backward for ``x * rsqrt(sum(x^2) + eps)`` (MPS-safe for any eps >= 0)."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, eps: float) -> torch.Tensor:
+        inv = torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + eps)
+        y = x * inv
+        ctx.save_for_backward(y, inv)
+        return y
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, None]:
+        dy = grad_outputs[0]
+        y, inv = ctx.saved_tensors
+        dx = inv * (dy - y * (dy * y).sum(dim=-1, keepdim=True))
+        return dx, None
+
+
+def l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Per-head L2 normalization along the last axis (computed in at least FP32)."""
+    w_dt = work_dtype(x.dtype)
+    xw = x.to(w_dt) if x.dtype != w_dt else x
+    if xw.requires_grad and torch.is_grad_enabled() and xw.device.type == "mps":
+        out = cast(torch.Tensor, _L2NormFn.apply(xw, eps))
+    else:
+        out = xw * torch.rsqrt(xw.square().sum(dim=-1, keepdim=True) + eps)
+    return out.to(x.dtype) if out.dtype != x.dtype else out
+
+
+# --- Depthwise causal conv & fused QKV conv+SiLU+L2Norm ------------------------------------------
+
+
+@torch.compiler.disable()
+def _fla_conv_call(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    *,
+    activation: str | None = None,
+    l2norm_head_dim: int | None = None,
+    l2norm_channels: int | None = None,
+    l2norm_eps: float = 1e-6,
+    split_outputs: tuple[int, ...] | None = None,
+) -> Any:
+    assert _fla_causal_conv1d is not None
+    kwargs: dict[str, Any] = {
+        "x": x.contiguous(),
+        "weight": w.contiguous(),
+        "activation": activation,
+        "backend": "triton",
+    }
+    if l2norm_head_dim is not None:
+        kwargs["l2norm_head_dim"] = l2norm_head_dim
+        kwargs["l2norm_channels"] = l2norm_channels
+        kwargs["l2norm_eps"] = l2norm_eps
+        if split_outputs is not None:
+            kwargs["split_outputs"] = split_outputs
+    out, _ = _fla_causal_conv1d(**kwargs)
+    return out
+
+
+def causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Exact causal depthwise conv1d on ``x [B, T, C]`` with weights ``w [C, K]`` (oldest tap to lag 0)."""
+    w2 = w.squeeze(1) if w.ndim == 3 else w
+    T = x.shape[1]
+    K = w2.shape[1]
+    if K == 1:
+        return x * w2[:, 0].to(x.dtype)
+    if (
+        x.device.type == "cuda"
+        and x.dtype != torch.float64
+        and should_use_fla_conv(x.device, T, K, head_dim=x.shape[-1], fused_l2norm=False)
+    ):
+        return cast(torch.Tensor, _fla_conv_call(x, w2.to(x.dtype)))
+    if x.device.type in ("mps", "cuda"):
+        return F.conv1d(
+            x.transpose(1, 2),
+            w2.to(x.dtype).unsqueeze(1),
+            padding=K - 1,
+            groups=x.shape[-1],
+        )[:, :, :T].transpose(1, 2)
+    w_t = w2.to(x.dtype)
+    if not x.requires_grad:
+        out = x * w_t[:, K - 1]
+        for lag in range(1, K):
+            wl = w_t[:, K - 1 - lag]
+            if lag < T and bool(wl.any()):
+                out[:, lag:] += x[:, : T - lag] * wl
+        return out
+    xp = F.pad(x, (0, 0, K - 1, 0))
+    out = xp[:, K - 1 :] * w_t[:, K - 1]
+    for lag in range(1, K):
+        wl = w_t[:, K - 1 - lag]
+        if bool(wl.any()):
+            out = out + xp[:, K - 1 - lag : T + K - 1 - lag] * wl
+    return out
+
+
+def causal_depthwise_conv_stateful(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    conv_state: torch.Tensor | None = None,
+    *,
+    update_state: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Causal depthwise conv1d supporting a rolling ``conv_state [B, C, K]`` for cached decoding."""
+    w3 = w.unsqueeze(1) if w.ndim == 2 else w
+    K = w3.shape[-1]
+    C = x.shape[-1]
+    xt = x.transpose(1, 2)  # [B, C, T]
+    if K > 1:
+        if conv_state is not None:
+            hist = conv_state[:, :, -(K - 1) :].to(xt.dtype)
+            combined = torch.cat((hist, xt), dim=-1)
+        else:
+            combined = F.pad(xt, (K - 1, 0))
+    else:
+        combined = xt
+    out = F.conv1d(combined, w3.to(xt.dtype), bias=None, groups=C).transpose(1, 2).contiguous()
+    new_state: torch.Tensor | None = None
+    if update_state:
+        if combined.shape[-1] >= K:
+            new_state = combined[:, :, -K:].detach()
+        else:
+            new_state = F.pad(combined, (K - combined.shape[-1], 0)).detach()
+    return out, new_state
+
+
+def fused_qkv_conv_silu_l2norm(
+    qkv: torch.Tensor,
+    w_qkv: torch.Tensor,
+    *,
+    n_heads: int,
+    head_dim: int,
+    n_v_heads: int | None = None,
+    v_head_dim: int | None = None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Causal depthwise conv + SiLU + per-head L2-norm on Q & K, returning ``(q, k, v)``.
+
+    Uses FLA's fused Triton ``causal_conv1d`` on CUDA when supported, otherwise executes the
+    exact pure-PyTorch equivalent.
+    """
+    B, T, _ = qkv.shape
+    hv = n_heads if n_v_heads is None else n_v_heads
+    dv = head_dim if v_head_dim is None else v_head_dim
+    d_k = n_heads * head_dim
+    d_v = hv * dv
+    w2 = w_qkv.squeeze(1) if w_qkv.ndim == 3 else w_qkv
+    K = w2.shape[1]
+
+    if (
+        d_k == d_v
+        and qkv.device.type == "cuda"
+        and qkv.dtype != torch.float64
+        and should_use_fla_conv(qkv.device, T, K, head_dim, fused_l2norm=True)
+    ):
+        q_f, k_f, v_f = _fla_conv_call(
+            qkv,
+            w2.to(qkv.dtype),
+            activation="silu",
+            l2norm_head_dim=head_dim,
+            l2norm_channels=2 * d_k,
+            l2norm_eps=eps,
+            split_outputs=(d_k, d_k, d_v),
+        )
+        return (
+            q_f.view(B, T, n_heads, head_dim),
+            k_f.view(B, T, n_heads, head_dim),
+            v_f.view(B, T, hv, dv),
+        )
+
+    qkv_pre = causal_depthwise_conv(qkv, w2)
+    w_dt = work_dtype(qkv_pre.dtype)
+    qkv_act = F.silu(qkv_pre.to(w_dt))
+    qk_act, v_act = qkv_act.split((2 * d_k, d_v), dim=-1)
+    qk_norm = l2norm(qk_act.view(B, T, 2 * n_heads, head_dim), eps)
+    q_unit, k_unit = qk_norm.split((n_heads, n_heads), dim=2)
+    out_dt = qkv.dtype
+    return q_unit.to(out_dt), k_unit.to(out_dt), v_act.view(B, T, hv, dv).to(out_dt)
+
+
+# --- Decay gate & recurrences --------------------------------------------------------------------
+
+
+@torch.compiler.disable()
+def _fla_gate_call(
+    raw_a: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor, output_dtype: torch.dtype
+) -> torch.Tensor:
+    assert _fla_fused_gdn_gate is not None
+    return cast(
+        torch.Tensor,
+        _fla_fused_gdn_gate(raw_a.contiguous(), A_log, dt_bias, output_dtype=output_dtype),
+    )
+
+
+def gdn_decay(raw_a: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
+    """Compute log-decay ``g = -exp(A_log) * softplus(raw_a + dt_bias)`` (``[B, T, H]``, ``<= 0``)."""
+    if (
+        _fla_fused_gdn_gate is not None
+        and raw_a.device.type == "cuda"
+        and raw_a.dtype != torch.float64
+        and raw_a.ndim == 3
+    ):
+        return _fla_gate_call(raw_a, A_log.float(), dt_bias.float(), torch.float32)
+    w_dt = work_dtype(raw_a.dtype)
+    a_w = raw_a.to(w_dt)
+    al_w = A_log.to(w_dt)
+    dt_w = dt_bias.to(w_dt)
+    return -torch.exp(al_w)[None, None, :] * F.softplus(a_w + dt_w[None, None, :])
+
+
+@torch.compiler.disable()
+def fla_gdn_recurrence(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float,
+    beta: torch.Tensor | None = None,
+    b_logits: torch.Tensor | None = None,
+    decay: torch.Tensor | None = None,
+    raw_decay: torch.Tensor | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run FLA's gated delta rule on CUDA with signature-probed fast-path kwargs and clean fallback.
+
+    Accepts ``[B, T, H, D]`` layout for ``q, k, v`` and ``[B, T, H]`` for ``beta``/``b_logits``
+    and ``decay``/``raw_decay``.
+    """
+    assert _fla_chunk_gdn is not None
+    T = q.shape[1]
+    compute_dtype = (
+        q.dtype if q.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.float32
+    )
+
+    # Signature-probed fast path with fused beta sigmoid / negative eigenvalues / gate in kernel.
+    if _FLA_GDN_HAS_NEG_EIG and b_logits is not None and initial_state is None:
+        kwargs: dict[str, Any] = {
+            "q": q.to(compute_dtype).contiguous(),
+            "k": k.to(compute_dtype).contiguous(),
+            "v": v.to(compute_dtype).contiguous(),
+            "beta": b_logits.float().contiguous(),
+            "scale": scale,
+            "output_final_state": output_final_state,
+            "use_qk_l2norm_in_kernel": False,
+            "use_beta_sigmoid_in_kernel": True,
+            "allow_neg_eigval": True,
+            "state_v_first": False,
+            "disable_recompute": False,
+        }
+        if (
+            _FLA_GDN_HAS_GATE_IN_KERNEL
+            and raw_decay is not None
+            and A_log is not None
+            and dt_bias is not None
+        ):
+            kwargs["g"] = raw_decay.contiguous()
+            kwargs["A_log"] = A_log
+            kwargs["dt_bias"] = dt_bias
+            kwargs["use_gate_in_kernel"] = True
+        else:
+            if decay is None:
+                assert raw_decay is not None and A_log is not None and dt_bias is not None
+                decay = gdn_decay(raw_decay, A_log, dt_bias)
+            kwargs["g"] = decay.float().contiguous()
+            if _FLA_GDN_HAS_GATE_IN_KERNEL:
+                kwargs["use_gate_in_kernel"] = False
+        out, st = _fla_chunk_gdn(**kwargs)
+        return cast(torch.Tensor, out), cast(torch.Tensor | None, st)
+
+    # Upstream FLA fallback: precomputed g and beta, supporting initial_state and recurrent decode.
+    if decay is None:
+        assert raw_decay is not None and A_log is not None and dt_bias is not None
+        decay = gdn_decay(raw_decay, A_log, dt_bias)
+    if beta is None:
+        assert b_logits is not None
+        beta = 2.0 * torch.sigmoid(b_logits.float())
+    fn = (
+        _fla_rec_gdn
+        if (_fla_rec_gdn is not None and (T <= 16 or (initial_state is not None and T <= 64)))
+        else _fla_chunk_gdn
+    )
+    out, st = fn(
+        q=q.to(compute_dtype).contiguous(),
+        k=k.to(compute_dtype).contiguous(),
+        v=v.to(compute_dtype).contiguous(),
+        g=decay.float().contiguous(),
+        beta=beta.float().contiguous(),
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=False,
+    )
+    return cast(torch.Tensor, out), cast(torch.Tensor | None, st)
+
+
+def gdn_recurrence_sequential(
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    alpha_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    initial_state: torch.Tensor | None = None,
+    last_only: bool = False,
+    output_final_state: bool = False,
+    return_bhtd: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Exact sequential delta-rule recurrence (``[B, H, T, D_k/D_v]`` -> ``[B, Tq, H, D_v]``).
+
+    Supports non-square head dimensions (``D_k != D_v``) and recurrent state continuation via
+    ``initial_state`` / ``output_final_state`` (shape ``[B, H, D_k, D_v]``).
+    """
+    B, H, T, D_k = k_h.shape
+    D_v = v_h.shape[-1]
+    BH = B * H
+    w_dt = work_dtype(k_h.dtype)
+    q_w = q_h.to(w_dt)
+    k_w = k_h.to(w_dt)
+    v_w = v_h.to(w_dt)
+    a_w = alpha_h.to(w_dt)
+    b_w = beta_h.to(w_dt)
+
+    ks = k_w.reshape(BH, T, D_k).unbind(1)
+    bks = (b_w.unsqueeze(-1) * k_w).reshape(BH, T, D_k).unbind(1)
+    vs = v_w.reshape(BH, T, D_v).unbind(1)
+    alphas = a_w.reshape(BH, T, 1, 1).unbind(1)
+
+    if initial_state is not None:
+        state = initial_state.to(device=k_w.device, dtype=w_dt).reshape(BH, D_k, D_v).clone()
+    else:
+        state = k_w.new_zeros(BH, D_k, D_v)
+
+    if last_only:
+        for t in range(T):
+            state = state * alphas[t]
+            res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
+            state = state + torch.bmm(bks[t].unsqueeze(2), res)
+        q_last = q_w[:, :, -1:].reshape(BH, 1, D_k)
+        out = torch.bmm(q_last, state).view(B, H, 1, D_v)
+        if not return_bhtd:
+            out = out.transpose(1, 2)
+        final_state = state.view(B, H, D_k, D_v) if output_final_state else None
+        return out.to(q_h.dtype), final_state
+
+    qs = q_w.reshape(BH, T, D_k).unbind(1)
+    outputs: list[torch.Tensor] = []
+    for t in range(T):
+        state = state * alphas[t]
+        res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
+        state = state + torch.bmm(bks[t].unsqueeze(2), res)
+        outputs.append(torch.bmm(qs[t].unsqueeze(1), state).squeeze(1))
+    out = torch.stack(outputs, dim=1).view(B, H, T, D_v)
+    if not return_bhtd:
+        out = out.transpose(1, 2)
+    final_state = state.view(B, H, D_k, D_v) if output_final_state else None
+    return out.to(q_h.dtype), final_state
+
+
+def gdn_wy_precompute(
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    decay_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    initial_state: torch.Tensor | None = None,
+    last_only: bool = False,
+    chunk_size: int = GDN_WY_CHUNK_SIZE,
+) -> list[
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]
+]:
+    """Precompute query-independent WY chunk factors for repeated ``q_h`` / ``B_h`` evaluation."""
+    T = k_h.shape[2]
+    w_dt = work_dtype(k_h.dtype)
+    k_w = k_h.to(w_dt)
+    v_w = v_h.to(w_dt)
+    g_w = decay_h.to(w_dt)
+    b_w = beta_h.to(w_dt)
+
+    state: torch.Tensor | None = (
+        initial_state.to(device=k_w.device, dtype=w_dt) if initial_state is not None else None
+    )
+    chunks: list[
+        tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ]
+    ] = []
+    for start in range(0, T, chunk_size):
+        end = min(start + chunk_size, T)
+        C = end - start
+        is_last = end == T
+        tril = gdn_tril_mask(C, k_w.device, w_dt)
+
+        kc = k_w[:, :, start:end]
+        vc = v_w[:, :, start:end]
+        gc = g_w[:, :, start:end]
+        bc = b_w[:, :, start:end]
+
+        G = gc.cumsum(dim=-1)
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        decay_causal = (diff * tril).exp() * tril
+
+        kk = torch.matmul(kc, kc.transpose(-2, -1))
+        M = (bc.unsqueeze(-1) * decay_causal) * kk
+        state_in = state
+        if state_in is None:
+            rhs = bc.unsqueeze(-1) * vc
+            e_in = None
+        else:
+            e_in = G.exp().unsqueeze(-1)
+            rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_in * kc, state_in))
+
+        U = solve_triangular_lower_unit(M, rhs)
+        if not last_only or is_last:
+            chunks.append((kc, decay_causal, U, G, state_in, e_in))
+
+        if not is_last:
+            G_end = G[:, :, -1:]
+            end_decay = (G_end - G).exp().unsqueeze(-1)
+            state_write = torch.matmul(kc.transpose(-2, -1), end_decay * U)
+            state = (
+                state_write
+                if state_in is None
+                else G_end.exp().unsqueeze(-1) * state_in + state_write
+            )
+
+    return chunks
+
+
+def gdn_wy_query(
+    q_h: torch.Tensor,
+    cache: list[
+        tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ]
+    ],
+    *,
+    last_only: bool = False,
+) -> torch.Tensor:
+    """Evaluate exact bGDN output ``[B, Tq, H, D_v]`` for ``q_h`` using ``gdn_wy_precompute``."""
+    w_dt = cache[0][0].dtype
+    q_w = q_h.to(w_dt)
+    if last_only:
+        kc, decay_causal, U, G, state_in, _ = cache[-1]
+        qc_last = q_w[:, :, -1:]
+        a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
+        oc = torch.matmul(a_last, U)
+        if state_in is not None:
+            e_last = G[:, :, -1:].exp().unsqueeze(-1)
+            oc = oc + torch.matmul(e_last * qc_last, state_in)
+        return oc.transpose(1, 2).to(q_h.dtype)
+
+    chunks_out: list[torch.Tensor] = []
+    pos = 0
+    for kc, decay_causal, U, _G, state_in, e_in in cache:
+        C = kc.shape[2]
+        qc = q_w[:, :, pos : pos + C]
+        pos += C
+        a = decay_causal * torch.matmul(qc, kc.transpose(-2, -1))
+        oc = torch.matmul(a, U)
+        if state_in is not None and e_in is not None:
+            oc = oc + torch.matmul(e_in * qc, state_in)
+        chunks_out.append(oc)
+    out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
+    return out_h.transpose(1, 2).to(q_h.dtype)
+
+
+def gdn_recurrence_wy(
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    decay_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    initial_state: torch.Tensor | None = None,
+    last_only: bool = False,
+    output_final_state: bool = False,
+    return_bhtd: bool = False,
+    chunk_size: int = GDN_WY_CHUNK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Exact parallel chunked WY delta-rule recurrence (differentiable, GPU & CPU fast path)."""
+    B, H, T, D_k = k_h.shape
+    D_v = v_h.shape[-1]
+    w_dt = work_dtype(k_h.dtype)
+    q_w = q_h.to(w_dt)
+    k_w = k_h.to(w_dt)
+    v_w = v_h.to(w_dt)
+    g_w = decay_h.to(w_dt)
+    b_w = beta_h.to(w_dt)
+
+    if T <= chunk_size and not output_final_state and initial_state is None:
+        BH = B * H
+        tril = gdn_tril_mask(T, k_w.device, w_dt)
+        k3 = k_w.reshape(BH, T, D_k)
+        v3 = v_w.reshape(BH, T, D_v)
+        g3 = g_w.reshape(BH, T)
+        b3 = b_w.reshape(BH, T)
+
+        G = g3.cumsum(dim=-1)
+        decay_causal = ((G.unsqueeze(-1) - G.unsqueeze(-2)) * tril).exp() * tril
+        M = (b3.unsqueeze(-1) * decay_causal) * torch.bmm(k3, k3.transpose(-2, -1))
+        U = solve_triangular_lower_unit(M, b3.unsqueeze(-1) * v3)
+
+        if last_only:
+            q3 = q_w[:, :, -1:].reshape(BH, 1, D_k)
+            a_last = decay_causal[:, -1:, :] * torch.bmm(q3, k3.transpose(-2, -1))
+            out_h = torch.bmm(a_last, U).view(B, H, 1, D_v)
+        else:
+            q3 = q_w.reshape(BH, T, D_k)
+            a = decay_causal * torch.bmm(q3, k3.transpose(-2, -1))
+            out_h = torch.bmm(a, U).view(B, H, T, D_v)
+        if not return_bhtd:
+            out_h = out_h.transpose(1, 2)
+        return out_h.to(q_h.dtype), None
+
+    state: torch.Tensor | None = (
+        initial_state.to(device=k_w.device, dtype=w_dt) if initial_state is not None else None
+    )
+    chunks_out: list[torch.Tensor] = []
+
+    for start in range(0, T, chunk_size):
+        end = min(start + chunk_size, T)
+        C = end - start
+        is_last = end == T
+        tril = gdn_tril_mask(C, k_w.device, w_dt)
+
+        kc = k_w[:, :, start:end]
+        vc = v_w[:, :, start:end]
+        gc = g_w[:, :, start:end]
+        bc = b_w[:, :, start:end]
+
+        G = gc.cumsum(dim=-1)
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        decay_causal = (diff * tril).exp() * tril
+
+        kk = torch.matmul(kc, kc.transpose(-2, -1))
+        M = (bc.unsqueeze(-1) * decay_causal) * kk
+        if state is None:
+            rhs = bc.unsqueeze(-1) * vc
+        else:
+            e_c = G.exp().unsqueeze(-1)
+            rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_c * kc, state))
+
+        U = solve_triangular_lower_unit(M, rhs)
+
+        if not last_only or is_last:
+            if last_only:
+                qc_last = q_w[:, :, -1:]
+                a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
+                oc = torch.matmul(a_last, U)
+                if state is not None:
+                    e_last = G[:, :, -1:].exp().unsqueeze(-1)
+                    oc = oc + torch.matmul(e_last * qc_last, state)
+                chunks_out.append(oc)
+            else:
+                qc = q_w[:, :, start:end]
+                a = decay_causal * torch.matmul(qc, kc.transpose(-2, -1))
+                oc = torch.matmul(a, U)
+                if state is not None:
+                    e_c = G.exp().unsqueeze(-1)
+                    oc = oc + torch.matmul(e_c * qc, state)
+                chunks_out.append(oc)
+
+        if not is_last or output_final_state:
+            G_end = G[:, :, -1:]
+            end_decay = (G_end - G).exp().unsqueeze(-1)
+            state_write = torch.matmul(kc.transpose(-2, -1), end_decay * U)
+            state = (
+                state_write
+                if state is None
+                else G_end.exp().unsqueeze(-1) * state + state_write
+            )
+
+    out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
+    if not return_bhtd:
+        out_h = out_h.transpose(1, 2)
+    return out_h.to(q_h.dtype), (state if output_final_state else None)
+
+
+def gdn_recurrence(
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    alpha_h: torch.Tensor | None,
+    beta_h: torch.Tensor | None,
+    *,
+    decay_h: torch.Tensor | None = None,
+    b_logits: torch.Tensor | None = None,
+    raw_decay: torch.Tensor | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    last_only: bool = False,
+    output_final_state: bool = False,
+    allow_fla: bool = True,
+    return_bhtd: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Unified exact bGDN recurrence dispatcher (FLA on CUDA -> WY -> sequential fallback).
+
+    Inputs use ``[B, H, T, D]`` layout (``q_h`` already routed by ``B_h`` and scaled by ``D**-0.5``);
+    returns ``(output [B, Tq, H, D_v] or [B, H, Tq, D_v] if return_bhtd, final_state | None)``.
+    """
+    T, D = k_h.shape[2], k_h.shape[3]
+    can_use_fla = (
+        allow_fla
+        and not last_only
+        and k_h.dtype != torch.float64
+        and should_use_fla_gdn(k_h.device, T, D)
+        and (
+            decay_h is not None
+            or (raw_decay is not None and A_log is not None and dt_bias is not None)
+        )
+        and (beta_h is not None or b_logits is not None)
+        and (initial_state is None or _FLA_GDN_HAS_INITIAL_STATE)
+    )
+    if can_use_fla:
+        decay_bth = (
+            None
+            if (
+                _FLA_GDN_HAS_NEG_EIG
+                and _FLA_GDN_HAS_GATE_IN_KERNEL
+                and initial_state is None
+                and b_logits is not None
+                and raw_decay is not None
+                and A_log is not None
+                and dt_bias is not None
+            )
+            else (decay_h.transpose(1, 2) if decay_h is not None else None)
+        )
+        beta_bth = (
+            None
+            if (_FLA_GDN_HAS_NEG_EIG and initial_state is None and b_logits is not None)
+            else (beta_h.transpose(1, 2) if beta_h is not None else None)
+        )
+        out, st = fla_gdn_recurrence(
+            q=q_h.transpose(1, 2),
+            k=k_h.transpose(1, 2),
+            v=v_h.transpose(1, 2),
+            scale=1.0,
+            beta=beta_bth,
+            b_logits=b_logits,
+            decay=decay_bth,
+            raw_decay=raw_decay,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+        )
+        out = out.transpose(1, 2) if return_bhtd else out
+        return out.to(q_h.dtype), st
+
+    w_dt = work_dtype(k_h.dtype)
+    if beta_h is None:
+        if b_logits is None:
+            raise ValueError("Either beta_h or b_logits must be provided to gdn_recurrence")
+        beta_eff = (2.0 * torch.sigmoid(b_logits.to(w_dt))).transpose(1, 2)
+    else:
+        beta_eff = beta_h
+
+    decay_eff = decay_h
+    if decay_eff is None and alpha_h is None:
+        if raw_decay is None or A_log is None or dt_bias is None:
+            raise ValueError(
+                "Either decay_h, alpha_h, or (raw_decay, A_log, dt_bias) must be provided"
+            )
+        decay_eff = gdn_decay(raw_decay, A_log, dt_bias).transpose(1, 2)
+
+    if decay_eff is not None and T > 1 and (k_h.device.type != "cpu" or D > 8 or T >= 4):
+        return gdn_recurrence_wy(
+            q_h,
+            k_h,
+            v_h,
+            decay_eff,
+            beta_eff,
+            initial_state=initial_state,
+            last_only=last_only,
+            output_final_state=output_final_state,
+            return_bhtd=return_bhtd,
+        )
+
+    if alpha_h is None:
+        assert decay_eff is not None
+        alpha_eff = decay_eff.exp()
+    else:
+        alpha_eff = alpha_h
+    return gdn_recurrence_sequential(
+        q_h,
+        k_h,
+        v_h,
+        alpha_eff,
+        beta_eff,
+        initial_state=initial_state,
+        last_only=last_only,
+        output_final_state=output_final_state,
+        return_bhtd=return_bhtd,
+    )

@@ -1,0 +1,654 @@
+"""Gated DeltaNet / bGDN linear map, primal, chunked JVP/VJP, and unrolled mixing patterns."""
+
+from __future__ import annotations
+
+from typing import NamedTuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from relp._device import promote_work_dtype
+from relp.adapters import deltanet_to_spec
+from relp.layers.norms import (
+    CHUNK,
+    DeltaNet,
+    _lin,
+    _lin8,
+    cuda_kernels,
+    mps_kernels,
+)
+from relp.rules import HALF_RULE_BETA, act_derivative
+from relp.spec import DeltaNetSpec, NormSpec
+
+
+def _l2(x: torch.Tensor, eps: float = 1e-6) -> tuple[torch.Tensor, torch.Tensor]:
+    r = torch.rsqrt(x.pow(2).sum(dim=-1, keepdim=True) + eps)
+    return x * r, r
+
+
+def _decay_mask(gc1: torch.Tensor, gc: torch.Tensor, S: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """``Gamma`` at valid rows ``[..., N, T]``: ``exp(gc_t - gc_s)`` for ``s <= t``, else 0."""
+    N, T = gc1.shape[-1], gc.shape[-1]
+    t = torch.arange(S, S + N, device=gc.device)[:, None]
+    s = torch.arange(T, device=gc.device)[None]
+    diff = (gc1[..., :, None] - gc[..., None, :]).masked_fill(s > t, float("-inf"))
+    return diff.exp(), (s < t)
+
+
+def _unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
+    """Invert batched unit lower-triangular matrices ``L`` ``[..., T, T]``."""
+    if L.dtype == torch.float32:
+        if cuda_kernels.available() and L.is_cuda:
+            return cuda_kernels.unit_tril_inv(L)
+        if L.is_mps and mps_kernels.available():
+            return mps_kernels.unit_tril_inv(L)
+    T = L.shape[-1]
+    eye = torch.eye(T, device=L.device, dtype=L.dtype).expand_as(L)
+    return torch.linalg.solve_triangular(L, eye, upper=False, unitriangular=True)
+
+
+def _conv(x: torch.Tensor, wc: torch.Tensor) -> torch.Tensor:
+    """Causal depthwise 1D conv on ``[b, N, C]`` with weights ``wc`` ``[C, K]``."""
+    K, N = int(wc.shape[-1]), int(x.shape[1])
+    if cuda_kernels.available() and x.is_cuda and 1 <= K <= 8 and x.numel() > 0:
+        return cuda_kernels.apply_conv_triton(x, wc, is_transpose=False)
+    xp = F.pad(x, (0, 0, K - 1, 0))
+    out = wc[:, 0] * xp[:, :N]
+    for j in range(1, K):
+        out = out + wc[:, j] * xp[:, j : j + N]
+    return out
+
+
+def _conv_t(g: torch.Tensor, wc: torch.Tensor) -> torch.Tensor:
+    """Exact transpose (anti-causal) of :func:`_conv` on ``[b, N, C]``."""
+    K, N = int(wc.shape[-1]), int(g.shape[1])
+    if cuda_kernels.available() and g.is_cuda and 1 <= K <= 8 and g.numel() > 0:
+        return cuda_kernels.apply_conv_triton(g, wc, is_transpose=True)
+    gp = F.pad(g, (0, 0, 0, K - 1))
+    out = wc[:, 0] * gp[:, K - 1 : K - 1 + N]
+    for j in range(1, K):
+        out = out + wc[:, j] * gp[:, K - 1 - j : K - 1 - j + N]
+    return out
+
+
+def _conv_eager(x: torch.Tensor, wc: torch.Tensor, tail: torch.Tensor | None = None) -> torch.Tensor:
+    """Causal depthwise conv ``[B, T, C]`` for eager DeltaNet patterns."""
+    work = promote_work_dtype(x.dtype)
+    if cuda_kernels.available() and x.is_cuda and work == torch.float32:
+        return cuda_kernels.causal_conv1d_ntc(x, wc.float(), tail)
+    xf = x.to(work)
+    wcw = wc.to(work)
+    K, S = int(wcw.shape[-1]), int(xf.shape[1])
+    if tail is not None:
+        D = tail.shape[0]
+        if D != xf.shape[0]:
+            tail = tail[:, None].expand(D, xf.shape[0] // D, K - 1, -1).reshape(xf.shape[0], K - 1, -1)
+        xp: torch.Tensor | None = torch.cat((tail.to(work), xf), dim=1)
+    else:
+        xp = None
+    if xf.is_mps:
+        inp = F.pad(xf.transpose(1, 2), (K - 1, 0)) if xp is None else xp.transpose(1, 2)
+        return F.conv1d(inp, wcw.unsqueeze(1), groups=wcw.shape[0]).transpose(1, 2)
+    if xp is None:
+        return _conv(xf, wcw)
+    out = wcw[:, 0] * xp[:, :S]
+    for j in range(1, K):
+        out = out + wcw[:, j] * xp[:, j : j + S]
+    return out
+
+
+def _decays(gc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-chunk decay factors from cumulative log decay ``gc`` ``[BHv, Tp]``."""
+    hv = gc.shape[0]
+    g = gc.view(hv, -1, CHUNK)
+    end = g[..., -1]
+    prev = F.pad(end[:, :-1], (1, 0))
+    lower = torch.ones(CHUNK, CHUNK, dtype=torch.bool, device=gc.device).tril()
+    dec = (g[..., :, None] - g[..., None, :]).masked_fill(~lower, float("-inf")).exp()
+    return dec, (g - prev[..., None]).exp(), (end[..., None] - g).exp(), (end - prev).exp()
+
+
+def _chunks(
+    gc: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    u: torch.Tensor,
+    beta: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-document chunk constants ``(hku, tinv, qkd, kkd, qh, kh)``."""
+    hv, tp = gc.shape
+    n = tp // CHUNK
+    dec, qd, kd, cd = _decays(gc)
+    qc, kc, uc = q.unflatten(1, (n, CHUNK)), k.unflatten(1, (n, CHUNK)), u.unflatten(1, (n, CHUNK))
+    D = (kc * kd[..., None]).mT @ uc  # [BHv, n, dk, dv]
+    hku_list = [torch.zeros_like(D[:, 0])]
+    for c in range(n - 1):
+        hku_list.append(cd[:, c, None, None] * hku_list[-1] + D[:, c])
+    hku = torch.stack(hku_list, dim=1)
+    kkd = ((kc @ kc.mT) * dec).tril(-1)
+    eye = torch.eye(CHUNK, device=gc.device, dtype=gc.dtype)
+    tinv = _unit_tril_inv(eye + beta.view(hv, n, CHUNK, 1) * kkd)
+    qkd = (qc @ kc.mT) * dec
+    qh = ((qc * qd[..., None]) @ hku).flatten(1, 2)
+    kh = ((kc * qd[..., None]) @ hku).flatten(1, 2)
+    return hku, tinv.contiguous(), qkd, kkd, qh, kh
+
+
+def _delta_primal(
+    spec: DeltaNetSpec,
+    x: torch.Tensor,
+    S: int,
+    exact: bool,
+) -> tuple[torch.Tensor, DeltaNet]:
+    """Primal Gated DeltaNet / bGDN on ``x`` ``[B, T, d]``; returns ``(out [B, T, d], map)``."""
+    B, T, _ = x.shape
+    N = T - S
+    dt = spec.w_qkv.dtype
+    work = promote_work_dtype(dt)
+    hk, hv, dk, dv = spec.num_k_heads, spec.num_v_heads, spec.head_k_dim, spec.head_v_dim
+    rep = hv // hk
+
+    xw = x.to(work)
+    wc = spec.conv_w.to(work)
+    mixed = F.linear(xw, spec.w_qkv.to(work))  # [B, T, C]
+    c = _conv(mixed, wc)
+    qkv = F.silu(c)
+    q0, k0, v = qkv.split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
+    q0 = q0.view(B, T, hk, dk)
+    k0 = k0.view(B, T, hk, dk)
+    v = v.view(B, T, hv, dv)
+
+    z = F.linear(xw, spec.w_z.to(work)).view(B, T, hv, dv)
+    b_raw = F.linear(xw, spec.w_b.to(work))
+    a_raw = F.linear(xw, spec.w_a.to(work))
+    sb = torch.sigmoid(b_raw)
+    beta = spec.beta_scale * sb
+    a_exp = spec.A_log.to(work).exp()
+    g = -a_exp * F.softplus(a_raw + spec.dt_bias.to(work))
+
+    (qn, rq0), (kn, rk0) = _l2(q0, spec.eps), _l2(k0, spec.eps)
+    B_f = None if spec.B is None else spec.B.to(work)
+    q_use = qn if B_f is None else torch.einsum("bthk,hke->bthe", qn, B_f)
+
+    # Fold B into Hv: BHv = B * Hv
+    BHv = B * hv
+    qh = (q_use * (dk**-0.5)).repeat_interleave(rep, dim=2).permute(0, 2, 1, 3).reshape(BHv, T, dk)
+    kh = kn.repeat_interleave(rep, dim=2).permute(0, 2, 1, 3).reshape(BHv, T, dk)
+    vh = v.permute(0, 2, 1, 3).reshape(BHv, T, dv)
+    beta_h = beta.permute(0, 2, 1).reshape(BHv, T)
+    g_h = g.permute(0, 2, 1).reshape(BHv, T)
+    gc = g_h.cumsum(dim=-1)
+
+    gam, strict = _decay_mask(gc, gc, 0)
+    W = (qh @ kh.mT) * gam
+    Cm = (kh @ kh.mT) * gam * strict
+    eye = torch.eye(T, device=x.device, dtype=work)
+    L = eye + beta_h[..., None] * Cm
+    if L.dtype == torch.float32 and (
+        (L.is_mps and mps_kernels.available()) or (L.is_cuda and cuda_kernels.available())
+    ):
+        u = _unit_tril_inv(L) @ (beta_h[..., None] * vh)
+    else:
+        u = torch.linalg.solve_triangular(L, beta_h[..., None] * vh, upper=False, unitriangular=True)
+    o = W @ u  # [BHv, T, dv]
+    o_t = o.view(B, hv, T, dv).permute(0, 2, 1, 3)  # [B, T, Hv, dv]
+
+    o_eps = spec.eps if spec.out_norm is None else spec.out_norm.eps
+    o_w = None if spec.out_norm is None else spec.out_norm.weight
+    ao = torch.rsqrt(o_t.pow(2).mean(dim=-1, keepdim=True) + o_eps)
+    on = o_t * ao if o_w is None else o_w.to(work) * (o_t * ao)
+    w_scale: torch.Tensor | float = 1.0 if o_w is None else o_w.to(work)
+
+    gate_sig = spec.gate_act == "sigmoid"
+    ao_v = ao[:, S:].reshape(B * N, hv, 1)
+    on_v = on[:, S:].reshape(B * N, hv, dv)
+    z_v = z[:, S:].reshape(B * N, hv, dv)
+    if gate_sig:
+        sz = torch.sigmoid(z)
+        sz_v = sz[:, S:].reshape(B * N, hv, dv)
+        y = (on * sz).reshape(B, T, -1)
+        zo = (ao_v * w_scale * sz_v).contiguous()
+        zg = (on_v * sz_v * (1.0 - sz_v)).contiguous()
+    else:
+        y = (on * F.silu(z)).reshape(B, T, -1)
+        if exact:
+            zo = (ao_v * w_scale * F.silu(z_v)).contiguous()
+            zg = (on_v * act_derivative("silu", z_v)).contiguous()
+        else:
+            zo = (HALF_RULE_BETA * ao_v * w_scale * F.silu(z_v)).contiguous()
+            zg = (on_v * torch.sigmoid(z_v)).contiguous()
+
+    out = F.linear(y, spec.w_out.to(work))
+
+    tp = -(-T // CHUNK) * CHUNK
+    pad_t = tp - T
+    q_pad = F.pad(qh, (0, 0, 0, pad_t)).contiguous()
+    k_pad = F.pad(kh, (0, 0, 0, pad_t)).contiguous()
+    u_pad = F.pad(u, (0, 0, 0, pad_t)).contiguous()
+    vmc_pad = F.pad(vh - Cm @ u, (0, 0, 0, pad_t)).contiguous()
+    gp = torch.cat((gc, gc[:, -1:].expand(BHv, pad_t)), dim=-1).contiguous()
+    bp = F.pad(beta_h, (0, pad_t)).contiguous()
+    hku, tinv, qkd, kkd, qh_c, kh_c = _chunks(gp, q_pad, k_pad, u_pad, bp)
+
+    c_v = c[:, S:].reshape(B * N, -1)
+    sc = (act_derivative("silu", c_v) if exact else torch.sigmoid(c_v)).contiguous()
+    db_v = (spec.beta_scale * sb * (1.0 - sb))[:, S:].reshape(B * N, hv).contiguous()
+    dga_v = (-a_exp * torch.sigmoid(a_raw + spec.dt_bias.to(work)))[:, S:].reshape(B * N, hv).contiguous()
+    oh_v = (o_t[:, S:] * ao[:, S:]).reshape(B * N, hv, dv).contiguous()
+
+    m = DeltaNet(
+        w_qkv=spec.w_qkv,
+        w_z=spec.w_z,
+        w_b=spec.w_b,
+        w_a=spec.w_a,
+        w_out=spec.w_out,
+        wc=wc,
+        sc=sc,
+        q0=q0[:, S:].reshape(B * N, hk, dk).contiguous(),
+        rq0=rq0[:, S:].reshape(B * N, hk, 1).contiguous(),
+        k0=k0[:, S:].reshape(B * N, hk, dk).contiguous(),
+        rk0=rk0[:, S:].reshape(B * N, hk, 1).contiguous(),
+        q=q_pad,
+        k=k_pad,
+        u=u_pad,
+        vmc=vmc_pad,
+        beta=bp,
+        gc=gp,
+        hku=hku,
+        tinv=tinv,
+        qkd=qkd,
+        kkd=kkd,
+        qh=qh_c,
+        kh=kh_c,
+        db=db_v,
+        dga=dga_v,
+        oh=oh_v,
+        zo=zo,
+        zg=zg,
+        s0=S,
+        B=B_f,
+        gate_sigmoid=gate_sig,
+        batch_size=B,
+    )
+    return out, m
+
+
+def _delta_scores_norm(
+    m: DeltaNet,
+    norm: NormSpec,
+    h: torch.Tensor,
+    r: torch.Tensor,
+    S: int,
+    work: torch.dtype,
+) -> DeltaNet:
+    """Attach radial scores-norm correction for DeltaNet's ``w_a``, ``w_b``, and sigmoid ``w_z``."""
+    x = h[:, S:].reshape(-1, h.shape[-1]).to(work)
+    if norm.centred:
+        x = x - x.mean(dim=-1, keepdim=True)
+    rr = r[:, S:].reshape(-1, 1).to(work)
+    u = x * rr if norm.weight is None else norm.weight.to(work) * x * rr
+    hv = m.u.shape[0] // m.batch_size
+    dv = m.u.shape[-1]
+    zu = F.linear(u, m.w_z.to(work)).view(len(x), hv, dv) if m.gate_sigmoid else None
+    return m._replace(
+        rx=x * rr.square(),
+        bu=F.linear(u, m.w_b.to(work)),
+        au=F.linear(u, m.w_a.to(work)),
+        zu=zu,
+    )
+
+
+class DeltaPattern(NamedTuple):
+    """Unrolled Gated DeltaNet mixing matrix ``A`` (``o_t = sum_s A_ts v_s``) and intermediates."""
+
+    A: torch.Tensor
+    c: torch.Tensor
+    q0: torch.Tensor
+    k0: torch.Tensor
+    gate: torch.Tensor | None
+    u: torch.Tensor | None = None
+    gc: torch.Tensor | None = None
+
+
+def delta_pattern(
+    la: DeltaNetSpec | nn.Module,
+    x: torch.Tensor,
+    *,
+    need_gate: bool = True,
+    need_u: bool = False,
+) -> DeltaPattern:
+    """Unroll a Gated DeltaNet mixer's mixing matrix ``A = W L^{-1} diag(beta)`` over ``x`` ``[B, T, d]``."""
+    spec = la if isinstance(la, DeltaNetSpec) else deltanet_to_spec(la)
+    B, T = x.shape[:2]
+    work = promote_work_dtype(x.dtype)
+    hk, hv, dk, dv = spec.num_k_heads, spec.num_v_heads, spec.head_k_dim, spec.head_v_dim
+    rep = hv // hk
+    wc = spec.conv_w.to(work)
+    mixed = F.linear(x.to(work), spec.w_qkv.to(work))
+    c = _conv_eager(mixed, wc)
+    q0, k0, v = F.silu(c).split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
+    q0, k0 = q0.view(B, T, hk, dk), k0.view(B, T, hk, dk)
+    beta = (spec.beta_scale * torch.sigmoid(F.linear(x.to(work), spec.w_b.to(work)))).transpose(1, 2)
+    gc = (
+        -spec.A_log.to(work).exp()
+        * F.softplus(F.linear(x.to(work), spec.w_a.to(work)) + spec.dt_bias.to(work))
+    ).transpose(1, 2).cumsum(dim=-1)
+    qn = _l2(q0, spec.eps)[0]
+    if spec.B is not None:
+        qn = torch.einsum("bthk,hke->bthe", qn, spec.B.to(work))
+    qh = (qn * (dk**-0.5)).transpose(1, 2)
+    kh = _l2(k0, spec.eps)[0].transpose(1, 2)
+    qk, kk = qh @ kh.mT, kh @ kh.mT
+    if work == torch.float32 and cuda_kernels.available() and x.is_cuda:
+        L, W = cuda_kernels.delta_lw(qk, kk, gc, beta, w_dtype=torch.float32)
+    elif work == torch.float32 and x.is_mps and mps_kernels.available():
+        L, W = mps_kernels.delta_lw(qk, kk, gc, beta)
+    else:
+        gam, strict = _decay_mask(gc, gc, 0)
+        L = torch.eye(T, device=x.device, dtype=work) + beta[..., None] * (kk.repeat_interleave(rep, 1) * gam * strict)
+        W = qk.repeat_interleave(rep, 1) * gam
+    M = _unit_tril_inv(L) * beta[..., None, :]
+    A = W @ M
+    vh = v.view(B, T, hv, dv).transpose(1, 2)
+    u_val = M @ vh if need_u else None
+    gc_val = gc if need_u else None
+    if not need_gate:
+        return DeltaPattern(A, c, q0, k0, None, u_val, gc_val)
+    o = (A @ vh).transpose(1, 2)
+    o_eps = spec.eps if spec.out_norm is None else spec.out_norm.eps
+    o_w = None if spec.out_norm is None else spec.out_norm.weight
+    r = torch.rsqrt(o.pow(2).mean(dim=-1, keepdim=True) + o_eps)
+    z = F.linear(x.to(work), spec.w_z.to(work)).view(B, T, hv, dv)
+    g_act = torch.sigmoid(z) if spec.gate_act == "sigmoid" else F.silu(z)
+    gate = (r * g_act) if o_w is None else (o_w.to(work) * r * g_act)
+    return DeltaPattern(A, c, q0, k0, gate, u_val, gc_val)
+
+
+def _l2_jvp(dx: torch.Tensor, x: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
+    return r * (dx - x * r.square() * (x * dx).sum(dim=-1, keepdim=True))
+
+
+def _delta_core_jvp(
+    m: DeltaNet,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    db: torch.Tensor,
+    dg: torch.Tensor,
+) -> torch.Tensor:
+    """Chunked forward derivative of the delta rule on ``[k, N_doc, BHk|BHv, ...]``."""
+    b, N, hv, dvd = dv.shape
+    _, tp, dkd = m.q.shape
+    n, S = tp // CHUNK, m.s0
+    rep = hv // dq.shape[2]
+
+    def to_chunks(x: torch.Tensor) -> torch.Tensor:
+        xr = x.repeat_interleave(hv // x.shape[2], dim=2) if x.shape[2] != hv else x
+        return F.pad(xr.transpose(1, 2), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
+
+    dq_c = to_chunks(dq)
+    dk_c = to_chunks(dk)
+    dv_c = to_chunks(dv)
+    db_c = to_chunks(db[..., None])
+    dg_c = to_chunks(dg[..., None])
+    q_c, k_c, u_c, vmc_c, qh_c, kh_c = (x.unflatten(1, (n, CHUNK)) for x in (m.q, m.k, m.u, m.vmc, m.qh, m.kh))
+    beta = m.beta.view(hv, n, CHUNK, 1)
+    dec, qd, kd, cd = _decays(m.gc)
+    H = dv.new_zeros(b, hv, dkd, dvd)
+    out: list[torch.Tensor] = []
+    _ = rep
+    for c in range(n):
+        qc, kc, uc = q_c[:, c], k_c[:, c], u_c[:, c]
+        d, qdc, kdc = dec[:, c], qd[:, c, :, None], kd[:, c, :, None]
+        dqc, dkc, dgc, hku = dq_c[:, :, c], dk_c[:, :, c], dg_c[:, :, c], m.hku[:, c]
+        e = dgc - dgc.mT
+        a0 = (torch.einsum("bhcd,hed->bhce", dqc, kc) + torch.einsum("hcd,bhed->bhce", qc, dkc)) * d + e * m.qkd[:, c]
+        dk_kt = torch.einsum("bhcd,hed->bhce", dkc, kc)
+        a1 = (dk_kt + dk_kt.mT) * d.tril(-1) + e * m.kkd[:, c]
+        dcu = (
+            torch.einsum("bhce,hef->bhcf", a1, uc)
+            + torch.einsum("bhcd,hdf->bhcf", dkc * qdc, hku)
+            + dgc * kh_c[:, c]
+            + torch.einsum("hcd,bhdf->bhcf", kc * qdc, H)
+        )
+        x_sub = torch.einsum(
+            "hce,bhef->bhcf",
+            m.tinv[:, c],
+            db_c[:, :, c] * vmc_c[:, c] + beta[:, c] * (dv_c[:, :, c] - dcu),
+        )
+        out.append(
+            torch.einsum("bhce,hef->bhcf", a0, uc)
+            + torch.einsum("bhcd,hdf->bhcf", dqc * qdc, hku)
+            + dgc * qh_c[:, c]
+            + torch.einsum("hcd,bhdf->bhcf", qc * qdc, H)
+            + torch.einsum("hce,bhef->bhcf", m.qkd[:, c], x_sub)
+        )
+        H = (
+            cd[:, c, None, None] * H
+            + torch.einsum("bhcd,hcf->bhdf", (dkc - dgc * kc) * kdc, uc)
+            + torch.einsum("hcd,bhcf->bhdf", kc * kdc, x_sub)
+        )
+    return torch.stack(out, dim=2).flatten(2, 3)[:, :, S : S + N].transpose(1, 2)
+
+
+def _delta_core_vjp(
+    m: DeltaNet,
+    go: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chunked reverse derivative of the delta rule on ``go`` ``[k, N_doc, BHv, dv]``."""
+    b, N, hv, dvd = go.shape
+    _, tp, dkd = m.q.shape
+    n, S = tp // CHUNK, m.s0
+    go_c = F.pad(go.transpose(1, 2), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
+    valid = torch.zeros(tp, 1, device=go.device, dtype=go.dtype)
+    valid[S : S + N] = 1.0
+    valid = valid.view(n, CHUNK, 1)
+    q_c, k_c, u_c, vmc_c = (x.unflatten(1, (n, CHUNK)) for x in (m.q, m.k, m.u, m.vmc))
+    beta = m.beta.view(hv, n, CHUNK, 1)
+    dec, qd, kd, cd = _decays(m.gc)
+    A = go.new_zeros(b, hv, dkd, dvd)
+    grads: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * n
+    for c in reversed(range(n)):
+        qc, kc, uc = q_c[:, c], k_c[:, c], u_c[:, c]
+        d, qdc, kdc, goc = dec[:, c], qd[:, c, :, None], kd[:, c, :, None], go_c[:, :, c]
+        rhs = torch.einsum("hts,bhtf->bhsf", m.qkd[:, c], goc) + torch.einsum("hsd,bhdf->bhsf", kc * kdc, A)
+        gr = torch.einsum("hts,bhtf->bhsf", m.tinv[:, c], rhs) * valid[c]
+        gbl = -beta[:, c] * gr
+        p = torch.einsum("bhtf,hsf->bhts", goc, uc) * d
+        pb = torch.einsum("bhtf,hsf->bhts", gbl, uc) * d.tril(-1)
+        gq = torch.einsum("bhts,hsd->bhtd", p, kc) + torch.einsum("bhtf,hdf->bhtd", goc * qdc, m.hku[:, c])
+        gkh = torch.einsum("bhts,hsd->bhtd", pb, kc) + torch.einsum("bhtf,hdf->bhtd", gbl * qdc, m.hku[:, c])
+        gkt = (
+            torch.einsum("bhts,htd->bhsd", p, qc)
+            + torch.einsum("bhts,htd->bhsd", pb, kc)
+            + torch.einsum("hsf,bhdf->bhsd", uc * kdc, A)
+        )
+        grads[c] = (
+            gq,
+            gkh + gkt,
+            (gq * qc).sum(dim=-1) + ((gkh - gkt) * kc).sum(dim=-1),
+            beta[:, c] * gr,
+            (gr * vmc_c[:, c]).sum(dim=-1),
+        )
+        A = (
+            cd[:, c, None, None] * A
+            + torch.einsum("htd,bhtf->bhdf", qc * qdc, goc)
+            + torch.einsum("htd,bhtf->bhdf", kc * qdc, gbl)
+        )
+
+    def unpack(idx: int) -> torch.Tensor:
+        items = [g[idx] for g in grads if g is not None]
+        return torch.stack(items, dim=2).flatten(2, 3)[:, :, S : S + N].transpose(1, 2)
+
+    return unpack(0), unpack(1), unpack(3), unpack(4), unpack(2)
+
+
+def _delta_jvp(
+    m: DeltaNet,
+    xn: torch.Tensor,
+    fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    seed: torch.Tensor | None = None,
+    c: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Push tangents ``xn`` ``[k, B*N, d]`` through DeltaNet; returns ``[k, B*N, d]`` in ``work``."""
+    dt = m.w_qkv.dtype
+    work = promote_work_dtype(dt)
+    if m.rx is not None and c is None:
+        xn, c = xn[..., :-1], xn[..., -1:].to(work)
+    k_dir, N_tot, _ = xn.shape
+    B_doc = m.batch_size
+    N_doc = N_tot // B_doc
+    BHv, dv = m.u.shape[0], m.u.shape[-1]
+    hv = BHv // B_doc
+    hk, dk = m.q0.shape[1], m.q0.shape[2]
+
+    if fp8_w is not None:
+        assert seed is not None
+        x8, sx = cuda_kernels.sr_fp8_quant(xn, seed)
+        mixed = _lin8(x8, sx, fp8_w["w_qkv"], dt)
+        z = _lin8(x8, sx, fp8_w["w_z"], dt)
+    else:
+        mixed = F.linear(xn, m.w_qkv)
+        z = F.linear(xn, m.w_z)
+
+    use_cuda_core = cuda_kernels.available() and xn.is_cuda and work == torch.float32 and cuda_kernels.supports(dk, dv)
+    if use_cuda_core and B_doc == 1:
+        dq, dkk, dvv = cuda_kernels.delta_conv_in(m, mixed)
+    else:
+        dc = _conv(mixed.to(work).view(k_dir * B_doc, N_doc, -1), m.wc).view(k_dir, N_tot, -1) * m.sc
+        dq0, dk0, dvv = dc.split([hk * dk, hk * dk, hv * dv], dim=-1)
+        dq = _l2_jvp(dq0.view(k_dir, N_tot, hk, dk), m.q0, m.rq0) * (dk**-0.5)
+        dkk = _l2_jvp(dk0.view(k_dir, N_tot, hk, dk), m.k0, m.rk0)
+
+    if m.B is not None:
+        dq = torch.einsum("bnhk,hke->bnhe", dq, m.B).contiguous()
+
+    lb = F.linear(xn, m.w_b).to(work)
+    la = F.linear(xn, m.w_a).to(work)
+    zf = z.to(work).view(k_dir, N_tot, hv, dv)
+    if c is not None:
+        assert m.bu is not None and m.au is not None
+        lb = lb - c * m.bu
+        la = la - c * m.au
+        if m.zu is not None:
+            zf = zf - c[..., None] * m.zu
+
+    db = m.db * lb
+    dg = (m.dga * la).view(k_dir, B_doc, N_doc, hv).cumsum(dim=2).reshape(k_dir, N_tot, hv)
+
+    # Fold B_doc into head axis: [k, N_doc, B_doc * H, ...]
+    if B_doc > 1:
+        dq_in = dq.view(k_dir, B_doc, N_doc, hk, dk).transpose(1, 2).reshape(k_dir, N_doc, B_doc * hk, dk).contiguous()
+        dk_in = dkk.view(k_dir, B_doc, N_doc, hk, dk).transpose(1, 2).reshape(k_dir, N_doc, B_doc * hk, dk).contiguous()
+        dv_in = dvv.view(k_dir, B_doc, N_doc, hv, dv).transpose(1, 2).reshape(k_dir, N_doc, BHv, dv).contiguous()
+        db_in = db.view(k_dir, B_doc, N_doc, hv).transpose(1, 2).reshape(k_dir, N_doc, BHv).contiguous()
+        dg_in = dg.view(k_dir, B_doc, N_doc, hv).transpose(1, 2).reshape(k_dir, N_doc, BHv).contiguous()
+    else:
+        dq_in, dk_in, dv_in, db_in, dg_in = dq, dkk, dvv.view(k_dir, N_doc, hv, dv), db, dg
+
+    do_core = (cuda_kernels.delta_jvp if use_cuda_core else _delta_core_jvp)(m, dq_in, dk_in, dv_in, db_in, dg_in)
+    if B_doc > 1:
+        do = do_core.view(k_dir, N_doc, B_doc, hv, dv).transpose(1, 2).reshape(k_dir, N_tot, hv, dv)
+    else:
+        do = do_core
+
+    do = do - (m.oh * do).mean(dim=-1, keepdim=True) * m.oh
+    dy = do * m.zo + zf * m.zg
+    return _lin(dy.reshape(k_dir, N_tot, -1).to(dt), m.w_out, None if fp8_w is None else fp8_w["w_out"], seed).to(work)
+
+
+def _delta_vjp(
+    m: DeltaNet,
+    G: torch.Tensor,
+    fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    seed: torch.Tensor | None = None,
+    split_rx: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+    """Pull cotangents ``G`` ``[k, B*N, d]`` back through DeltaNet."""
+    dt = m.w_qkv.dtype
+    work = promote_work_dtype(dt)
+    k_dir, N_tot, _ = G.shape
+    B_doc = m.batch_size
+    N_doc = N_tot // B_doc
+    BHv, dv = m.u.shape[0], m.u.shape[-1]
+    hv = BHv // B_doc
+    hk, dk = m.q0.shape[1], m.q0.shape[2]
+
+    def w8(name: str) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return None if fp8_w is None else fp8_w[name]
+
+    gy = _lin(G.to(dt), m.w_out.T, w8("w_out_t"), seed).to(work).view(k_dir, N_tot, hv, dv)
+    gz = gy * m.zg
+    gx = _lin(gz.reshape(k_dir, N_tot, -1).to(dt), m.w_z.T, w8("w_z_t"), seed).to(work)
+    go = gy * m.zo
+    go = go - (m.oh * go).mean(dim=-1, keepdim=True) * m.oh
+
+    go_in = (
+        go.view(k_dir, B_doc, N_doc, hv, dv).transpose(1, 2).reshape(k_dir, N_doc, BHv, dv).contiguous()
+        if B_doc > 1
+        else go
+    )
+    use_cuda_core = cuda_kernels.available() and G.is_cuda and work == torch.float32 and cuda_kernels.supports(dk, dv)
+    gdq_c, gdk_c, gdv_c, gbeta_c, gdgc_c = (cuda_kernels.delta_vjp if use_cuda_core else _delta_core_vjp)(m, go_in)
+
+    if B_doc > 1:
+        gdq = gdq_c.view(k_dir, N_doc, B_doc, hv, dk).transpose(1, 2).reshape(k_dir, N_tot, hv, dk)
+        gdk = gdk_c.view(k_dir, N_doc, B_doc, hv, dk).transpose(1, 2).reshape(k_dir, N_tot, hv, dk)
+        gdv = gdv_c.view(k_dir, N_doc, B_doc, hv, dv).transpose(1, 2).reshape(k_dir, N_tot, hv, dv)
+        gbeta = gbeta_c.view(k_dir, N_doc, B_doc, hv).transpose(1, 2).reshape(k_dir, N_tot, hv)
+        gdgc = gdgc_c.view(k_dir, N_doc, B_doc, hv).transpose(1, 2).reshape(k_dir, N_tot, hv)
+    else:
+        gdq, gdk, gdv, gbeta, gdgc = gdq_c, gdk_c, gdv_c, gbeta_c, gdgc_c
+
+    if m.B is not None:
+        gdq = torch.einsum("bnhre,hke->bnhrk", gdq.unflatten(2, (hk, hv // hk)), m.B).flatten(2, 3).contiguous()
+
+    gdg = gdgc.view(k_dir, B_doc, N_doc, hv).flip(2).cumsum(dim=2).flip(2).reshape(k_dir, N_tot, hv)
+    gb, ga = gbeta * m.db, gdg * m.dga
+    gx = gx + (gb.to(dt) @ m.w_b + ga.to(dt) @ m.w_a).to(work)
+
+    e: torch.Tensor | None = None
+    if m.rx is not None:
+        assert m.bu is not None and m.au is not None
+        e_acc = -((gb * m.bu).sum(dim=-1) + (ga * m.au).sum(dim=-1)).unsqueeze(-1)
+        if m.zu is not None:
+            e_acc = e_acc - (gz * m.zu).sum(dim=(-2, -1)).unsqueeze(-1)
+        e = e_acc
+
+    if use_cuda_core and B_doc == 1:
+        gx = gx + _lin(cuda_kernels.delta_conv_out(m, gdq, gdk, gdv, dt), m.w_qkv.T, w8("w_qkv_t"), seed).to(work)
+    else:
+        rep = hv // hk
+        gq_hk = gdq.unflatten(2, (hk, rep)).sum(dim=3)
+        gk_hk = gdk.unflatten(2, (hk, rep)).sum(dim=3)
+        gq0 = _l2_jvp(gq_hk * (dk**-0.5), m.q0, m.rq0).reshape(k_dir, N_tot, -1)
+        gk0 = _l2_jvp(gk_hk, m.k0, m.rk0).reshape(k_dir, N_tot, -1)
+        gc_all = torch.cat((gq0, gk0, gdv.reshape(k_dir, N_tot, -1)), dim=-1) * m.sc
+        conv_back = _conv_t(gc_all.view(k_dir * B_doc, N_doc, -1), m.wc).view(k_dir, N_tot, -1)
+        gx = gx + _lin(conv_back.to(dt), m.w_qkv.T, w8("w_qkv_t"), seed).to(work)
+
+    if split_rx:
+        return gx, e
+    return gx if e is None else torch.cat((gx, e), dim=-1)
+
+
+__all__ = [
+    "DeltaPattern",
+    "_chunks",
+    "_conv",
+    "_conv_eager",
+    "_conv_t",
+    "_decay_mask",
+    "_decays",
+    "_delta_core_jvp",
+    "_delta_core_vjp",
+    "_delta_jvp",
+    "_delta_primal",
+    "_delta_scores_norm",
+    "_delta_vjp",
+    "_l2",
+    "_l2_jvp",
+    "_unit_tril_inv",
+    "delta_pattern",
+]

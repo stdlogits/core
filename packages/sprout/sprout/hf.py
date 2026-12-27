@@ -1,0 +1,1075 @@
+"""Optional Hugging Face integration for Sprout (bTGA / bGDN / BAR) causal language models.
+
+This module is intentionally NOT imported at top-level ``import sprout`` so ``sprout``
+remains pure-PyTorch without requiring ``transformers``, ``huggingface-hub``, or ``safetensors``.
+Auto-class registration is strictly opt-in via :func:`register_auto`.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from ._device import work_dtype
+from .blocks import (
+    BlockRouter,
+    HeadRMSNorm,
+    RMSNorm,
+    SwiGLUMLP,
+    init_gdn_decay_parameters,
+)
+from .gdn_ops import (
+    causal_depthwise_conv_stateful,
+    fused_qkv_conv_silu_l2norm,
+    gdn_decay,
+    gdn_recurrence,
+    l2norm,
+    should_use_fla_gdn,
+)
+
+try:
+    from transformers import (
+        AutoConfig,
+        AutoModel,
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        GenerationMixin,
+    )
+    from transformers.configuration_utils import PreTrainedConfig
+    from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+    from transformers.modeling_utils import PreTrainedModel
+except ImportError as exc:  # pragma: no cover
+    raise ImportError(
+        "sprout.hf requires the optional Hugging Face dependencies: "
+        "install with `pip install 'sprout-lm[hf]'`."
+    ) from exc
+
+SPROUT_HUB_REPO = "stdlogits/sprout-1.1"
+SPROUT_VARIANTS: dict[str, dict[str, Any]] = {
+    "stdlogits/sprout-1.1-btga-bgdn": {
+        "repo": SPROUT_HUB_REPO,
+        "filename": "sprout-1.1-btga-bgdn/runs/micro-DBC-s1.pt.17799",
+        "qk_silu": True,
+        "qk_bilinear": True,
+        "gdn_qk_bilinear": True,
+    },
+    "stdlogits/sprout-1.1-tga": {
+        "repo": SPROUT_HUB_REPO,
+        "filename": "sprout-1.1-tga/runs/micro-DS-s1.pt.17799",
+        "qk_silu": True,
+        "qk_bilinear": False,
+        "gdn_qk_bilinear": False,
+    },
+}
+
+CANONICAL_TOKENIZER = "EleutherAI/gpt-neox-20b"
+CANONICAL_TOKENIZER_REVISION = "c292233c833e336628618a88a648727eb3dff0a7"
+CHATML_START = "<|im_start|>"
+CHATML_END = "<|im_end|>"
+CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{{ '<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n' }}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}"
+    "{{ '<|im_start|>' + (next_role | default('self')) + '\n' }}"
+    "{% endif %}"
+)
+
+
+class SproutConfig(PreTrainedConfig):
+    """Hugging Face ``PreTrainedConfig`` for BAR-routed bTGA + bGDN Sprout models."""
+
+    model_type = "sprout"
+    keys_to_ignore_at_inference = ["past_key_values"]
+
+    def __init__(
+        self,
+        vocab_size: int = 50304,
+        hidden_size: int = 1536,
+        intermediate_size: int = 6656,
+        num_hidden_layers: int = 16,
+        num_attention_heads: int = 8,
+        num_key_value_heads: int | None = None,
+        head_dim: int = 256,
+        linear_num_key_heads: int = 16,
+        linear_num_value_heads: int = 16,
+        linear_key_head_dim: int = 128,
+        linear_value_head_dim: int = 128,
+        linear_conv_kernel_dim: int = 4,
+        routing_block_size: int = 4,
+        qk_silu: bool = True,
+        qk_bilinear: bool = True,
+        gdn_qk_bilinear: bool = True,
+        max_position_embeddings: int = 4096,
+        rms_norm_eps: float = 1e-6,
+        hidden_act: str = "silu",
+        tie_word_embeddings: bool = False,
+        bos_token_id: int | None = None,
+        eos_token_id: int = 0,
+        pad_token_id: int | None = 0,
+        layer_types: list[str] | None = None,
+        dtype: str = "bfloat16",
+        **kwargs: Any,
+    ) -> None:
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        resolved_kv_heads = (
+            num_attention_heads if num_key_value_heads is None else num_key_value_heads
+        )
+        if resolved_kv_heads < 1 or num_attention_heads % resolved_kv_heads != 0:
+            raise ValueError(
+                f"num_attention_heads ({num_attention_heads}) must be divisible by "
+                f"num_key_value_heads ({resolved_kv_heads})"
+            )
+        self.num_key_value_heads = resolved_kv_heads
+        self.head_dim = head_dim
+        self.linear_num_key_heads = linear_num_key_heads
+        self.linear_num_value_heads = linear_num_value_heads
+        self.linear_key_head_dim = linear_key_head_dim
+        self.linear_value_head_dim = linear_value_head_dim
+        self.linear_conv_kernel_dim = linear_conv_kernel_dim
+        self.routing_block_size = routing_block_size
+        self.qk_silu = qk_silu
+        self.qk_bilinear = qk_bilinear
+        self.gdn_qk_bilinear = gdn_qk_bilinear
+        self.max_position_embeddings = max_position_embeddings
+        self.rms_norm_eps = rms_norm_eps
+        self.hidden_act = hidden_act
+        if layer_types is None:
+            rbs = max(1, int(routing_block_size))
+            layer_types = [
+                "full_attention" if (i + 1) % rbs == 0 else "linear_attention"
+                for i in range(int(num_hidden_layers))
+            ]
+        self.layer_types = list(layer_types)
+        self.tie_word_embeddings = tie_word_embeddings
+        self.bos_token_id = bos_token_id
+        self.eos_token_id = eos_token_id
+        self.pad_token_id = pad_token_id
+        super().__init__(dtype=dtype, **kwargs)
+
+
+class SproutCache:
+    """Lightweight hybrid decoding cache (KV + GDN conv/recurrent states) supporting prefix sweeps."""
+
+    is_compileable: bool = False
+
+    def __init__(self, num_layers: int, readonly: bool = False) -> None:
+        self.key_cache: list[torch.Tensor | None] = [None] * num_layers
+        self.value_cache: list[torch.Tensor | None] = [None] * num_layers
+        self.conv_states: list[torch.Tensor | None] = [None] * num_layers
+        self.recurrent_states: list[torch.Tensor | None] = [None] * num_layers
+        self.has_previous_state: bool = False
+        self.readonly: bool = readonly
+        self._seen: int = 0
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        del layer_idx
+        return self._seen
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        prev_k = self.key_cache[layer_idx]
+        prev_v = self.value_cache[layer_idx]
+        if prev_k is None or prev_v is None:
+            k_out, v_out = key_states, value_states
+        else:
+            k_out = torch.cat([prev_k, key_states], dim=-2)
+            v_out = torch.cat([prev_v, value_states], dim=-2)
+        if not self.readonly:
+            self.key_cache[layer_idx] = k_out
+            self.value_cache[layer_idx] = v_out
+        return k_out, v_out
+
+
+class SproutAttention(nn.Module):
+    """Causal NoPE (Bilinear) Triply Gated Attention (TGA / bTGA) with HF state-dict keys."""
+
+    def __init__(self, config: SproutConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.num_key_value_groups = self.num_heads // self.num_kv_heads
+        self.head_dim = config.head_dim
+        self.scaling = self.head_dim**-0.5
+        self.is_causal = True
+        self.qk_silu = bool(config.qk_silu)
+        hq = self.num_heads * self.head_dim
+        hk = self.num_kv_heads * self.head_dim
+        self.q_proj = nn.Linear(config.hidden_size, hq, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, hk, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, hk, bias=False)
+        self.attn_gate = nn.Linear(config.hidden_size, hq, bias=False)
+        self.o_proj = nn.Linear(hq, config.hidden_size, bias=False)
+        self.q_norm = HeadRMSNorm(self.num_heads, self.head_dim, config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps, elementwise_affine=False)
+        self.qk_bilinear: nn.Parameter | None = (
+            nn.Parameter(
+                torch.eye(self.head_dim).unsqueeze(0).expand(self.num_heads, -1, -1).clone()
+            )
+            if config.qk_bilinear
+            else None
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values: SproutCache | None = None,
+        output_attentions: bool = False,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del kwargs
+        B, T, _ = hidden_states.shape
+        w_dt = work_dtype(hidden_states.dtype)
+        q = self.q_proj(hidden_states).view(B, T, self.num_heads, self.head_dim)
+        k = self.k_proj(hidden_states).view(B, T, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(hidden_states).view(B, T, self.num_kv_heads, self.head_dim)
+        gate = self.attn_gate(hidden_states)
+
+        if self.qk_silu:
+            q = F.silu(q.to(w_dt)).to(q.dtype)
+            k = F.silu(k.to(w_dt)).to(k.dtype)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)  # [B, H, T, hd]
+        if self.qk_bilinear is not None:
+            q = torch.matmul(q.to(w_dt), self.qk_bilinear.to(w_dt)).to(q.dtype)
+        if past_key_values is not None:
+            k, v = past_key_values.update(k, v, self.layer_idx)
+        kv_len = k.shape[2]
+        if self.num_key_value_groups > 1:
+            k = k.repeat_interleave(self.num_key_value_groups, dim=1)
+            v = v.repeat_interleave(self.num_key_value_groups, dim=1)
+
+        attn_impl = str(getattr(self.config, "_attn_implementation", "") or "")
+        need_weights = output_attentions or attn_impl.startswith("eager")
+        if not need_weights:
+            if attention_mask is not None:
+                m = attention_mask[:, :, :, :kv_len]
+                if m.is_floating_point() and m.dtype != q.dtype:
+                    m = m.to(q.dtype)
+                o = F.scaled_dot_product_attention(q, k, v, attn_mask=m, scale=self.scaling)
+                o = torch.nan_to_num(o, nan=0.0)
+            elif past_key_values is None or T == kv_len:
+                o = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=(T > 1), scale=self.scaling
+                )
+            elif T == 1:
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=self.scaling)
+            else:
+                q_pos = torch.arange(kv_len - T, kv_len, device=q.device)[:, None]
+                k_pos = torch.arange(kv_len, device=q.device)[None]
+                o = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=(k_pos <= q_pos), scale=self.scaling
+                )
+            attn_weights: torch.Tensor | None = None
+        else:
+            scores = torch.matmul(q.to(w_dt), k.to(w_dt).transpose(2, 3)) * self.scaling
+            if attention_mask is not None:
+                m = attention_mask[:, :, :, :kv_len]
+                scores = (
+                    scores.masked_fill(~m, float("-inf"))
+                    if m.dtype == torch.bool
+                    else scores + m.to(w_dt)
+                )
+            elif T > 1:
+                q_pos = torch.arange(kv_len - T, kv_len, device=scores.device)[:, None]
+                k_pos = torch.arange(kv_len, device=scores.device)[None]
+                scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+            w = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
+            o = torch.matmul(w, v.to(w_dt)).to(hidden_states.dtype)
+            attn_weights = w.to(hidden_states.dtype)
+
+        o = o.transpose(1, 2).reshape(B, T, -1)
+        o = o * torch.sigmoid(gate.to(w_dt)).to(o.dtype)
+        return self.o_proj(o), attn_weights
+
+
+class SproutGatedDeltaNet(nn.Module):
+    """(Bilinear) Gated DeltaNet with negative eigenvalues and HF state-dict keys."""
+
+    def __init__(self, config: SproutConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.hidden_size = config.hidden_size
+        self.num_k_heads = config.linear_num_key_heads
+        self.num_v_heads = config.linear_num_value_heads
+        self.head_k_dim = config.linear_key_head_dim
+        self.head_v_dim = config.linear_value_head_dim
+        self.key_dim = self.num_k_heads * self.head_k_dim
+        self.value_dim = self.num_v_heads * self.head_v_dim
+        self.conv_dim = 2 * self.key_dim + self.value_dim
+        self.conv_kernel_size = config.linear_conv_kernel_dim
+        self.allow_neg_eigval = True
+        self.activation = "silu"
+        self.gate_act = "sigmoid"
+
+        self.q_proj = nn.Linear(self.hidden_size, self.key_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_size, self.key_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+        self.a_proj = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+        self.b_proj = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+        self.g_proj = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+        self.o_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
+        self.conv1d = nn.Conv1d(
+            self.conv_dim,
+            self.conv_dim,
+            self.conv_kernel_size,
+            groups=self.conv_dim,
+            bias=False,
+        )
+        self.A_log = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
+        self.dt_bias = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
+        self.o_norm = RMSNorm(self.head_v_dim, config.rms_norm_eps)
+        self.qk_bilinear: nn.Parameter | None = (
+            nn.Parameter(
+                torch.eye(self.head_k_dim).unsqueeze(0).expand(self.num_k_heads, -1, -1).clone()
+            )
+            if config.gdn_qk_bilinear
+            else None
+        )
+        init_gdn_decay_parameters(self.A_log, self.dt_bias)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values: SproutCache | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        del kwargs
+        B, T, _ = hidden_states.shape
+        x = hidden_states
+        w_dt = work_dtype(x.dtype)
+        if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[1] >= T:
+            x = x.masked_fill(~attention_mask[:, -T:, None].bool(), 0.0)
+
+        qkv = torch.cat((self.q_proj(x), self.k_proj(x), self.v_proj(x)), dim=-1)
+        use_cache = past_key_values is not None
+        write_cache = use_cache and not past_key_values.readonly
+        prev_conv = past_key_values.conv_states[self.layer_idx] if use_cache else None
+        prev_state = past_key_values.recurrent_states[self.layer_idx] if use_cache else None
+
+        if not use_cache and x.device.type == "cuda":
+            q, k, v = fused_qkv_conv_silu_l2norm(
+                qkv,
+                self.conv1d.weight,
+                n_heads=self.num_k_heads,
+                head_dim=self.head_k_dim,
+                n_v_heads=self.num_v_heads,
+                v_head_dim=self.head_v_dim,
+                eps=self.config.rms_norm_eps,
+            )
+            new_conv: torch.Tensor | None = None
+        else:
+            qkv_conv, new_conv = causal_depthwise_conv_stateful(
+                qkv, self.conv1d.weight, conv_state=prev_conv, update_state=write_cache
+            )
+            qkv_act = F.silu(qkv_conv.to(w_dt)).to(x.dtype)
+            q_raw, k_raw, v_raw = qkv_act.split(
+                (self.key_dim, self.key_dim, self.value_dim), dim=-1
+            )
+            q = l2norm(
+                q_raw.view(B, T, self.num_k_heads, self.head_k_dim), self.config.rms_norm_eps
+            )
+            k = l2norm(
+                k_raw.view(B, T, self.num_k_heads, self.head_k_dim), self.config.rms_norm_eps
+            )
+            v = v_raw.view(B, T, self.num_v_heads, self.head_v_dim)
+
+        if self.qk_bilinear is not None:
+            q_h = torch.matmul(
+                q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
+            ).to(q.dtype)
+        else:
+            q_h = q.transpose(1, 2)
+        k_h = k.transpose(1, 2)
+        v_h = v.transpose(1, 2)
+
+        rep = self.num_v_heads // self.num_k_heads
+        if rep > 1:
+            q_h = q_h.repeat_interleave(rep, dim=1)
+            k_h = k_h.repeat_interleave(rep, dim=1)
+
+        raw_a = self.a_proj(x)
+        raw_b = self.b_proj(x)
+        g_logits = self.g_proj(x).view(B, T, self.num_v_heads, self.head_v_dim)
+        defer_gates_to_fla = (
+            prev_state is None
+            and x.dtype != torch.float64
+            and should_use_fla_gdn(x.device, T, self.head_k_dim)
+        )
+        decay_h: torch.Tensor | None = (
+            None if defer_gates_to_fla else gdn_decay(raw_a, self.A_log, self.dt_bias).transpose(1, 2)
+        )
+        beta_h: torch.Tensor | None = (
+            None
+            if defer_gates_to_fla
+            else (2.0 * torch.sigmoid(raw_b.to(w_dt))).transpose(1, 2)
+        )
+
+        out, new_state = gdn_recurrence(
+            q_h * (self.head_k_dim**-0.5),
+            k_h,
+            v_h,
+            None,
+            beta_h,
+            decay_h=decay_h,
+            b_logits=raw_b,
+            raw_decay=raw_a,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            initial_state=prev_state,
+            output_final_state=write_cache,
+        )
+
+        if write_cache and past_key_values is not None:
+            past_key_values.conv_states[self.layer_idx] = new_conv
+            past_key_values.recurrent_states[self.layer_idx] = (
+                new_state.detach() if new_state is not None else None
+            )
+
+        mixed = self.o_norm(out) * torch.sigmoid(g_logits.to(w_dt)).to(out.dtype)
+        return self.o_proj(mixed.reshape(B, T, -1))
+
+
+class SproutDecoderLayer(nn.Module):
+    """One BAR-routed Sprout decoder layer."""
+
+    def __init__(self, config: SproutConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.layer_type = config.layer_types[layer_idx]
+        self.routing_block_size = config.routing_block_size
+        self.branch_scale = math.sqrt(2.0 / config.num_hidden_layers)
+        self.opens = (layer_idx % config.routing_block_size) == 0
+        cell = layer_idx // config.routing_block_size
+        attn_sources = (
+            None
+            if layer_idx == 0
+            else (2 if cell == 0 else (1 + cell if self.opens else 2 + cell))
+        )
+        mlp_sources = 2 if cell == 0 else 2 + cell
+        self.attn_router: BlockRouter | None = (
+            None
+            if attn_sources is None
+            else BlockRouter(
+                config.hidden_size,
+                attn_sources,
+                eps=config.rms_norm_eps,
+                default_return_weights=True,
+            )
+        )
+        self.mlp_router = BlockRouter(
+            config.hidden_size,
+            mlp_sources,
+            eps=config.rms_norm_eps,
+            default_return_weights=True,
+        )
+        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        if self.layer_type == "linear_attention":
+            self.linear_attn = SproutGatedDeltaNet(config, layer_idx)
+        else:
+            self.self_attn = SproutAttention(config, layer_idx)
+        self.mlp = SwiGLUMLP(config.hidden_size, config.intermediate_size)
+        self.attn_scale = nn.Parameter(torch.ones(()))
+        self.mlp_scale = nn.Parameter(torch.ones(()))
+
+    def attn_gain(self) -> torch.Tensor:
+        return self.branch_scale * self.attn_scale
+
+    def mlp_gain(self) -> torch.Tensor:
+        return self.branch_scale * self.mlp_scale
+
+    def forward(
+        self,
+        sources: list[torch.Tensor],
+        *,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values: SproutCache | None = None,
+        output_attentions: bool = False,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del kwargs
+        if self.attn_router is None:
+            x_a = sources[0]
+        else:
+            x_a, _ = self.attn_router(sources)
+        h_a = self.input_layernorm(x_a)
+        attn_weights: torch.Tensor | None = None
+        if self.layer_type == "linear_attention":
+            a_raw = self.linear_attn(
+                h_a, attention_mask=attention_mask, past_key_values=past_key_values
+            )
+        else:
+            a_raw, attn_weights = self.self_attn(
+                h_a,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                output_attentions=output_attentions,
+            )
+        a = self.attn_gain().to(a_raw.dtype) * a_raw
+        partial = a if self.opens else (sources[-1] + a)
+        mlp_sources = [*sources, partial] if self.opens else [*sources[:-1], partial]
+        x_m, _ = self.mlp_router(mlp_sources)
+        h_m = self.post_attention_layernorm(x_m)
+        m = self.mlp_gain().to(h_m.dtype) * self.mlp(h_m)
+        return partial + m, attn_weights
+
+
+class SproutPreTrainedModel(PreTrainedModel):
+    config_class = SproutConfig
+    base_model_prefix = "model"
+    _no_split_modules = ["SproutDecoderLayer"]
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, nn.Linear):
+            if not module.weight.is_meta:
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None and not module.bias.is_meta:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            if not module.weight.is_meta:
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, (RMSNorm, HeadRMSNorm)):
+            if module.weight is not None and not module.weight.is_meta:
+                nn.init.ones_(module.weight)
+        elif isinstance(module, BlockRouter):
+            if not module.query.is_meta:
+                nn.init.zeros_(module.query)
+            if not module.bias.is_meta:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, SproutDecoderLayer):
+            if not module.attn_scale.is_meta:
+                nn.init.ones_(module.attn_scale)
+            if not module.mlp_scale.is_meta:
+                nn.init.ones_(module.mlp_scale)
+        elif isinstance(module, SproutAttention):
+            if module.qk_bilinear is not None and not module.qk_bilinear.is_meta:
+                eye = torch.eye(
+                    module.head_dim,
+                    dtype=module.qk_bilinear.dtype,
+                    device=module.qk_bilinear.device,
+                )
+                module.qk_bilinear.copy_(eye.unsqueeze(0).expand_as(module.qk_bilinear))
+        elif isinstance(module, SproutGatedDeltaNet):
+            init_gdn_decay_parameters(module.A_log, module.dt_bias)
+            if module.qk_bilinear is not None and not module.qk_bilinear.is_meta:
+                eye = torch.eye(
+                    module.head_k_dim,
+                    dtype=module.qk_bilinear.dtype,
+                    device=module.qk_bilinear.device,
+                )
+                module.qk_bilinear.copy_(eye.unsqueeze(0).expand_as(module.qk_bilinear))
+
+
+class SproutModel(SproutPreTrainedModel):
+    """Base BAR-routed Sprout decoder model outputting hidden states."""
+
+    config_class = SproutConfig
+
+    def __init__(self, config: SproutConfig) -> None:
+        super().__init__(config)
+        self.config: SproutConfig = config
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [SproutDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
+        )
+        n_cells = (
+            config.num_hidden_layers + config.routing_block_size - 1
+        ) // config.routing_block_size
+        self.readout_router = BlockRouter(
+            config.hidden_size,
+            1 + n_cells,
+            eps=config.rms_norm_eps,
+            default_return_weights=True,
+        )
+        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.rotary_emb = None
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Embedding:
+        return self.embed_tokens
+
+    def set_input_embeddings(self, value: nn.Module) -> None:
+        self.embed_tokens = cast(nn.Embedding, value)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: SproutCache | None = None,
+        cache: SproutCache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        output_attentions: bool | None = None,
+        output_hidden_states: bool | None = None,
+        return_dict: bool | None = None,
+        **kwargs: Any,
+    ) -> BaseModelOutputWithPast:
+        del position_ids, return_dict, kwargs
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("Either input_ids or inputs_embeds must be provided")
+            x = self.embed_tokens(input_ids)
+        else:
+            x = inputs_embeds
+        _, T, _ = x.shape
+        raw_pkv: Any = cache if cache is not None else past_key_values
+        pkv: SproutCache | None
+        if raw_pkv is None:
+            pkv = SproutCache(len(self.layers)) if use_cache else None
+        elif isinstance(raw_pkv, SproutCache):
+            pkv = raw_pkv
+        else:
+            seq_len_fn = getattr(raw_pkv, "get_seq_length", None)
+            if callable(seq_len_fn) and int(cast(Any, seq_len_fn())) == 0:
+                pkv = SproutCache(len(self.layers)) if (use_cache is not False) else None
+            else:
+                raise TypeError(
+                    f"SproutModel requires past_key_values/cache to be a SproutCache, "
+                    f"got non-empty {type(raw_pkv).__name__}."
+                )
+        seen = 0 if pkv is None else pkv.get_seq_length()
+        kv_len = seen + T
+
+        attn_4d: torch.Tensor | None = None
+        if attention_mask is not None:
+            q_pos = torch.arange(seen, kv_len, device=x.device)[:, None]
+            k_pos = torch.arange(kv_len, device=x.device)[None]
+            causal = (k_pos <= q_pos)[None, None]
+            if attention_mask.ndim == 2:
+                pad = attention_mask[:, None, None, :kv_len].bool()
+                attn_4d = causal & pad
+            else:
+                attn_4d = attention_mask
+
+        rbs = self.config.routing_block_size
+        bank: list[torch.Tensor] = [x]
+        partial: torch.Tensor | None = None
+        all_hidden: tuple[torch.Tensor, ...] | None = () if output_hidden_states else None
+        all_attns: tuple[torch.Tensor | None, ...] | None = () if output_attentions else None
+
+        for i, layer in enumerate(self.layers):
+            dec = cast(SproutDecoderLayer, layer)
+            if all_hidden is not None:
+                all_hidden = (*all_hidden, x if partial is None else partial)
+            if dec.opens:
+                srcs = bank
+            else:
+                assert partial is not None
+                srcs = [*bank, partial]
+            mask_i = attention_mask if dec.layer_type == "linear_attention" else attn_4d
+            partial, aw = dec(
+                srcs,
+                attention_mask=mask_i,
+                past_key_values=pkv,
+                output_attentions=bool(output_attentions),
+            )
+            if all_attns is not None:
+                all_attns = (*all_attns, aw)
+            if (i + 1) % rbs == 0 or i + 1 == len(self.layers):
+                assert partial is not None
+                bank.append(partial)
+                partial = None
+
+        top, _ = self.readout_router(bank)
+        hidden = self.norm(top)
+        if all_hidden is not None:
+            all_hidden = (*all_hidden, hidden)
+        if pkv is not None and not pkv.readonly:
+            pkv._seen = kv_len
+            pkv.has_previous_state = True
+        return BaseModelOutputWithPast(
+            last_hidden_state=hidden,
+            cache=cast(Any, pkv if use_cache else None),
+            hidden_states=all_hidden,
+            attentions=cast(Any, all_attns),
+        )
+
+
+class SproutForCausalLM(SproutPreTrainedModel, GenerationMixin):
+    """Causal LM head over :class:`SproutModel`."""
+
+    config_class = SproutConfig
+    _tied_weights_keys: dict[str, str] = {}
+
+    def __init__(self, config: SproutConfig) -> None:
+        super().__init__(config)
+        self.config: SproutConfig = config
+        self.model = SproutModel(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Embedding:
+        return self.model.embed_tokens
+
+    def set_input_embeddings(self, value: nn.Module) -> None:
+        self.model.embed_tokens = cast(nn.Embedding, value)
+
+    def get_output_embeddings(self) -> nn.Linear:
+        return self.lm_head
+
+    def set_output_embeddings(self, new_embeddings: nn.Module) -> None:
+        self.lm_head = cast(nn.Linear, new_embeddings)
+
+    def _prepare_cache_for_generation(  # type: ignore[override]
+        self,
+        generation_config: Any,
+        model_kwargs: dict[str, Any],
+        generation_mode: Any,
+        batch_size: int,
+        max_cache_length: int,
+    ) -> None:
+        del generation_mode, batch_size, max_cache_length
+        user_cache = model_kwargs.get("cache")
+        if user_cache is None:
+            user_cache = model_kwargs.get("past_key_values")
+        if user_cache is not None:
+            if isinstance(user_cache, SproutCache):
+                return
+            seq_len_fn = getattr(user_cache, "get_seq_length", None)
+            if callable(seq_len_fn) and int(cast(Any, seq_len_fn())) == 0:
+                model_kwargs["cache"] = SproutCache(self.config.num_hidden_layers)
+                model_kwargs.pop("past_key_values", None)
+                return
+            raise TypeError(
+                f"SproutForCausalLM requires a SproutCache for generation, "
+                f"got non-empty {type(user_cache).__name__}."
+            )
+        if getattr(generation_config, "use_cache", True) is False:
+            return
+        model_kwargs["cache"] = SproutCache(self.config.num_hidden_layers)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: SproutCache | None = None,
+        cache: SproutCache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        output_attentions: bool | None = None,
+        output_hidden_states: bool | None = None,
+        return_dict: bool | None = None,
+        **kwargs: Any,
+    ) -> CausalLMOutputWithPast:
+        out = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=True,
+            **kwargs,
+        )
+        assert out.last_hidden_state is not None
+        logits = self.lm_head(out.last_hidden_state)
+        loss: torch.Tensor | None = None
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].contiguous().float()
+            shift_labels = labels[:, 1:].contiguous().to(shift_logits.device)
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.shape[-1]),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+        return CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            cache=out.cache,
+            hidden_states=out.hidden_states,
+            attentions=out.attentions,
+        )
+
+
+# --- Checkpoint conversion, Hub loading, tokenizer, and opt-in Auto registration -----------------
+
+
+def is_sprout_repo(model_id: str | Path, revision: str | None = None) -> bool:
+    """True when ``model_id`` names a known Sprout Hub variant."""
+    del revision
+    return str(model_id) in SPROUT_VARIANTS
+
+
+def load_sprout_config(
+    model_id: str, revision: str | None = None, **kwargs: Any
+) -> SproutConfig:
+    """Build a :class:`SproutConfig` for a registered ``SPROUT_VARIANTS`` entry."""
+    del revision
+    spec = SPROUT_VARIANTS[str(model_id)]
+    clean = {k: v for k, v in kwargs.items() if k not in ("trust_remote_code", "revision")}
+    return SproutConfig(
+        qk_silu=bool(spec["qk_silu"]),
+        qk_bilinear=bool(spec["qk_bilinear"]),
+        gdn_qk_bilinear=bool(spec["gdn_qk_bilinear"]),
+        **clean,
+    )
+
+
+def convert_state_dict(
+    raw_state: dict[str, torch.Tensor], cfg: SproutConfig
+) -> dict[str, torch.Tensor]:
+    """Convert a native training ``.pt`` state dict into ``SproutForCausalLM`` tensor names.
+
+    If ``raw_state`` already uses ``SproutForCausalLM`` keys (``model.embed_tokens.weight``),
+    returns a shallow copy unchanged.
+    """
+    if "model.embed_tokens.weight" in raw_state:
+        return dict(raw_state)
+
+    sd: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": raw_state["embed_tokens.weight"],
+        "lm_head.weight": raw_state["lm_head.weight"],
+        "model.norm.weight": raw_state["final_norm.weight"],
+        "model.readout_router.query": raw_state["readout_router.query"],
+        "model.readout_router.bias": raw_state["readout_router.bias"],
+    }
+    attn_gate_idx = 0
+    for l in range(cfg.num_hidden_layers):
+        src = f"blocks.{l}."
+        dst = f"model.layers.{l}."
+        sd[dst + "input_layernorm.weight"] = raw_state[src + "attn_norm.weight"]
+        sd[dst + "post_attention_layernorm.weight"] = raw_state[src + "mlp_norm.weight"]
+        sd[dst + "attn_scale"] = raw_state[src + "attn_scale"]
+        sd[dst + "mlp_scale"] = raw_state[src + "mlp_scale"]
+        if l > 0:
+            sd[dst + "attn_router.query"] = raw_state[src + "attn_router.query"]
+            sd[dst + "attn_router.bias"] = raw_state[src + "attn_router.bias"]
+        sd[dst + "mlp_router.query"] = raw_state[src + "mlp_router.query"]
+        sd[dst + "mlp_router.bias"] = raw_state[src + "mlp_router.bias"]
+        for p in ("gate_proj", "up_proj", "down_proj"):
+            sd[dst + f"mlp.{p}.weight"] = raw_state[src + f"mlp.{p}.weight"]
+        if cfg.layer_types[l] == "linear_attention":
+            for p in ("q_proj", "k_proj", "v_proj", "a_proj", "b_proj", "g_proj", "o_proj"):
+                sd[dst + f"linear_attn.{p}.weight"] = raw_state[src + f"attn.{p}.weight"]
+            sd[dst + "linear_attn.A_log"] = raw_state[src + "attn.A_log"]
+            sd[dst + "linear_attn.dt_bias"] = raw_state[src + "attn.dt_bias"]
+            sd[dst + "linear_attn.o_norm.weight"] = raw_state[src + "attn.output_norm"]
+            sd[dst + "linear_attn.conv1d.weight"] = torch.cat(
+                (
+                    raw_state[src + "attn.q_conv.weight"],
+                    raw_state[src + "attn.k_conv.weight"],
+                    raw_state[src + "attn.v_conv.weight"],
+                ),
+                dim=0,
+            )
+            if cfg.gdn_qk_bilinear:
+                key_3d = src + "attn.qk_bilinear"
+                if key_3d in raw_state:
+                    sd[dst + "linear_attn.qk_bilinear"] = raw_state[key_3d]
+                else:
+                    sd[dst + "linear_attn.qk_bilinear"] = torch.stack(
+                        [
+                            raw_state[src + f"attn.qk_bilinear.{h}"]
+                            for h in range(cfg.linear_num_key_heads)
+                        ],
+                        dim=0,
+                    )
+        else:
+            for p in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                sd[dst + f"self_attn.{p}.weight"] = raw_state[src + f"attn.{p}.weight"]
+            sd[dst + "self_attn.attn_gate.weight"] = raw_state[
+                f"attention_gates.{attn_gate_idx}.weight"
+            ]
+            attn_gate_idx += 1
+            sd[dst + "self_attn.q_norm.weight"] = raw_state[src + "attn.q_norm.weight"]
+            if cfg.qk_bilinear:
+                key_3d = src + "attn.qk_bilinear"
+                if key_3d in raw_state:
+                    sd[dst + "self_attn.qk_bilinear"] = raw_state[key_3d]
+                else:
+                    sd[dst + "self_attn.qk_bilinear"] = torch.stack(
+                        [
+                            raw_state[src + f"attn.qk_bilinear.{h}"]
+                            for h in range(cfg.num_attention_heads)
+                        ],
+                        dim=0,
+                    )
+    return sd
+
+
+def download_checkpoint(model_id: str, revision: str | None = None) -> Path:
+    """Download (or return cached) native PyTorch ``.pt`` snapshot for a Sprout Hub variant."""
+    spec = SPROUT_VARIANTS[str(model_id)]
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(str(spec["repo"]), str(spec["filename"]), revision=revision))
+
+
+def _resolve_checkpoint_path(model_id_or_path: str | Path, revision: str | None) -> Path:
+    path = Path(model_id_or_path)
+    if path.exists():
+        return path
+    return download_checkpoint(str(model_id_or_path), revision=revision)
+
+
+def _load_raw_state(path: Path) -> dict[str, torch.Tensor]:
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        return dict(load_file(str(path), device="cpu"))
+    payload = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
+    if isinstance(payload, dict) and "state" in payload:
+        return cast(dict[str, torch.Tensor], payload["state"])
+    return cast(dict[str, torch.Tensor], payload)
+
+
+@functools.cache
+def state_dict(model_id: str, revision: str | None = None) -> dict[str, torch.Tensor]:
+    """Converted ``SproutForCausalLM`` state dict from the Hub ``.pt`` snapshot (mmapped)."""
+    cfg = load_sprout_config(model_id, revision=revision)
+    path = download_checkpoint(model_id, revision=revision)
+    raw_state = _load_raw_state(path)
+    return convert_state_dict(raw_state, cfg)
+
+
+def load_sprout_checkpoint(
+    model_id_or_path: str | Path,
+    *,
+    config: SproutConfig | None = None,
+    dtype: torch.dtype | str | None = None,
+    revision: str | None = None,
+    attn_implementation: str | None = None,
+    device: torch.device | str | None = None,
+) -> SproutForCausalLM:
+    """Load a :class:`SproutForCausalLM` from a Hub variant ID or local ``.pt`` / ``.safetensors`` file."""
+    if config is None:
+        if is_sprout_repo(model_id_or_path, revision):
+            cfg = load_sprout_config(str(model_id_or_path), revision=revision)
+        else:
+            cfg = SproutConfig()
+    else:
+        cfg = config
+
+    if attn_implementation is not None:
+        cfg._attn_implementation = attn_implementation
+
+    resolved_dtype: torch.dtype | None
+    if dtype == "auto":
+        dt_cfg = getattr(cfg, "dtype", None)
+        resolved_dtype = (
+            getattr(torch, dt_cfg) if isinstance(dt_cfg, str) else (dt_cfg or torch.bfloat16)
+        )
+    elif isinstance(dtype, str):
+        resolved_dtype = getattr(torch, dtype)
+    else:
+        resolved_dtype = dtype
+
+    path = _resolve_checkpoint_path(model_id_or_path, revision)
+    raw_state = _load_raw_state(path)
+    sd = convert_state_dict(raw_state, cfg)
+
+    with torch.device("meta"):
+        lm = SproutForCausalLM(cfg)
+    keep = set(lm.state_dict())
+    load_sd = {
+        k: (v.to(resolved_dtype) if resolved_dtype is not None else v).clone()
+        for k, v in sd.items()
+        if k in keep
+    }
+    missing, unexpected = lm.load_state_dict(load_sd, strict=False, assign=True)
+    if missing or unexpected:
+        raise RuntimeError(f"Sprout state_dict mismatch: missing={missing}, unexpected={unexpected}")
+    if device is not None:
+        lm = cast(SproutForCausalLM, nn.Module.to(lm, device=torch.device(device)))
+    return lm
+
+
+_AUTO_REGISTERED = False
+_ORIG_AUTO_CONFIG: Any = None
+_ORIG_AUTO_LM: Any = None
+_ORIG_AUTO_TOK: Any = None
+
+
+@functools.cache
+def build_tokenizer(model_id: str | None = None) -> Any:
+    """Build the pinned GPT-NeoX tokenizer with Sprout's ChatML special tokens and template."""
+    del model_id
+    loader = _ORIG_AUTO_TOK
+    if loader is not None:
+        tok = loader(AutoTokenizer, CANONICAL_TOKENIZER, revision=CANONICAL_TOKENIZER_REVISION)
+    else:
+        tok = AutoTokenizer.from_pretrained(
+            CANONICAL_TOKENIZER, revision=CANONICAL_TOKENIZER_REVISION
+        )
+    tok.add_special_tokens({"additional_special_tokens": [CHATML_START, CHATML_END]})
+    tok.chat_template = CHAT_TEMPLATE
+    return tok
+
+
+load_tokenizer = build_tokenizer
+
+
+def register_auto() -> None:
+    """Explicitly register ``SproutConfig``, ``SproutModel``, and ``SproutForCausalLM`` with ``transformers``.
+
+    Idempotent. Never invoked automatically at import time.
+    """
+    global _AUTO_REGISTERED, _ORIG_AUTO_CONFIG, _ORIG_AUTO_LM, _ORIG_AUTO_TOK
+    if _AUTO_REGISTERED:
+        return
+
+    AutoConfig.register("sprout", SproutConfig, exist_ok=True)
+    AutoModel.register(SproutConfig, SproutModel, exist_ok=True)
+    AutoModelForCausalLM.register(SproutConfig, SproutForCausalLM, exist_ok=True)
+
+    _ORIG_AUTO_CONFIG = AutoConfig.from_pretrained.__func__
+    _ORIG_AUTO_LM = AutoModelForCausalLM.from_pretrained.__func__
+    _ORIG_AUTO_TOK = AutoTokenizer.from_pretrained.__func__
+
+    @classmethod
+    def _auto_config(cls: Any, pretrained_model_name_or_path: Any, *args: Any, **kwargs: Any) -> Any:
+        rev = kwargs.get("revision")
+        if is_sprout_repo(pretrained_model_name_or_path, rev):
+            return load_sprout_config(str(pretrained_model_name_or_path), revision=rev)
+        return _ORIG_AUTO_CONFIG(cls, pretrained_model_name_or_path, *args, **kwargs)
+
+    @classmethod
+    def _auto_lm(cls: Any, pretrained_model_name_or_path: Any, *args: Any, **kwargs: Any) -> Any:
+        rev = kwargs.get("revision")
+        if is_sprout_repo(pretrained_model_name_or_path, rev):
+            dt = kwargs.get("dtype") or kwargs.get("torch_dtype")
+            return load_sprout_checkpoint(
+                str(pretrained_model_name_or_path),
+                config=kwargs.get("config"),
+                dtype=dt,
+                revision=rev,
+                attn_implementation=kwargs.get("attn_implementation"),
+            )
+        return _ORIG_AUTO_LM(cls, pretrained_model_name_or_path, *args, **kwargs)
+
+    @classmethod
+    def _auto_tok(cls: Any, pretrained_model_name_or_path: Any, *args: Any, **kwargs: Any) -> Any:
+        rev = kwargs.get("revision")
+        if is_sprout_repo(pretrained_model_name_or_path, rev):
+            return build_tokenizer(str(pretrained_model_name_or_path))
+        return _ORIG_AUTO_TOK(cls, pretrained_model_name_or_path, *args, **kwargs)
+
+    AutoConfig.from_pretrained = _auto_config  # type: ignore[method-assign]
+    AutoModelForCausalLM.from_pretrained = _auto_lm  # type: ignore[method-assign]
+    AutoTokenizer.from_pretrained = _auto_tok  # type: ignore[method-assign]
+    _AUTO_REGISTERED = True

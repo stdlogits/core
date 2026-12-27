@@ -1,0 +1,870 @@
+"""Pure-weight unit direction extractors (on ``relp.BlockSpec``) and static readout kernels.
+
+Zero HF/catalog dependency: every weight extractor operates directly on pure-tensor
+:class:`relp.BlockSpec` specifications (dense/MoE MLP, softmax/GQA/gated/bTGA attention,
+and Gated DeltaNet / bGDN), and every static readout kernel operates on plain PyTorch tensors.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from relp._device import f64_device
+from relp.spec import AttentionSpec, BlockSpec, DenseMLPSpec, NormSpec
+
+from rslens.metric import cov_norm
+
+_MIN_VARIANCE: float = 1e-30
+_VOCAB_CHUNK: int = 8192
+_READ_CHUNK_BYTES: int = 256 * (1 << 20)
+
+
+def _default_read_chunk(vocab: int, chunk: int | None, *, factor_bytes: int = 8, cap: int = 2048) -> int:
+    """Scale readout chunk size inversely with ``vocab`` to bound peak logit temp at ~256 MiB."""
+    if chunk is not None:
+        return max(1, int(chunk))
+    if vocab <= 0:
+        return cap
+    return max(1, min(cap, _READ_CHUNK_BYTES // max(1, vocab * factor_bytes)))
+
+
+@dataclass(frozen=True, eq=False)
+class MLPReadDirections:
+    """Read directions of a layer's MLP neurons (with ``n2`` gain and centring applied).
+
+    - ``gate``: ``[d_ff, d]`` raw gate (or input) read rows.
+    - ``up``: ``[d_ff, d]`` raw up read rows for gated MLPs, or ``None`` for ungated MLPs.
+    - ``pos``: ``[d_ff, d]`` normalized ``+`` pole read directions (``a_hat + b_hat`` or ``a_hat``).
+    - ``neg``: ``[d_ff, d]`` normalized ``-`` pole read directions (``a_hat - b_hat``) for gated MLPs, else ``None``.
+    - ``poles``: ``[2 * d_ff, d]`` (``+`` poles then ``-`` poles, respecting negative ``lobe`` when provided)
+      for gated MLPs, or ``[d_ff, d]`` (``pos``) for ungated MLPs.
+    """
+
+    gate: torch.Tensor
+    up: torch.Tensor | None
+    pos: torch.Tensor
+    neg: torch.Tensor | None
+    poles: torch.Tensor
+
+
+@dataclass(frozen=True, eq=False)
+class EmbeddingStats:
+    """Centered token embedding mean and covariance ``Sigma_E`` over a token mask for ``footprint_z``."""
+
+    weight: torch.Tensor
+    scale: float
+    keep: torch.Tensor
+    mean: torch.Tensor
+    cov: torch.Tensor
+    n_kept: int
+
+    @classmethod
+    def build(
+        cls,
+        embeddings: torch.Tensor,
+        *,
+        keep: torch.Tensor | None = None,
+        scale: float = 1.0,
+        chunk: int = _VOCAB_CHUNK,
+    ) -> EmbeddingStats:
+        """Compute exact mean and covariance of ``scale * embeddings[keep]`` in two chunked passes."""
+        dev = embeddings.device
+        V, d = int(embeddings.shape[0]), int(embeddings.shape[1])
+        if keep is None:
+            mask = torch.ones(V, device=dev, dtype=torch.bool)
+            kept_idx: torch.Tensor | None = None
+            n_kept = V
+        else:
+            mask = keep.detach().to(device=dev, dtype=torch.bool).reshape(-1)
+            if int(mask.numel()) != V:
+                raise ValueError(f"keep mask length {int(mask.numel())} != vocab size {V}")
+            kept_idx = mask.nonzero(as_tuple=False).squeeze(1)
+            n_kept = int(kept_idx.numel())
+        if n_kept < 2:
+            raise ValueError(f"token mask must keep at least 2 tokens, got {n_kept}")
+
+        calc_dt = torch.float64 if (embeddings.dtype == torch.float64 and dev.type != "mps") else torch.float32
+        sc = float(scale)
+        step = max(1, int(chunk))
+        total = torch.zeros(d, dtype=calc_dt, device=dev)
+        for s in range(0, n_kept, step):
+            e = min(n_kept, s + step)
+            rows = (
+                embeddings[s:e].detach().to(calc_dt)
+                if kept_idx is None
+                else embeddings.index_select(0, kept_idx[s:e]).detach().to(calc_dt)
+            )
+            total.add_(rows.sum(dim=0))
+        mean = total * (sc / float(n_kept))
+
+        cov = torch.zeros(d, d, dtype=calc_dt, device=dev)
+        for s in range(0, n_kept, step):
+            e = min(n_kept, s + step)
+            rows = (
+                embeddings[s:e].detach().to(calc_dt)
+                if kept_idx is None
+                else embeddings.index_select(0, kept_idx[s:e]).detach().to(calc_dt)
+            )
+            centred = rows * sc - mean
+            cov.add_(centred.T @ centred)
+        cov.div_(float(n_kept))
+        return cls(weight=embeddings, scale=sc, keep=mask, mean=mean, cov=cov, n_kept=n_kept)
+
+
+def _norm_centred(norm: NormSpec | None) -> bool:
+    return bool(norm is not None and norm.centred)
+
+
+def _apply_write_modifiers(
+    W: torch.Tensor,
+    post: NormSpec | None,
+    *,
+    gain: float = 1.0,
+    scalar: torch.Tensor | float | None = None,
+    centred: bool = False,
+) -> torch.Tensor:
+    """Apply centring, post-norm weight, branch gain, and layer scalar to write columns ``[d, n]``."""
+    out = W
+    if centred:
+        out = out - out.mean(dim=0, keepdim=True)
+    if post is not None and post.weight is not None:
+        out = post.weight.detach().to(device=out.device, dtype=out.dtype)[:, None] * out
+    if gain != 1.0:
+        out = out * float(gain)
+    if scalar is not None:
+        sc = (
+            scalar.detach().to(device=out.device, dtype=out.dtype).reshape(())
+            if isinstance(scalar, torch.Tensor)
+            else float(scalar)
+        )
+        out = out * sc
+    return out
+
+
+def _apply_read_modifiers(W: torch.Tensor, pre: NormSpec | None) -> torch.Tensor:
+    """Apply input norm gain and LayerNorm centring to read rows ``[n, d]``."""
+    out = W
+    if pre is not None and pre.weight is not None:
+        out = out * pre.weight.detach().to(device=out.device, dtype=out.dtype)[None, :]
+    if _norm_centred(pre):
+        out = out - out.mean(dim=-1, keepdim=True)
+    return out
+
+
+def _split_attn_qkv(attn: AttentionSpec, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Return ``(Wq, Wk, Wv, Wgate)`` as ``[rows, d]`` tensors in ``dtype``."""
+    Hq, Hk, hd = attn.n_heads, attn.n_kv_heads, attn.head_dim
+    if attn.wqkv is not None:
+        wqkv = attn.wqkv.detach().to(dtype)
+        d = int(wqkv.shape[1])
+        if attn.wqkv_layout == "chunked":
+            wq, wk, wv = wqkv.chunk(3, dim=0)
+        else:
+            qkv3 = wqkv.view(Hk, 3, hd, d)
+            wq = qkv3[:, 0].reshape(Hk * hd, d)
+            wk = qkv3[:, 1].reshape(Hk * hd, d)
+            wv = qkv3[:, 2].reshape(Hk * hd, d)
+        w_gate = None if attn.w_gate is None else attn.w_gate.detach().to(dtype)
+        return wq, wk, wv, w_gate
+
+    if attn.wq is None or attn.wk is None:
+        raise ValueError("AttentionSpec must provide either wqkv or both wq and wk")
+    wq_raw = attn.wq.detach().to(dtype)
+    d = int(wq_raw.shape[1])
+    if attn.gate_in_q:
+        qg = wq_raw.view(Hq, 2 * hd, d)
+        wq = qg[:, :hd].reshape(Hq * hd, d)
+        w_gate: torch.Tensor | None = qg[:, hd:].reshape(Hq * hd, d)
+    else:
+        wq = wq_raw
+        w_gate = None if attn.w_gate is None else attn.w_gate.detach().to(dtype)
+    wk = attn.wk.detach().to(dtype)
+    wv = wk if attn.wv is None else attn.wv.detach().to(dtype)
+    return wq, wk, wv, w_gate
+
+
+# ---------------------------------------------------------------------------
+# Pure-weight BlockSpec unit extractors
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def mlp_write_directions(block: BlockSpec, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """``[d, d_ff]`` MLP neuron write directions as seen by the residual stream.
+
+    For sparse :class:`MoESpec`, experts are laid out side by side (``e * I + i``), followed by
+    the optional shared expert.
+    """
+    mlp = block.mlp
+    if mlp is None:
+        raise ValueError(f"Block {block.layer_idx} has no MLP")
+    if isinstance(mlp, DenseMLPSpec):
+        write = mlp.wd.detach().to(dtype)
+    else:
+        # MoESpec down_proj: [E, d, I] -> [d, E * I]
+        dn = mlp.down_proj.detach().to(dtype)
+        write = dn.transpose(0, 1).reshape(int(dn.shape[1]), -1)
+        if mlp.shared_expert is not None:
+            write = torch.cat((write, mlp.shared_expert.wd.detach().to(dtype)), dim=1)
+    centred = _norm_centred(block.n2) or _norm_centred(block.post2)
+    return _apply_write_modifiers(write, block.post2, gain=block.mlp_gain, scalar=block.scalar, centred=centred)
+
+
+@torch.no_grad()
+def mlp_read_directions(
+    block: BlockSpec,
+    *,
+    metric: torch.Tensor | None = None,
+    lobe: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> MLPReadDirections:
+    """MLP neuron read directions (``+``/``-`` poles for gated MLPs, single pole for ungated).
+
+    When ``metric`` ``[d, d]`` is provided, gate and up rows are normalized in the SPD metric
+    ``sqrt(c S c^T)``; otherwise Euclidean unit length is used. When ``lobe`` ``[2 * d_ff]``
+    is provided for a gated MLP, negative-lobe poles follow ``[-b_hat, +b_hat]``.
+    """
+    mlp = block.mlp
+    if mlp is None:
+        raise ValueError(f"Block {block.layer_idx} has no MLP")
+    if isinstance(mlp, DenseMLPSpec):
+        gate = mlp.wg.detach().to(dtype)
+        up = None if mlp.wu is None else mlp.wu.detach().to(dtype)
+    else:
+        gu = mlp.gate_up_proj.detach().to(dtype)
+        E, two_i, d = int(gu.shape[0]), int(gu.shape[1]), int(gu.shape[2])
+        I = two_i // 2
+        gate = gu[:, :I, :].reshape(E * I, d)
+        up = gu[:, I:, :].reshape(E * I, d)
+        if mlp.shared_expert is not None:
+            gate = torch.cat((gate, mlp.shared_expert.wg.detach().to(dtype)), dim=0)
+            if mlp.shared_expert.wu is not None:
+                up = torch.cat((up, mlp.shared_expert.wu.detach().to(dtype)), dim=0)
+            else:
+                up = torch.cat((up, torch.zeros_like(mlp.shared_expert.wg, dtype=dtype)), dim=0)
+
+    gate = _apply_read_modifiers(gate, block.n2)
+    if up is not None:
+        up = _apply_read_modifiers(up, block.n2)
+
+    def _norm_rows(rows: torch.Tensor) -> torch.Tensor:
+        if metric is not None:
+            denom = cov_norm(rows, metric).clamp_min(1e-30)
+        else:
+            denom = rows.norm(dim=-1, keepdim=True).clamp_min(1e-30)
+        return rows / denom
+
+    a = _norm_rows(gate)
+    if up is None:
+        return MLPReadDirections(gate=gate, up=None, pos=a, neg=None, poles=a)
+    b = _norm_rows(up)
+    pos = a + b
+    neg = a - b
+    poles = torch.cat((pos, neg), dim=0)
+    if lobe is not None:
+        lobe_t = lobe.detach().to(device=a.device)
+        poles = torch.where(lobe_t[:, None] < 0, torch.cat((-b, b), dim=0), poles)
+    return MLPReadDirections(gate=gate, up=up, pos=pos, neg=neg, poles=poles)
+
+
+@torch.no_grad()
+def ov_write_directions(block: BlockSpec, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """``[d, n_ov]`` OV channel write directions at ``mid`` (softmax attention or Gated DeltaNet)."""
+    mixer = block.mixer
+    if mixer is None:
+        raise ValueError(f"Block {block.layer_idx} has no mixer")
+    if isinstance(mixer, AttentionSpec):
+        wo = mixer.wo.detach().to(dtype)
+    else:
+        wo = mixer.w_out.detach().to(dtype)
+    centred = _norm_centred(block.n1) or _norm_centred(block.post1)
+    return _apply_write_modifiers(wo, block.post1, gain=block.attn_gain, scalar=None, centred=centred)
+
+
+@torch.no_grad()
+def ov_value_read_directions(block: BlockSpec, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """``[n_ov, d]`` OV value read rows at ``in`` (GQA-expanded; DeltaNet scaled by summed conv taps)."""
+    mixer = block.mixer
+    if mixer is None:
+        raise ValueError(f"Block {block.layer_idx} has no mixer")
+    if isinstance(mixer, AttentionSpec):
+        _, _, wv, _ = _split_attn_qkv(mixer, dtype)
+        d = int(wv.shape[1])
+        wv_h = wv.view(mixer.n_kv_heads, mixer.head_dim, d)
+        if mixer.group_size > 1:
+            wv_h = wv_h.repeat_interleave(mixer.group_size, dim=0)
+        val = wv_h.reshape(mixer.n_heads * mixer.head_dim, d)
+    else:
+        kd_tot = mixer.key_dim
+        vd_tot = mixer.value_dim
+        v_raw = mixer.w_qkv.detach()[2 * kd_tot : 2 * kd_tot + vd_tot].to(dtype)
+        taps = mixer.conv_w.detach()[2 * kd_tot : 2 * kd_tot + vd_tot].to(dtype).sum(dim=-1)
+        val = v_raw * taps[:, None]
+    return _apply_read_modifiers(val, block.n1)
+
+
+@torch.no_grad()
+def ov_gate_read_directions(block: BlockSpec, *, dtype: torch.dtype = torch.float32) -> torch.Tensor | None:
+    """``[n_ov, d]`` OV output-gate read rows at ``in``, or ``None`` for ungated attention."""
+    mixer = block.mixer
+    if mixer is None:
+        raise ValueError(f"Block {block.layer_idx} has no mixer")
+    if isinstance(mixer, AttentionSpec):
+        _, _, _, w_gate = _split_attn_qkv(mixer, dtype)
+        if w_gate is None:
+            return None
+        return _apply_read_modifiers(w_gate, block.n1)
+    return _apply_read_modifiers(mixer.w_z.detach().to(dtype), block.n1)
+
+
+@torch.no_grad()
+def qk_key_read_directions(block: BlockSpec, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """``[n_kv_heads * kd, d]`` key read rows at ``in`` (DeltaNet scaled by summed conv taps)."""
+    mixer = block.mixer
+    if mixer is None:
+        raise ValueError(f"Block {block.layer_idx} has no mixer")
+    if isinstance(mixer, AttentionSpec):
+        _, wk, _, _ = _split_attn_qkv(mixer, dtype)
+        return _apply_read_modifiers(wk, block.n1)
+    kd_tot = mixer.key_dim
+    k_raw = mixer.w_qkv.detach()[kd_tot : 2 * kd_tot].to(dtype)
+    taps = mixer.conv_w.detach()[kd_tot : 2 * kd_tot].to(dtype).sum(dim=-1)
+    return _apply_read_modifiers(k_raw * taps[:, None], block.n1)
+
+
+@torch.no_grad()
+def qk_query_read_directions(
+    block: BlockSpec,
+    *,
+    apply_bilinear: bool = False,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """``[n_q_heads * kd, d]`` query read rows at ``in`` (DeltaNet scaled by summed conv taps).
+
+    When ``apply_bilinear=True`` and ``mixer.B`` is present, right-multiplies per-head queries
+    by ``B_h`` (equivalently ``W_q_routed[h] = B_h^T @ W_q[h]``).
+    """
+    mixer = block.mixer
+    if mixer is None:
+        raise ValueError(f"Block {block.layer_idx} has no mixer")
+    if isinstance(mixer, AttentionSpec):
+        wq, _, _, _ = _split_attn_qkv(mixer, dtype)
+        if apply_bilinear and mixer.B is not None:
+            d = int(wq.shape[1])
+            wq_h = wq.view(mixer.n_heads, mixer.head_dim, d)
+            B_h = mixer.B.detach().to(device=wq.device, dtype=dtype)
+            wq = torch.einsum("hke,hkd->hed", B_h, wq_h).reshape(mixer.n_heads * mixer.head_dim, d)
+        return _apply_read_modifiers(wq, block.n1)
+    kd_tot = mixer.key_dim
+    q_raw = mixer.w_qkv.detach()[:kd_tot].to(dtype)
+    taps = mixer.conv_w.detach()[:kd_tot].to(dtype).sum(dim=-1)
+    wq = q_raw * taps[:, None]
+    if apply_bilinear and mixer.B is not None:
+        d = int(wq.shape[1])
+        wq_h = wq.view(mixer.num_k_heads, mixer.head_k_dim, d)
+        B_h = mixer.B.detach().to(device=wq.device, dtype=dtype)
+        wq = torch.einsum("hke,hkd->hed", B_h, wq_h).reshape(kd_tot, d)
+    return _apply_read_modifiers(wq, block.n1)
+
+
+@torch.no_grad()
+def head_ov_matrices(block: BlockSpec, *, dtype: torch.dtype = torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(W_V, W_O)`` per head with shapes ``([H, hd, d], [H, d, hd])``."""
+    mixer = block.mixer
+    if mixer is None:
+        raise ValueError(f"Block {block.layer_idx} has no mixer")
+    wv = ov_value_read_directions(block, dtype=dtype)
+    wo = ov_write_directions(block, dtype=dtype)
+    if isinstance(mixer, AttentionSpec):
+        H, hd = mixer.n_heads, mixer.head_dim
+    else:
+        H, hd = mixer.num_v_heads, mixer.head_v_dim
+    d = int(wo.shape[0])
+    W_V = wv.view(H, hd, d).contiguous()
+    W_O = wo.view(d, H, hd).permute(1, 0, 2).contiguous()
+    return W_V, W_O
+
+
+@torch.no_grad()
+def head_write_subspaces(block: BlockSpec, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """``[H, d, hd]`` write subspace matrix ``W_O^h`` for each head of ``block``."""
+    return head_ov_matrices(block, dtype=dtype)[1]
+
+
+# ---------------------------------------------------------------------------
+# Pure-tensor static readout kernels
+# ---------------------------------------------------------------------------
+
+def rms_norm_columns(
+    t: torch.Tensor,
+    gamma: torch.Tensor | None = None,
+    *,
+    eps: float = 1e-6,
+    centre: bool = False,
+) -> torch.Tensor:
+    """Apply final RMSNorm (or LayerNorm when ``centre=True``) to each column of ``t`` ``[d, n]``."""
+    x = t - t.mean(dim=0, keepdim=True) if centre else t
+    out = x * torch.rsqrt(x.pow(2).mean(dim=0, keepdim=True) + eps)
+    if gamma is not None:
+        out = out * gamma.to(device=out.device, dtype=out.dtype)[:, None]
+    return out
+
+
+def _transport_cols(vectors: torch.Tensor, jacobian: torch.Tensor | None) -> torch.Tensor:
+    calc_dt = torch.float64 if (vectors.dtype == torch.float64 and vectors.device.type != "mps") else torch.float32
+    v = vectors.to(calc_dt)
+    if jacobian is None:
+        return v
+    return jacobian.to(device=v.device, dtype=calc_dt) @ v
+
+
+@torch.no_grad()
+def _linear_stats(
+    t: torch.Tensor,
+    mat: torch.Tensor,
+    *,
+    vchunk: int = 16384,
+    floor: float = 1e-8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row mean and std of ``mat @ t`` (``[V, d] @ [d, n]``) via the ``[d, d]`` centred Gram of ``t``."""
+    dev = mat.device
+    calc_dt = torch.float64 if (mat.dtype == torch.float64 and t.dtype == torch.float64 and dev.type != "mps") else torch.float32
+    tf = t.to(device=dev, dtype=calc_dt)
+    live = torch.isfinite(tf).all(dim=0) & (tf.norm(dim=0) > 0)
+    V, d = int(mat.shape[0]), int(mat.shape[1])
+    if not bool(live.any().item()):
+        return torch.zeros(V, device=dev, dtype=calc_dt), torch.ones(V, device=dev, dtype=calc_dt)
+    if not bool(live.all().item()):
+        tf = tf[:, live]
+    n = int(tf.shape[1])
+    t_mean = tf.mean(dim=1)
+    G = torch.zeros(d, d, device=dev, dtype=calc_dt)
+    for s in range(0, n, 16384):
+        tc = tf[:, s : s + 16384] - t_mean[:, None]
+        G.addmm_(tc, tc.T)
+    G.div_(float(n))
+    mean = torch.empty(V, device=dev, dtype=calc_dt)
+    var = torch.empty(V, device=dev, dtype=calc_dt)
+    step = max(1, int(vchunk))
+    for s in range(0, V, step):
+        u = mat[s : s + step].detach().to(calc_dt)
+        mean[s : s + step] = u @ t_mean
+        var[s : s + step] = ((u @ G) * u).sum(dim=-1)
+    return mean, var.clamp_min(floor).sqrt()
+
+
+@torch.no_grad()
+def layer_logit_stats(
+    vectors: torch.Tensor,
+    unembed: torch.Tensor,
+    gamma: torch.Tensor | None = None,
+    jacobian: torch.Tensor | None = None,
+    *,
+    centre: bool = False,
+    vchunk: int = 16384,
+    floor: float = 1e-8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token mean and std of lens logits across a layer's columns ``[d, n]``."""
+    t = rms_norm_columns(_transport_cols(vectors, jacobian), gamma, centre=centre)
+    return _linear_stats(t, unembed, vchunk=vchunk, floor=floor)
+
+
+@torch.no_grad()
+def layer_reads(
+    vectors: torch.Tensor,
+    unembed: torch.Tensor,
+    gamma: torch.Tensor | None = None,
+    jacobian: torch.Tensor | None = None,
+    *,
+    signs: tuple[int, ...] = (1, -1),
+    k: int = 10,
+    kz: int = 8,
+    chunk: int | None = None,
+    softcap: float | None = None,
+    renorm: bool = True,
+    centre: bool = False,
+    moments: bool = False,
+) -> dict[str, Any]:
+    """Static R-lens / logit-lens vocab probabilities and layer-contrastive z-scores per column of ``[d, n]``.
+
+    Returns CPU tensors ``{"ids": {s: [n, k]}, "probs": {s: [n, k]}, "zids": {s: [n, kz]},
+    "z": {s: [n, kz]}}`` (plus ``"skew"`` and ``"kurt"`` ``[n]`` when ``moments=True``).
+    """
+    dev = unembed.device
+    tr = _transport_cols(vectors.to(dev), jacobian)
+    if renorm:
+        t = rms_norm_columns(tr, gamma, centre=centre)
+    else:
+        tc = tr - tr.mean(dim=0, keepdim=True) if centre else tr
+        t = tc if gamma is None else tc * gamma.to(device=tc.device, dtype=tc.dtype)[:, None]
+    n = int(t.shape[1])
+    V = int(unembed.shape[0])
+    k_eff = min(int(k), V)
+    kz_eff = min(int(kz), V)
+    if n == 0:
+        out_empty: dict[str, Any] = {
+            "ids": {s: torch.empty(0, k_eff, dtype=torch.long) for s in signs},
+            "probs": {s: torch.empty(0, k_eff) for s in signs},
+            "zids": {s: torch.empty(0, kz_eff, dtype=torch.long) for s in signs},
+            "z": {s: torch.empty(0, kz_eff) for s in signs},
+        }
+        if moments:
+            out_empty["skew"] = torch.empty(0)
+            out_empty["kurt"] = torch.empty(0)
+        return out_empty
+
+    step = _default_read_chunk(V, chunk, factor_bytes=8, cap=2048)
+    mm_dt = unembed.dtype
+    if softcap is None:
+        mean, std = _linear_stats(t, unembed)
+
+        def _block(s: int, e: int) -> torch.Tensor:
+            return (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
+    else:
+        f64 = f64_device(dev)
+        live = torch.isfinite(t).all(dim=0) & (t.norm(dim=0) > 0)
+        n_live = int(live.sum().item())
+        total = torch.zeros(V, device=f64, dtype=torch.float64)
+        sq = torch.zeros(V, device=f64, dtype=torch.float64)
+        for s in range(0, n, step):
+            e = min(s + step, n)
+            lg = (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
+            lg = torch.tanh(lg / softcap) * softcap
+            ls = live[s:e]
+            if bool(ls.any().item()):
+                lgl = (lg[ls] if not bool(ls.all().item()) else lg).to(f64).double()
+                total.add_(lgl.sum(dim=0))
+                sq.add_(lgl.pow(2).sum(dim=0))
+        if n_live > 0:
+            mean64 = total / float(n_live)
+            mean = mean64.float().to(dev)
+            std = (sq / float(n_live) - mean64.pow(2)).clamp_min(1e-8).sqrt().float().to(dev)
+        else:
+            mean = torch.zeros(V, device=dev, dtype=torch.float32)
+            std = torch.ones(V, device=dev, dtype=torch.float32)
+
+        def _block(s: int, e: int) -> torch.Tensor:
+            lg = (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
+            return torch.tanh(lg / softcap) * softcap
+
+    ids_out: dict[int, list[torch.Tensor]] = {s: [] for s in signs}
+    probs_out: dict[int, list[torch.Tensor]] = {s: [] for s in signs}
+    zids_out: dict[int, list[torch.Tensor]] = {s: [] for s in signs}
+    z_out: dict[int, list[torch.Tensor]] = {s: [] for s in signs}
+    skew_out: list[torch.Tensor] = []
+    kurt_out: list[torch.Tensor] = []
+
+    mean_f = mean.float()
+    std_f = std.float()
+    for s in range(0, n, step):
+        e = min(s + step, n)
+        lg = _block(s, e)
+        z = (lg - mean_f) / std_f
+        for sign in signs:
+            zt = z.topk(kz_eff, dim=1, largest=(sign == 1))
+            zids_out[sign].append(zt.indices.cpu())
+            z_out[sign].append((zt.values if sign == 1 else -zt.values).cpu())
+        del z
+        if moments:
+            c = lg - lg.mean(dim=1, keepdim=True)
+            c2 = c * c
+            var = c2.mean(dim=1).clamp_min(1e-30)
+            skew_out.append(((c2 * c).mean(dim=1) / var.pow(1.5)).cpu())
+            kurt_out.append(((c2 * c2).mean(dim=1) / (var * var)).cpu())
+            del c, c2
+        for si, sign in enumerate(signs):
+            slg = (lg.neg_() if si == len(signs) - 1 else -lg) if sign == -1 else lg
+            top, idx = slg.topk(k_eff, dim=1)
+            probs_out[sign].append((top - slg.logsumexp(dim=1, keepdim=True)).exp().cpu())
+            ids_out[sign].append(idx.cpu())
+
+    result: dict[str, Any] = {
+        "ids": {s: torch.cat(ids_out[s], dim=0) for s in signs},
+        "probs": {s: torch.cat(probs_out[s], dim=0) for s in signs},
+        "zids": {s: torch.cat(zids_out[s], dim=0) for s in signs},
+        "z": {s: torch.cat(z_out[s], dim=0) for s in signs},
+    }
+    if moments:
+        result["skew"] = torch.cat(skew_out, dim=0)
+        result["kurt"] = torch.cat(kurt_out, dim=0)
+    return result
+
+
+@torch.no_grad()
+def s_tops(
+    cov: torch.Tensor,
+    emb: torch.Tensor,
+    *,
+    signs: tuple[int, ...] = (1, -1),
+    k: int = 10,
+    chunk: int | None = None,
+) -> dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]]:
+    """S-lens top raw scores and layer-contrastive z-scores of covector rows ``cov`` ``[n, d]`` over ``emb`` ``[V, d]``."""
+    n = int(cov.shape[0])
+    V = int(emb.shape[0])
+    k_eff = min(int(k), V)
+    if n == 0:
+        return {
+            (kind, sign): (torch.empty(0, k_eff, dtype=torch.long), torch.empty(0, k_eff))
+            for kind in ("raw", "z")
+            for sign in signs
+        }
+    mean, std = _linear_stats(cov.T, emb, floor=1e-12)
+    mean_f, std_f = mean.float(), std.float()
+    out: dict[tuple[str, int], list[tuple[torch.Tensor, torch.Tensor]]] = {
+        (kind, sign): [] for kind in ("raw", "z") for sign in signs
+    }
+    step = _default_read_chunk(V, chunk, factor_bytes=4, cap=2048)
+    for s in range(0, n, step):
+        sc = (cov[s : s + step].to(device=emb.device, dtype=emb.dtype) @ emb.T).float()
+        for sign in signs:
+            r = sc.topk(k_eff, dim=1, largest=(sign == 1))
+            out[("raw", sign)].append((r.indices.cpu(), (r.values if sign == 1 else -r.values).cpu()))
+        sc.sub_(mean_f).div_(std_f)
+        for sign in signs:
+            r = sc.topk(k_eff, dim=1, largest=(sign == 1))
+            out[("z", sign)].append((r.indices.cpu(), (r.values if sign == 1 else -r.values).cpu()))
+    return {
+        key: (torch.cat([x[0] for x in vals], dim=0), torch.cat([x[1] for x in vals], dim=0))
+        for key, vals in out.items()
+    }
+
+
+@torch.no_grad()
+def null_subspace(
+    unembed: torch.Tensor,
+    gamma: torch.Tensor | None = None,
+    *,
+    share: float = 0.01,
+    k_null: int | None = None,
+    centre: bool = False,
+    chunk: int = 16384,
+) -> torch.Tensor:
+    """``[d, q]`` bottom-``q`` right-singular directions of ``W_U diag(gamma)`` (orthonormal columns)."""
+    V, d = int(unembed.shape[0]), int(unembed.shape[1])
+    q = max(1, min(d, int(share * d) if k_null is None else int(k_null)))
+    work = f64_device(unembed.device)
+    g = None if gamma is None else gamma.detach().to(device=unembed.device, dtype=torch.float32)
+    gram = torch.zeros(d, d, device=work, dtype=torch.float64)
+    step = max(1, int(chunk))
+    for s in range(0, V, step):
+        u = unembed[s : s + step].detach().float()
+        if g is not None:
+            u = u * g
+        if centre:
+            u = u - u.mean(dim=-1, keepdim=True)
+        gram.add_((u.T @ u).to(work).double())
+    _, evecs = torch.linalg.eigh(0.5 * (gram + gram.T))
+    out_dt = torch.float64 if (unembed.dtype == torch.float64 and unembed.device.type != "mps") else torch.float32
+    return evecs[:, :q].to(device=unembed.device, dtype=out_dt).contiguous()
+
+
+@torch.no_grad()
+def null_share(
+    vectors: torch.Tensor,
+    unembed: torch.Tensor | None = None,
+    gamma: torch.Tensor | None = None,
+    *,
+    null_basis: torch.Tensor | None = None,
+    share: float = 0.01,
+    k_null: int | None = None,
+    centre: bool = False,
+    chunk: int = 16384,
+) -> torch.Tensor:
+    """Fraction of squared Euclidean norm of each column of ``vectors`` ``[d, n]`` (or ``[d]``) in the readout null subspace."""
+    if null_basis is None:
+        if unembed is None:
+            raise ValueError("Either unembed or null_basis must be provided")
+        basis = null_subspace(unembed, gamma, share=share, k_null=k_null, centre=centre, chunk=chunk)
+    else:
+        basis = null_basis
+    is_1d = vectors.ndim == 1
+    v = vectors.unsqueeze(1) if is_1d else vectors
+    calc_dt = torch.float64 if (v.dtype == torch.float64 and v.device.type != "mps") else torch.float32
+    vf = v.detach().to(calc_dt)
+    bf = basis.detach().to(device=vf.device, dtype=calc_dt)
+    proj = bf.T @ vf
+    num = proj.pow(2).sum(dim=0)
+    den = vf.pow(2).sum(dim=0).clamp_min(1e-30)
+    res = (num / den).clamp(0.0, 1.0)
+    return res.squeeze(0) if is_1d else res
+
+
+@torch.no_grad()
+def footprint_z(
+    covectors: torch.Tensor,
+    embeddings: torch.Tensor | EmbeddingStats,
+    *,
+    keep: torch.Tensor | None = None,
+    scale: float = 1.0,
+    token_ids: torch.Tensor | None = None,
+    chunk: int = _VOCAB_CHUNK,
+    cov_chunk: int | None = None,
+) -> torch.Tensor:
+    """Centered token embedding z-scores ``u . e_tilde_v / sqrt(u^T Sigma_E u)`` (drowse-style).
+
+    Accepts ``covectors`` ``[d]`` or ``[n, d]`` and either raw ``embeddings`` ``[V, d]`` or a
+    precomputed :class:`EmbeddingStats`. Returns ``[V]`` / ``[n, V]`` (or ``[k]`` / ``[n, k]``
+    when ``token_ids`` is given), with masked tokens scored ``-inf``.
+    """
+    stats = (
+        embeddings
+        if isinstance(embeddings, EmbeddingStats)
+        else EmbeddingStats.build(embeddings, keep=keep, scale=scale, chunk=chunk)
+    )
+    is_1d = covectors.ndim == 1
+    dev = stats.weight.device
+    calc_dt = stats.mean.dtype
+    u = (covectors.unsqueeze(0) if is_1d else covectors).detach().to(device=dev, dtype=calc_dt)
+    n_cov = int(u.shape[0])
+    var = ((u @ stats.cov) * u).sum(dim=-1).clamp_min(_MIN_VARIANCE)
+    std = var.sqrt()
+
+    if token_ids is not None:
+        ids = token_ids.detach().to(device=dev, dtype=torch.long).reshape(-1)
+        rows = stats.weight.index_select(0, ids).detach().to(calc_dt) * stats.scale - stats.mean
+        z = (u @ rows.T) / std[:, None]
+        return z.squeeze(0) if is_1d else z
+
+    V = int(stats.weight.shape[0])
+    offset = u @ stats.mean
+    out = torch.empty((n_cov, V), dtype=calc_dt, device=dev)
+    v_step = max(1, int(chunk))
+    c_step = n_cov if cov_chunk is None else max(1, int(cov_chunk))
+    for cs in range(0, n_cov, c_step):
+        ce = min(n_cov, cs + c_step)
+        u_blk = u[cs:ce]
+        for s in range(0, V, v_step):
+            e = min(V, s + v_step)
+            rows = stats.weight[s:e].detach().to(calc_dt)
+            out[cs:ce, s:e] = (u_blk @ rows.T) * stats.scale
+    out.sub_(offset[:, None])
+    out.div_(std[:, None])
+    out[:, ~stats.keep] = float("-inf")
+    return out.squeeze(0) if is_1d else out
+
+
+@torch.no_grad()
+def own_token_z(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    chunk: int | None = None,
+) -> torch.Tensor:
+    """Own-token column z-score ``(M[v, v] - mean_u M[u, v]) / std_u M[u, v]`` for ``M = A @ B^T``.
+
+    Accepts ``A, B`` of shape ``[V, H, k]`` (returns ``[V, H]``) or ``[V, k]`` (returns ``[V]``).
+    Chunks over ``V`` so large vocabularies never materialize full ``[V, H, k]`` centred copies.
+    """
+    is_2d = A.ndim == 2
+    A3 = A.unsqueeze(1) if is_2d else A
+    B3 = B.unsqueeze(1) if is_2d else B
+    V, H, k = int(A3.shape[0]), int(A3.shape[1]), int(A3.shape[2])
+    dev = A3.device
+    calc_dt = (
+        torch.float64
+        if (A3.dtype == torch.float64 and B3.dtype == torch.float64 and dev.type != "mps")
+        else torch.float32
+    )
+    if V == 0:
+        empty = torch.empty((0, H), dtype=calc_dt, device=dev)
+        return empty.squeeze(1) if is_2d else empty
+
+    elem_b = 8 if calc_dt == torch.float64 else 4
+    step = (
+        max(1, int(chunk))
+        if chunk is not None
+        else max(1, min(V, _READ_CHUNK_BYTES // max(1, H * k * elem_b * 2)))
+    )
+    total = torch.zeros((H, k), dtype=calc_dt, device=dev)
+    for s in range(0, V, step):
+        e = min(V, s + step)
+        total.add_(A3[s:e].detach().to(device=dev, dtype=calc_dt).sum(dim=0))
+    abar = total / float(V)
+
+    cov = torch.zeros((H, k, k), dtype=calc_dt, device=dev)
+    for s in range(0, V, step):
+        e = min(V, s + step)
+        Ac = A3[s:e].detach().to(device=dev, dtype=calc_dt) - abar
+        cov.add_(torch.einsum("vhi,vhj->hij", Ac, Ac))
+    cov.div_(float(V))
+
+    z = torch.empty((V, H), dtype=calc_dt, device=dev)
+    for s in range(0, V, step):
+        e = min(V, s + step)
+        Af = A3[s:e].detach().to(device=dev, dtype=calc_dt)
+        Bf = B3[s:e].detach().to(device=dev, dtype=calc_dt)
+        var = torch.einsum("vhi,hij,vhj->vh", Bf, cov, Bf)
+        z[s:e] = ((Af * Bf).sum(dim=-1) - (Bf * abar).sum(dim=-1)) / var.clamp_min(_MIN_VARIANCE).sqrt()
+    return z.squeeze(1) if is_2d else z
+
+
+@torch.no_grad()
+def copy_score(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    chunk: int | None = None,
+) -> torch.Tensor:
+    """Elhage et al.'s copying score ``sum(Re(lambda)) / sum(|lambda|)`` of ``A @ B^T`` from ``B^T @ A``.
+
+    Accepts ``A, B`` of shape ``[V, H, k]`` (returns ``[H]``) or ``[V, k]`` (returns scalar tensor).
+    Chunks over ``V`` to avoid full-vocabulary FP64 copies.
+    """
+    is_2d = A.ndim == 2
+    A3 = A.unsqueeze(1) if is_2d else A
+    B3 = B.unsqueeze(1) if is_2d else B
+    V, H, k = int(A3.shape[0]), int(A3.shape[1]), int(A3.shape[2])
+    work = f64_device(A3.device)
+    step = (
+        max(1, int(chunk))
+        if chunk is not None
+        else max(1, min(max(V, 1), _READ_CHUNK_BYTES // max(1, H * k * 16)))
+    )
+    bta = torch.zeros((H, k, k), dtype=torch.float64, device=work)
+    for s in range(0, V, step):
+        e = min(V, s + step)
+        b_blk = B3[s:e].detach().to(work).double()
+        a_blk = A3[s:e].detach().to(work).double()
+        bta.add_(torch.einsum("vhi,vhj->hij", b_blk, a_blk))
+    lam = torch.linalg.eigvals(bta)
+    denom = lam.abs().sum(dim=-1).clamp_min(1e-30)
+    score = (lam.real.sum(dim=-1) / denom).to(device=A3.device, dtype=torch.float32)
+    return score.squeeze(0) if is_2d else score
+
+
+@torch.no_grad()
+def head_ov_copy_z(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    chunk: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(own_z, copy_scores)`` for factored head OV map ``M[u, v] = A_u . B_v``."""
+    return own_token_z(A, B, chunk=chunk), copy_score(A, B, chunk=chunk)
+
+
+__all__ = [
+    "EmbeddingStats",
+    "MLPReadDirections",
+    "copy_score",
+    "footprint_z",
+    "head_ov_copy_z",
+    "head_ov_matrices",
+    "head_write_subspaces",
+    "layer_logit_stats",
+    "layer_reads",
+    "mlp_read_directions",
+    "mlp_write_directions",
+    "null_share",
+    "null_subspace",
+    "ov_gate_read_directions",
+    "ov_value_read_directions",
+    "ov_write_directions",
+    "own_token_z",
+    "qk_key_read_directions",
+    "qk_query_read_directions",
+    "rms_norm_columns",
+    "s_tops",
+]

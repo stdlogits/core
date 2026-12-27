@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rslens"
+version = "0.1.0"
+description = "Dual R/S/J/K Jacobian lenses, full-covariance residual metrics, static unit readouts, batched FastICA basis discovery, hidden-state KL, and safetensors lens bundles."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "a9lim", email = "mx@a9l.im" }, { name = "treetowntree" }]
+keywords = [
+    "interpretability",
+    "mechanistic-interpretability",
+    "r-lens",
+    "s-lens",
+    "jacobian-lens",
+    "fastica",
+    "transformers",
+    "pytorch",
+]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "relp>=0.1.0",
+    "safetensors>=0.7.0",
+    "torch>=2.13.0",
+]
+
+[project.optional-dependencies]
+triton = ["triton"]
+
+[project.urls]
+Repository = "https://github.com/stdlogits/core"
+
+[tool.hatch.build.targets.wheel]
+packages = ["rslens"]
