@@ -122,11 +122,11 @@ def test_sprout_organisms_and_hf_end_to_end() -> None:
     for name, cfg in configs:
         torch.manual_seed(100)
         if cfg.arch == "btga":
-            model: nn.Module = BTGATransformer(cfg).eval()
+            model: nn.Module = BTGATransformer(cfg).double().eval()
         elif cfg.arch == "hybrid":
-            model = HybridTransformer(cfg).eval()
+            model = HybridTransformer(cfg).double().eval()
         else:
-            model = BGDNTransformer(cfg).eval()
+            model = BGDNTransformer(cfg).double().eval()
 
         # Non-trivial BAR router params so BAR paths are genuinely exercised
         with torch.no_grad():
@@ -141,8 +141,8 @@ def test_sprout_organisms_and_hf_end_to_end() -> None:
             with relp_rules(model, rules="relp"):
                 logits_rules = model(ids)
 
-        assert torch.allclose(logits_mod, logits_spec, atol=1e-4, rtol=1e-4), f"{name}: forward spec mismatch"
-        assert torch.allclose(logits_mod, logits_rules, atol=1e-4, rtol=1e-4), f"{name}: relp_rules forward mismatch"
+        assert torch.allclose(logits_mod, logits_spec, atol=1e-10, rtol=1e-10), f"{name}: forward spec mismatch"
+        assert torch.allclose(logits_mod, logits_rules, atol=1e-10, rtol=1e-10), f"{name}: relp_rules forward mismatch"
 
         # Linearized JVP/VJP parity against relp_forward_spec autograd
         maps = linearize(model, ids, skip_first=0, drop_last=False, rules="relp")
@@ -150,10 +150,11 @@ def test_sprout_organisms_and_hf_end_to_end() -> None:
         h_ref = relp_forward_spec(spec, emb, rules="relp", is_embeds=True)
         v = torch.randn_like(h_ref)
         g_ref = torch.autograd.grad((h_ref * v).sum(), emb)[0]
-        g_map = stack_vjp(maps, v)
-        assert torch.allclose(g_map, g_ref, atol=1e-4, rtol=1e-4), f"{name}: stack_vjp mismatch"
-        u = torch.randn_like(v)
-        assert torch.allclose((stack_jvp(maps, u) * v).sum(), (u * g_map).sum(), atol=1e-4, rtol=1e-4)
+        with torch.no_grad():
+            g_map = stack_vjp(maps, v)
+            assert torch.allclose(g_map, g_ref, atol=1e-10, rtol=1e-10), f"{name}: stack_vjp mismatch"
+            u = torch.randn_like(v)
+            assert torch.allclose((stack_jvp(maps, u) * v).sum(), (u * g_map).sum(), atol=1e-10, rtol=1e-10)
 
         # Conservative trace (both freeze_routing and slots) conserves to < 1e-5 on BOTH emb and resid!
         for mode in ("freeze_routing", "slots"):
