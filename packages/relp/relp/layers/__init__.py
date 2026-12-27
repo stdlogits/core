@@ -19,7 +19,12 @@ from relp.layers.compose import (
     stack_vjp,
     vjp,
 )
-from relp.layers.deltanet import DeltaPattern, delta_pattern
+from relp.layers.deltanet import (
+    DeltaPattern,
+    delta_pattern,
+    delta_pattern_prefix,
+    delta_pattern_suffix_key,
+)
 from relp.layers.mlp import (
     contract_chunk_fp8,
     mlp_bmm_jvp,
@@ -39,11 +44,14 @@ from relp.layers.norms import (
     MoE,
     Norm,
     RouterMap,
+    _rotate_half,
     cuda_kernels,
     mps_kernels,
     router_jvp,
     router_vjp,
 )
+
+rotate_half = _rotate_half
 
 __all__ = [
     "CHUNK",
@@ -58,9 +66,12 @@ __all__ = [
     "MoE",
     "Norm",
     "RouterMap",
+    "_rotate_half",
     "contract_chunk_fp8",
     "cuda_kernels",
     "delta_pattern",
+    "delta_pattern_prefix",
+    "delta_pattern_suffix_key",
     "jvp",
     "linearize",
     "mix_jvp",
@@ -76,6 +87,7 @@ __all__ = [
     "prefetch",
     "quantize_mix_fp8",
     "resident",
+    "rotate_half",
     "router_jvp",
     "router_vjp",
     "rows",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -633,6 +633,95 @@ def _delta_vjp(
     return gx if e is None else torch.cat((gx, e), dim=-1)
 
 
+def delta_pattern_prefix(la: DeltaNetSpec | nn.Module, x_pre: torch.Tensor) -> dict[str, Any]:
+    """Precompute a DeltaNet layer's prefix state over ``D`` documents ``x_pre`` ``[D, P, d]`` for
+    :func:`delta_pattern_suffix_key`: avoids recomputing the prefix for every token batch."""
+    spec = la if isinstance(la, DeltaNetSpec) else deltanet_to_spec(la)
+    work = promote_work_dtype(x_pre.dtype)
+    D, P = int(x_pre.shape[0]), int(x_pre.shape[1])
+    hk, hv, dk = spec.num_k_heads, spec.num_v_heads, spec.head_k_dim
+    rep = hv // hk
+    kd = hk * dk
+    w_qk = spec.w_qkv[: 2 * kd].contiguous()
+    wc_qk = spec.conv_w[: 2 * kd].to(work).contiguous()
+    K = int(wc_qk.shape[-1])
+    mixed_p = F.linear(x_pre, w_qk.to(x_pre.dtype)).to(work)  # [D, P, 2*kd]
+    c_p = _conv_eager(mixed_p, wc_qk)
+    k0_p = F.silu(c_p)[..., kd:].view(D, P, hk, dk)
+    kh_p = _l2(k0_p, spec.eps)[0].transpose(1, 2)  # [D, Hk, P, dk]
+    beta_p = (spec.beta_scale * torch.sigmoid(F.linear(x_pre, spec.w_b.to(x_pre.dtype)).to(work))).transpose(1, 2)
+    g_p = (
+        -spec.A_log.to(work).exp()
+        * F.softplus(F.linear(x_pre, spec.w_a.to(x_pre.dtype)).to(work) + spec.dt_bias.to(work))
+    ).transpose(1, 2)
+    gc_p = g_p.cumsum(dim=-1)
+    gam_p, strict_p = _decay_mask(gc_p, gc_p, 0)
+    kk_p = (kh_p @ kh_p.mT).repeat_interleave(rep, dim=1)
+    L_pp = torch.eye(P, device=x_pre.device, dtype=work) + beta_p[..., None] * (kk_p * gam_p * strict_p)
+    Linv_beta_p = _unit_tril_inv(L_pp) * beta_p[..., None, :]  # [D, Hv, P, P]
+    return {
+        "conv_tail": mixed_p[:, -(K - 1) :].contiguous() if K > 1 else mixed_p[:, :0].contiguous(),
+        "kh_p": kh_p,
+        "gc_p": gc_p,
+        "Linv_beta_p": Linv_beta_p,
+        "w_qk": w_qk,
+        "wc_qk": wc_qk,
+        "spec": spec,
+    }
+
+
+def delta_pattern_suffix_key(
+    la: DeltaNetSpec | nn.Module,
+    pre: dict[str, Any],
+    x_suf: torch.Tensor,
+) -> torch.Tensor:
+    """Exact mean normalized ``|A|`` received by the token at ``P`` from the ``S - 1`` positions after it
+    (``[D*B, Hv]``), given :func:`delta_pattern_prefix`'s cached prefix and suffix inputs ``x_suf`` ``[D*B, S, d]``."""
+    spec: DeltaNetSpec = pre["spec"] if "spec" in pre else (la if isinstance(la, DeltaNetSpec) else deltanet_to_spec(la))
+    work = promote_work_dtype(x_suf.dtype)
+    D, hk, P, dk = (int(s) for s in pre["kh_p"].shape)
+    DB, S = int(x_suf.shape[0]), int(x_suf.shape[1])
+    B = DB // D
+    hv = spec.num_v_heads
+    rep = hv // hk
+    kd = hk * dk
+    wc_qk = pre["wc_qk"]
+    mixed_s = F.linear(x_suf, pre["w_qk"].to(x_suf.dtype)).to(work)  # [DB, S, 2*kd]
+    tail = pre["conv_tail"]
+    c_s = _conv_eager(mixed_s, wc_qk, tail if int(tail.shape[1]) > 0 else None)
+    q0_s, k0_s = F.silu(c_s).split([kd, kd], dim=-1)
+    qn_s = _l2(q0_s.view(DB, S, hk, dk), spec.eps)[0]
+    if spec.B is not None:
+        qn_s = torch.einsum("bthk,hke->bthe", qn_s, spec.B.to(work))
+    qh_s = (qn_s * (dk**-0.5)).transpose(1, 2)  # [DB, Hk, S, dk]
+    kh_s = _l2(k0_s.view(DB, S, hk, dk), spec.eps)[0].transpose(1, 2)
+    beta_s = (spec.beta_scale * torch.sigmoid(F.linear(x_suf, spec.w_b.to(x_suf.dtype)).to(work))).transpose(1, 2)
+    g_s = (
+        -spec.A_log.to(work).exp()
+        * F.softplus(F.linear(x_suf, spec.w_a.to(x_suf.dtype)).to(work) + spec.dt_bias.to(work))
+    ).transpose(1, 2)
+    gc_p = pre["gc_p"][:, None].expand(D, B, hv, P).reshape(DB, hv, P)
+    gc_s = gc_p[..., -1:] + g_s.cumsum(dim=-1)
+    gam_ss, strict_ss = _decay_mask(gc_s, gc_s, 0)
+    kk_ss = (kh_s @ kh_s.mT).repeat_interleave(rep, dim=1)
+    L_ss = torch.eye(S, device=x_suf.device, dtype=work) + beta_s[..., None] * (kk_ss * gam_ss * strict_ss)
+    Linv_ss = _unit_tril_inv(L_ss)
+    W_as = (qh_s[:, :, 1:] @ kh_s.mT).repeat_interleave(rep, dim=1) * gam_ss[:, :, 1:]  # [DB, Hv, S-1, S]
+    M_as = W_as @ Linv_ss
+    A_as = M_as * beta_s[:, :, None, :]
+    kh_p_t = pre["kh_p"].mT  # [D, Hk, dk, P]
+    qh_d = qh_s[:, :, 1:].view(D, B, hk, S - 1, dk).transpose(1, 2).reshape(D, hk, B * (S - 1), dk)
+    kh_d = kh_s.view(D, B, hk, S, dk).transpose(1, 2).reshape(D, hk, B * S, dk)
+    qk_ap = (qh_d @ kh_p_t).view(D, hk, B, S - 1, P).transpose(1, 2).reshape(DB, hk, S - 1, P)
+    kk_sp = (kh_d @ kh_p_t).view(D, hk, B, S, P).transpose(1, 2).reshape(DB, hk, S, P)
+    gam_sp = (gc_s[..., :, None] - gc_p[..., None, :]).exp()  # [DB, Hv, S, P]
+    L_sp = beta_s[..., None] * (kk_sp.repeat_interleave(rep, dim=1) * gam_sp)
+    W_ap = qk_ap.repeat_interleave(rep, dim=1) * gam_sp[:, :, 1:]
+    rhs = (W_ap - M_as @ L_sp).view(D, B, hv, S - 1, P).transpose(1, 2).reshape(D, hv, B * (S - 1), P)
+    A_ap = (rhs @ pre["Linv_beta_p"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
+    return (A_as[..., 0].abs() / (A_ap.abs().sum(dim=-1) + A_as.abs().sum(dim=-1)).clamp_min(1e-30)).mean(dim=-1)
+
+
 __all__ = [
     "DeltaPattern",
     "_chunks",
@@ -651,4 +740,6 @@ __all__ = [
     "_l2_jvp",
     "_unit_tril_inv",
     "delta_pattern",
+    "delta_pattern_prefix",
+    "delta_pattern_suffix_key",
 ]

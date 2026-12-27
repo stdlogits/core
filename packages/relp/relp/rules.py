@@ -142,12 +142,18 @@ def residual_norms(layer: nn.Module) -> list[nn.Module]:
     return [cast(nn.Module, module(layer, n)) for n in p.norms]
 
 
+ZERO_CENTRED: tuple[str, ...] = ("Qwen3_5RMSNorm", "Qwen3_5MoeRMSNorm")
+
+
 def attention_module(layer: nn.Module) -> nn.Module | None:
     """Softmax attention submodule of ``layer`` (or ``None`` if DeltaNet or mixer-less)."""
     p = parts(layer)
     if p.mixer is None or p.deltanet:
         return None
     return cast(nn.Module, module(layer, p.mixer))
+
+
+attention = attention_module
 
 
 def mlp_act(mlp: nn.Module) -> Any:
@@ -707,15 +713,20 @@ def relp_rules(
                 mod.__dict__.pop(attr, None)
 
 
+norm_patch = _norm_patch
+
+
 __all__ = [
     "DeltaParts",
     "HALF_RULE_BETA",
     "RELP_RULES",
     "RULES",
     "Rules",
+    "ZERO_CENTRED",
     "act_derivative",
     "act_factor",
     "apply_act",
+    "attention",
     "attention_module",
     "check_layer",
     "delta_parts",
@@ -725,6 +736,7 @@ __all__ = [
     "is_gated",
     "mlp_act",
     "norm_eps",
+    "norm_patch",
     "norm_weight",
     "relp_rules",
     "residual_norms",
