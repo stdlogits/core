@@ -362,3 +362,30 @@ def test_sandwich_gemma_outputs_only_parallel_deltanet_moe_bar_adapters() -> Non
     # End-to-end forward runs cleanly on the heterogeneous composite StackSpec!
     out = relp_forward_spec(spec, torch.tensor([1, 2, 3, 4]), rules="relp")
     assert out.shape == (4, d) and torch.isfinite(out).all()
+
+
+def test_probe_norm_offset_does_not_fire_forward_hooks() -> None:
+    """Proves probe_norm_offset never fires registered forward_pre_hooks or forward_hooks."""
+    from relp.adapters import probe_norm_offset
+
+    class _ZeroCentredNorm(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.full((d,), 500.0, dtype=torch.bfloat16))
+            self.eps = 1e-6
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+            return (xf * r * (1.0 + self.weight.float())).to(x.dtype)
+
+    norm = _ZeroCentredNorm(8)
+    fired: list[str] = []
+    h1 = norm.register_forward_pre_hook(lambda _m, _inp: fired.append("pre"))  # type: ignore[arg-type]
+    h2 = norm.register_forward_hook(lambda _m, _inp, _out: fired.append("post"))  # type: ignore[arg-type]
+    try:
+        assert probe_norm_offset(norm) == 1.0
+        assert fired == []
+    finally:
+        h1.remove()
+        h2.remove()

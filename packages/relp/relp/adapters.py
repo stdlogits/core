@@ -389,11 +389,19 @@ def _zero_weight_offset(
     if not isinstance(weight, torch.Tensor):
         return None
     try:
-        with torch.no_grad():
-            y = cast(
-                torch.Tensor,
-                torch.func.functional_call(norm, {"weight": torch.zeros_like(weight)}, (x,)),
-            ).float().cpu()
+        pre = dict(norm._forward_pre_hooks)
+        post = dict(norm._forward_hooks)
+        norm._forward_pre_hooks.clear()
+        norm._forward_hooks.clear()
+        try:
+            with torch.no_grad():
+                y = cast(
+                    torch.Tensor,
+                    torch.func.functional_call(norm, {"weight": torch.zeros_like(weight)}, (x,)),
+                ).float().cpu()
+        finally:
+            norm._forward_pre_hooks.update(pre)
+            norm._forward_hooks.update(post)
     except Exception:
         return None
     if tuple(y.shape) != tuple(normalized.shape):
@@ -436,7 +444,7 @@ def probe_norm_offset(norm: nn.Module) -> float:
     x_dev = x_cpu.to(device=weight.device, dtype=weight.dtype)
     try:
         with torch.no_grad():
-            y = cast(torch.Tensor, norm(x_dev)).float().cpu()
+            y = cast(torch.Tensor, norm.forward(x_dev)).float().cpu()
     except Exception:
         offset = 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0
         with _NORM_OFFSET_LOCK:
@@ -564,7 +572,7 @@ def _probe_embed_scale(emb: nn.Module | None, stack: nn.Module) -> float:
     try:
         work = promote_work_dtype(w.dtype)
         with torch.no_grad():
-            y = cast(torch.Tensor, emb(torch.tensor([idx], device=w.device))).to(work)[0]
+            y = cast(torch.Tensor, emb.forward(torch.tensor([idx], device=w.device))).to(work)[0]
         w0 = w.detach().to(work)[idx]
         ratio = float(((y * w0).sum() / (w0 * w0).sum()).item())
         if math.isfinite(ratio) and abs(ratio - 1.0) > 1e-4:
