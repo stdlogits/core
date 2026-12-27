@@ -1,6 +1,9 @@
 # stdlogits/core
 
 [![CI](https://github.com/stdlogits/core/actions/workflows/ci.yml/badge.svg)](https://github.com/stdlogits/core/actions/workflows/ci.yml)
+[![PyPI: relp-lm](https://img.shields.io/pypi/v/relp-lm?label=relp-lm)](https://pypi.org/project/relp-lm/)
+[![PyPI: rslens](https://img.shields.io/pypi/v/rslens?label=rslens)](https://pypi.org/project/rslens/)
+[![PyPI: sprout-lm](https://img.shields.io/pypi/v/sprout-lm?label=sprout-lm)](https://pypi.org/project/sprout-lm/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Typed](https://img.shields.io/badge/typing-typed-brightgreen.svg)](https://typing.python.org/en/latest/spec/distributing.html)
@@ -9,17 +12,25 @@ Shared pure-PyTorch interpretability, architecture, and numerical core for [Stan
 
 ## Packages
 
-| Package | Import | Dependencies | What it owns |
-|---|---|---|---|
-| [`packages/relp`](packages/relp/) | `relp` | `torch` *(optional `triton`)* | Pure-tensor decoder-layer IR (`StackSpec`/`BlockSpec`), structural `from_module` adapters, RelP & standard Jacobian rules/ops, Euler-conserving prompt-level circuit tracing (`relp.conservative`), hand-written `linearize`/`jvp`/`vjp`, and CUDA Triton / Apple Silicon Metal kernels. |
-| [`packages/rslens`](packages/rslens/) | `rslens` | `relp`, `safetensors`, `torch` *(optional `triton`)* | Dual R/S/J/K Jacobian lens sweeps (`transport`), full-covariance SPD residual metric & `RSLenses` (`metric`), pure-weight unit direction & static readout kernels (`units`), batched CUDA/FP64 FastICA (`ica`), zero-allocation hidden-state KL (`kl`), and zero-pickle `.safetensors` lens bundles (`bundle`). |
-| [`packages/sprout`](packages/sprout/) | `sprout` *(PyPI: `sprout-lm`)* | `torch` *(optional `[hf]`, `[fla]`)* | Bilinear Triply Gated Attention (bTGA), Bilinear Gated DeltaNet (bGDN), Block Attention Residuals (BAR), HF-compatible `SproutForCausalLM` & small-organism constructors, `gdn_ops`, `NorMuonH` + constant-momentum `NAdam` + `WSDSchedule`, and basis-privilege / `B_h` geometry diagnostics (`diagnostics`). |
+| Package | PyPI | Import | Dependencies | What it owns |
+|---|---|---|---|---|
+| [`packages/relp`](packages/relp/) | [`relp-lm`](https://pypi.org/project/relp-lm/) | `relp` | `torch` *(optional `triton`)* | Pure-tensor decoder-layer IR (`StackSpec`/`BlockSpec`), structural `from_module` adapters, RelP & standard Jacobian rules/ops, Euler-conserving prompt-level circuit tracing (`relp.conservative`), hand-written `linearize`/`jvp`/`vjp`, and CUDA Triton / Apple Silicon Metal kernels. |
+| [`packages/rslens`](packages/rslens/) | [`rslens`](https://pypi.org/project/rslens/) | `rslens` | `relp-lm`, `safetensors`, `torch` *(optional `triton`)* | Dual R/S/J/K Jacobian lens sweeps (`transport`), full-covariance SPD residual metric & `RSLenses` (`metric`), pure-weight unit direction & static readout kernels (`units`), batched CUDA/FP64 FastICA (`ica`), zero-allocation hidden-state KL (`kl`), and zero-pickle `.safetensors` lens bundles (`bundle`). |
+| [`packages/sprout`](packages/sprout/) | [`sprout-lm`](https://pypi.org/project/sprout-lm/) | `sprout` | `torch` *(optional `[hf]`, `[fla]`)* | Bilinear Triply Gated Attention (bTGA), Bilinear Gated DeltaNet (bGDN), Block Attention Residuals (BAR), HF-compatible `SproutForCausalLM` & small-organism constructors, `gdn_ops`, `NorMuonH` + constant-momentum `NAdam` + `WSDSchedule`, and basis-privilege / `B_h` geometry diagnostics (`diagnostics`). |
+
+## Installation
+
+```bash
+pip install relp-lm rslens sprout-lm
+# optional Hugging Face SproutForCausalLM support:
+pip install "sprout-lm[hf]"
+```
 
 ## Architecture
 
 ```mermaid
 graph TD
-    relp["relp<br/>StackSpec · adapters · rules · conservative · layers · kernels"]
+    relp["relp (relp-lm)<br/>StackSpec · adapters · rules · conservative · layers · kernels"]
     rslens["rslens<br/>transport · metric · units · ica · kl · bundle"]
     sprout["sprout (sprout-lm)<br/>blocks · models · hf · gdn_ops · optim · diagnostics"]
 

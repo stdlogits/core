@@ -2,7 +2,7 @@
 members = ["packages/*"]
 
 [tool.uv.sources]
-relp = { workspace = true }
+relp-lm = { workspace = true }
 rslens = { workspace = true }
 sprout-lm = { workspace = true }
 

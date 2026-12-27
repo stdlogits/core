@@ -3,8 +3,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "relp"
-version = "0.1.0"
+name = "relp-lm"
+version = "1.0.0"
 description = "RelP (Relevance Propagation) derivative rules, pure-tensor decoder-layer specs, fast linearized maps, and conservative circuit tracing in PyTorch."
 readme = "README.md"
 requires-python = ">=3.11"

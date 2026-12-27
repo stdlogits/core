@@ -1,8 +1,8 @@
 name: Release
 
-# Publishes `relp`, `rslens`, and/or `sprout-lm` to PyPI via Trusted Publishing (OIDC).
+# Publishes `relp-lm`, `rslens`, and/or `sprout-lm` to PyPI via Trusted Publishing (OIDC).
 # Trigger via `workflow_dispatch` (selecting `all` or one package) or by pushing a tag
-# (`v0.1.0` for all three, or `relp-v0.1.0` / `rslens-v0.1.0` / `sprout-v0.1.0`).
+# (`v1.0.0` for all three, or `relp-v1.0.0` / `rslens-v1.0.0` / `sprout-v1.0.0`).
 # Already-published package versions on PyPI are skipped cleanly so re-runs are idempotent.
 
 on:
@@ -55,7 +55,7 @@ jobs:
           import os, pathlib, tomllib, urllib.request, urllib.error
 
           mapping = {
-              "relp": ("packages/relp/pyproject.toml", "relp"),
+              "relp": ("packages/relp/pyproject.toml", "relp-lm"),
               "rslens": ("packages/rslens/pyproject.toml", "rslens"),
               "sprout": ("packages/sprout/pyproject.toml", "sprout-lm"),
           }

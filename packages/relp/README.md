@@ -1,12 +1,19 @@
-# relp
+# relp-lm (`import relp`)
 
 [![CI](https://github.com/stdlogits/core/actions/workflows/ci.yml/badge.svg)](https://github.com/stdlogits/core/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/relp-lm)](https://pypi.org/project/relp-lm/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 RelP (Relevance Propagation) derivative rules, pure-tensor decoder-layer specs (`StackSpec`/`BlockSpec`), structural `from_module` adapters, Euler-conserving prompt-level circuit tracing (`relp.conservative`), hand-written linearized component maps (`linearize`/`jvp`/`vjp`), and CUDA Triton / Apple Silicon Metal kernels in PyTorch.
 
 Part of [`stdlogits/core`](https://github.com/stdlogits/core).
+
+## Installation
+
+```bash
+pip install relp-lm
+```
 
 ## Highlights
 

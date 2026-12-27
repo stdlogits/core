@@ -1,12 +1,19 @@
 # rslens
 
 [![CI](https://github.com/stdlogits/core/actions/workflows/ci.yml/badge.svg)](https://github.com/stdlogits/core/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/rslens)](https://pypi.org/project/rslens/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 Dual R/S/J/K Jacobian lenses (`rslens.transport`), full-covariance SPD residual metrics & `RSLenses` (`rslens.metric`), pure-weight unit direction & static readout kernels (`rslens.units`), batched CUDA/FP64 FastICA (`rslens.ica`), zero-allocation hidden-state KL (`rslens.kl`), and zero-pickle `.safetensors` lens bundles (`rslens.bundle`).
 
 Part of [`stdlogits/core`](https://github.com/stdlogits/core).
+
+## Installation
+
+```bash
+pip install rslens
+```
 
 ## Highlights
 
