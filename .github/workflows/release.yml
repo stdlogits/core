@@ -97,7 +97,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.publish_relp == 'true'
     runs-on: ubuntu-latest
-    environment: pypi
+    environment: pypi-relp
     permissions:
       id-token: write
     steps:
@@ -112,7 +112,7 @@ jobs:
     needs: [plan, publish-relp]
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish_rslens == 'true' }}
     runs-on: ubuntu-latest
-    environment: pypi
+    environment: pypi-rslens
     permissions:
       id-token: write
     steps:
@@ -127,7 +127,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.publish_sprout == 'true'
     runs-on: ubuntu-latest
-    environment: pypi
+    environment: pypi-sprout
     permissions:
       id-token: write
     steps:
