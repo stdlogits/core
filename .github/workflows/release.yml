@@ -1,0 +1,139 @@
+name: Release
+
+# Publishes `relp`, `rslens`, and/or `sprout-lm` to PyPI via Trusted Publishing (OIDC).
+# Trigger via `workflow_dispatch` (selecting `all` or one package) or by pushing a tag
+# (`v0.1.0` for all three, or `relp-v0.1.0` / `rslens-v0.1.0` / `sprout-v0.1.0`).
+# Already-published package versions on PyPI are skipped cleanly so re-runs are idempotent.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Package to publish"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - relp
+          - rslens
+          - sprout
+  push:
+    tags:
+      - "v*"
+      - "relp-v*"
+      - "rslens-v*"
+      - "sprout-v*"
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      publish_relp: ${{ steps.check.outputs.publish_relp }}
+      publish_rslens: ${{ steps.check.outputs.publish_rslens }}
+      publish_sprout: ${{ steps.check.outputs.publish_sprout }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Determine packages to publish
+        id: check
+        env:
+          INPUT_PACKAGE: ${{ inputs.package }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python - <<'EOF'
+          import os, pathlib, tomllib, urllib.request, urllib.error
+
+          mapping = {
+              "relp": ("packages/relp/pyproject.toml", "relp"),
+              "rslens": ("packages/rslens/pyproject.toml", "rslens"),
+              "sprout": ("packages/sprout/pyproject.toml", "sprout-lm"),
+          }
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["REF_NAME"]
+          if event == "workflow_dispatch":
+              choice = os.environ["INPUT_PACKAGE"]
+              targets = list(mapping) if choice == "all" else [choice]
+          elif ref.startswith("relp-v"):
+              targets = ["relp"]
+          elif ref.startswith("rslens-v"):
+              targets = ["rslens"]
+          elif ref.startswith("sprout-v"):
+              targets = ["sprout"]
+          else:
+              targets = list(mapping)
+
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a") as fh:
+              for key, (toml_path, dist_name) in mapping.items():
+                  if key not in targets:
+                      fh.write(f"publish_{key}=false\n")
+                      continue
+                  ver = tomllib.loads(pathlib.Path(toml_path).read_text())["project"]["version"]
+                  url = f"https://pypi.org/pypi/{dist_name}/{ver}/json"
+                  try:
+                      with urllib.request.urlopen(url, timeout=10) as resp:
+                          exists = resp.status == 200
+                  except urllib.error.HTTPError as exc:
+                      if exc.code == 404:
+                          exists = False
+                      else:
+                          raise
+                  fh.write(f"publish_{key}={'false' if exists else 'true'}\n")
+                  print(f"{dist_name}=={ver}: {'already on PyPI (skip)' if exists else 'will publish'}")
+          EOF
+
+  publish-relp:
+    needs: plan
+    if: needs.plan.outputs.publish_relp == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build packages/relp --out-dir dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-rslens:
+    needs: [plan, publish-relp]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish_rslens == 'true' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build packages/rslens --out-dir dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-sprout:
+    needs: plan
+    if: needs.plan.outputs.publish_sprout == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build packages/sprout --out-dir dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

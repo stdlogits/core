@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies and workspace packages
+        run: |
+          uv venv
+          uv pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+            "torch>=2.13.0" "safetensors>=0.7.0" "transformers>=5.22" "huggingface-hub>=1.26" \
+            pytest ruff pyright
+          uv pip install --no-deps -e packages/relp -e packages/rslens -e packages/sprout
+      - name: Lint
+        run: uv run --no-sync ruff check packages tests
+      - name: Type check
+        if: matrix.python-version == '3.13'
+        run: uv run --no-sync pyright
+      - name: Test
+        run: uv run --no-sync pytest -q
+      - name: Build wheels and sdists
+        if: matrix.python-version == '3.13'
+        run: |
+          uv build packages/relp --out-dir dist
+          uv build packages/rslens --out-dir dist
+          uv build packages/sprout --out-dir dist
