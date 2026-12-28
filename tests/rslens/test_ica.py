@@ -142,7 +142,7 @@ def test_fit_heads_with_split_mask_block_structure() -> None:
     assert torch.allclose(best_cos(res[0]["patterns"], res[0]["patterns"]), torch.ones(hd, dtype=torch.float64), atol=1e-12)
 
     # dev alias and unsplit split_mask (all-True / all-False):
-    # split_name="rotary" attaches all-True / all-False flag; other split_names omit it.
+    # split_name flag is always attached when split_mask is provided, even for custom names.
     res_all_true = fit_heads(
         X,
         parity,
@@ -166,7 +166,15 @@ def test_fit_heads_with_split_mask_block_structure() -> None:
         split_mask=torch.ones(hd, dtype=torch.bool),
         split_name="shifted",
     )
-    assert all("shifted" not in h_dict for h_dict in res_other)
+    assert all(torch.equal(h_dict["shifted"], torch.ones(hd, dtype=torch.bool)) for h_dict in res_other)
+    res_other_false = fit_heads(
+        X,
+        parity,
+        dev="cpu",
+        split_mask=torch.zeros(hd, dtype=torch.bool),
+        split_name="shifted",
+    )
+    assert all(torch.equal(h_dict["shifted"], torch.zeros(hd, dtype=torch.bool)) for h_dict in res_other_false)
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
@@ -178,3 +186,103 @@ def test_best_cos_on_mps() -> None:
     cos = best_cos(A, B)
     assert cos.shape == (6,)
     assert torch.allclose(cos, torch.ones(6, dtype=torch.float64), atol=1e-6)
+
+
+def test_ica_empty_rows_bad_split_mask_single_half_parity_and_singular_decorrelate() -> None:
+    """L2 & P5 regressions: N==0 guards, split_mask validation, single-half NaN stability, and rank-deficient polar."""
+    from rslens.ica import _decorrelate
+
+    # 1. N == 0 in fastica, fastica_batched, whiten_pca
+    R0, it0 = fastica(torch.empty(0, 4))
+    assert R0.shape == (4, 4) and it0 == 0 and torch.allclose(R0, torch.eye(4, dtype=torch.float64))
+
+    batched_empty = fastica_batched([torch.empty(0, 4), torch.empty(0, 3)], [0, 1])
+    assert batched_empty[0][1] == 0 and torch.allclose(batched_empty[0][0], torch.eye(4, dtype=torch.float64))
+    assert batched_empty[1][1] == 0 and torch.allclose(batched_empty[1][0], torch.eye(3, dtype=torch.float64))
+
+    pca0 = whiten_pca(torch.empty(0, 5))
+    assert pca0.rank == 0 and torch.isfinite(pca0.mean).all() and torch.equal(pca0.mean, torch.zeros(5, dtype=torch.float64))
+
+    # 2. Malformed split_mask raises ValueError
+    X = _independent_sources(200, 4, seed=701).unsqueeze(1).float()  # [200, 1, 4]
+    parity = torch.arange(200) % 2
+    with pytest.raises(ValueError, match="split_mask"):
+        fit_heads(X, parity, split_mask=torch.ones(3, dtype=torch.bool))
+    with pytest.raises(ValueError, match="split_mask"):
+        fit_heads(X, parity, split_mask=torch.ones(2, 2, dtype=torch.bool))
+
+    # 3. Single-half parity (all zeros -> empty odd half) emits NaN stability instead of ~0.95 self-match
+    res_single = fit_heads(X, torch.zeros(200, dtype=torch.long))
+    assert len(res_single) == 1
+    assert torch.isnan(res_single[0]["stability"]).all()
+
+    # 4. _decorrelate matches SVD polar factor on both well-conditioned and rank-deficient matrices
+    g = torch.Generator().manual_seed(702)
+    W_good = torch.randn(4, 6, 6, generator=g, dtype=torch.float64)
+    U_ref, _, Vh_ref = torch.linalg.svd(W_good)
+    assert torch.allclose(_decorrelate(W_good), U_ref @ Vh_ref, atol=1e-11)
+
+    # Rank-deficient matrix inside batch forces SVD fallback cleanly
+    W_mixed = W_good.clone()
+    W_mixed[2, -1] = 0.0
+    W_mixed[2, :, -1] = 0.0
+    P_mixed = _decorrelate(W_mixed)
+    assert torch.allclose(P_mixed @ P_mixed.mT, torch.eye(6, dtype=torch.float64).expand(4, 6, 6), atol=1e-10)
+    # 2D rank-deficient fallback
+    P_sing = _decorrelate(W_mixed[2])
+    assert torch.allclose(P_sing @ P_sing.T, torch.eye(6, dtype=torch.float64), atol=1e-12)
+
+
+def test_ica_r2_sync_free_svd_replay_and_streaming_moments_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 Perf H3 + Perf M5 regression: window replay on bad cond matches exact _decorrelate; fit_heads moments match _proj."""
+    import rslens.ica as ica_mod
+
+    Zs = [_independent_sources(1200, 5, seed=800 + i).float() for i in range(4)]
+    seeds = [10, 11, 12, 13]
+
+    # Reference runs without forced replay (single @ vs batched bmm differ only by FP32 matmul rounding)
+    single_refs = [fastica(Z, seed=s, tol=1e-4, check_every=5) for Z, s in zip(Zs, seeds, strict=True)]
+    batch_ref = fastica_batched(Zs, seeds, tol=1e-4, check_every=5)
+    for (Rs, its), (Rb, itb) in zip(single_refs, batch_ref, strict=True):
+        assert its == itb
+        assert torch.allclose(Rs, Rb, atol=1e-6)
+
+    # Force cond=False on head 1 in the first window so the Ra_snap SVD replay path executes and verify exact parity
+    real_eigh = ica_mod._decorrelate_eigh
+    calls = [0]
+
+    def _force_bad_once(W: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out, cond = real_eigh(W)
+        calls[0] += 1
+        if calls[0] == 2:
+            if W.ndim == 2:
+                return torch.full_like(out, float("nan")), torch.tensor(False, device=W.device)
+            bad_out = out.clone()
+            bad_cond = cond.clone()
+            bad_out[1].fill_(float("nan"))
+            bad_cond[1] = False
+            return bad_out, bad_cond
+        return out, cond
+
+    monkeypatch.setattr(ica_mod, "_decorrelate_eigh", _force_bad_once)
+    batch_replay = fastica_batched(Zs, seeds, tol=1e-4, check_every=5)
+    calls[0] = 0
+    single_replay = fastica(Zs[1], seed=seeds[1], tol=1e-4, check_every=5)
+    monkeypatch.setattr(ica_mod, "_decorrelate_eigh", real_eigh)
+
+    for (Rb, itb), (Rr, itr) in zip(batch_ref, batch_replay, strict=True):
+        assert itb == itr
+        assert torch.allclose(Rb, Rr, atol=1e-12)
+    assert single_replay[1] == single_refs[1][1]
+    assert torch.allclose(single_replay[0], single_refs[1][0], atol=1e-12)
+
+    # Perf M5: streaming moments in fit_heads matches explicit finish_basis with _proj
+    X = torch.stack(Zs, dim=1)  # [1200, 4, 5]
+    parity = torch.arange(1200) % 2
+    res_heads = fit_heads(X, parity, check_every=5)
+    for h_dict in res_heads:
+        W = h_dict["filters"]
+        A = h_dict["patterns"]
+        assert torch.allclose(W @ A, torch.eye(5, dtype=torch.float64), atol=1e-12)
+        assert torch.isfinite(h_dict["kurtosis"]).all() and torch.isfinite(h_dict["skew"]).all()
+        assert (h_dict["skew"] >= 0.0).all()

@@ -71,8 +71,9 @@ def excess_kurtosis(
     dev = f64_device(x.device)
     xf = x.detach().to(device=dev).to(dtype=torch.float64)
     centered = xf - xf.mean(dim=dim, keepdim=True)
-    var = centered.square().mean(dim=dim)
-    m4 = centered.pow(4).mean(dim=dim)
+    c2 = centered.square()
+    var = c2.mean(dim=dim)
+    m4 = c2.square().mean(dim=dim)
     dead = var <= (dead_tol**2)
     safe_var = torch.where(dead, torch.ones_like(var), var)
     return torch.where(dead, torch.full_like(var, float("nan")), m4 / safe_var.square() - 3.0)
@@ -88,11 +89,32 @@ def skewness(
     dev = f64_device(x.device)
     xf = x.detach().to(device=dev).to(dtype=torch.float64)
     centered = xf - xf.mean(dim=dim, keepdim=True)
-    var = centered.square().mean(dim=dim)
-    m3 = centered.pow(3).mean(dim=dim)
+    c2 = centered.square()
+    var = c2.mean(dim=dim)
+    m3 = (c2 * centered).mean(dim=dim)
     dead = var <= (dead_tol**2)
     safe_var = torch.where(dead, torch.ones_like(var), var)
-    return torch.where(dead, torch.full_like(var, float("nan")), m3 / safe_var.pow(1.5))
+    return torch.where(dead, torch.full_like(var, float("nan")), m3 / (safe_var * safe_var.sqrt()))
+
+
+def _kurtosis_and_skewness(
+    xf: torch.Tensor,
+    *,
+    dim: int = 0,
+    dead_tol: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute excess kurtosis and sample skewness in one shared pass over FP64 ``xf``."""
+    centered = xf - xf.mean(dim=dim, keepdim=True)
+    c2 = centered.square()
+    var = c2.mean(dim=dim)
+    m3 = (c2 * centered).mean(dim=dim)
+    m4 = c2.square().mean(dim=dim)
+    dead = var <= (dead_tol**2)
+    safe_var = torch.where(dead, torch.ones_like(var), var)
+    nan_like = torch.full_like(var, float("nan"))
+    kurt = torch.where(dead, nan_like, m4 / safe_var.square() - 3.0)
+    skew = torch.where(dead, nan_like, m3 / (safe_var * safe_var.sqrt()))
+    return kurt, skew
 
 
 def participation_ratio(
@@ -107,14 +129,22 @@ def participation_ratio(
     - ``order='l2'``: ``(sum x^2)^2 / sum x^4`` (effective dimension of L2 energy)
     - ``order='l1'``: ``(sum |x|)^2 / sum x^2`` (L1/L2 effective support size)
     """
+    if order not in ("l2", "l1"):
+        raise ValueError(f"order must be 'l2' or 'l1', got {order!r}")
     w_dt = work_dtype(x.dtype)
     xw = x.detach().to(w_dt)
+    if xw.shape[dim] == 0:
+        return xw.sum(dim=dim)
+    x_abs = xw.abs()
+    scale = x_abs.amax(dim=dim, keepdim=True)
+    nonzero = scale > 0.0
+    xn = x_abs / torch.where(nonzero, scale, torch.ones_like(scale))
     if order == "l2":
-        x2 = xw.square()
-        return x2.sum(dim=dim).square() / x2.square().sum(dim=dim).clamp_min(eps)
-    if order == "l1":
-        return xw.abs().sum(dim=dim).square() / xw.square().sum(dim=dim).clamp_min(eps)
-    raise ValueError(f"order must be 'l2' or 'l1', got {order!r}")
+        x2 = xn.square()
+        res = x2.sum(dim=dim).square() / x2.square().sum(dim=dim).clamp_min(eps)
+    else:
+        res = xn.sum(dim=dim).square() / xn.square().sum(dim=dim).clamp_min(eps)
+    return torch.where(nonzero.squeeze(dim), res, torch.zeros_like(res))
 
 
 def pos_energy_frac(
@@ -126,11 +156,22 @@ def pos_energy_frac(
     """Fraction of squared energy carried by strictly positive entries."""
     w_dt = work_dtype(x.dtype)
     xw = x.detach().to(w_dt)
-    pos_sq = xw.clamp_min(0.0).square()
-    tot_sq = xw.square()
     if dim is None:
-        return pos_sq.sum() / tot_sq.sum().clamp_min(eps)
-    return pos_sq.sum(dim=dim) / tot_sq.sum(dim=dim).clamp_min(eps)
+        if xw.numel() == 0:
+            return torch.zeros((), dtype=w_dt, device=xw.device)
+        scale = xw.abs().amax()
+        nonzero = scale > 0.0
+        xn = xw / torch.where(nonzero, scale, torch.ones_like(scale))
+        res = xn.clamp_min(0.0).square().sum() / xn.square().sum().clamp_min(eps)
+        return torch.where(nonzero, res, torch.zeros_like(res))
+    dims = (dim,) if isinstance(dim, int) else tuple(dim)
+    if (not dims and xw.numel() == 0) or any(xw.shape[d] == 0 for d in dims):
+        return xw.sum(dim=dim)
+    scale = xw.abs().amax(dim=dim, keepdim=True)
+    nonzero = scale > 0.0
+    xn = xw / torch.where(nonzero, scale, torch.ones_like(scale))
+    res = xn.clamp_min(0.0).square().sum(dim=dim) / xn.square().sum(dim=dim).clamp_min(eps)
+    return torch.where(nonzero.reshape(res.shape), res, torch.zeros_like(res))
 
 
 def _quantiles_from_valid(values: torch.Tensor) -> tuple[float, float, float, float]:
@@ -138,10 +179,9 @@ def _quantiles_from_valid(values: torch.Tensor) -> tuple[float, float, float, fl
     dead_frac = 1.0 - (valid.numel() / max(1, values.numel()))
     if valid.numel() == 0:
         return float("nan"), float("nan"), float("nan"), dead_frac
-    med = float(torch.quantile(valid, 0.5).item())
-    p90 = float(torch.quantile(valid, 0.9).item())
-    mx = float(valid.max().item())
-    return med, p90, mx, dead_frac
+    qs = torch.tensor((0.5, 0.9), dtype=valid.dtype, device=valid.device)
+    med, p90, mx = torch.cat((torch.quantile(valid, qs), valid.max().unsqueeze(0))).tolist()
+    return float(med), float(p90), float(mx), dead_frac
 
 
 def unit_cleanliness(
@@ -164,8 +204,7 @@ def unit_cleanliness(
             raise ValueError(f"per_head=True expects 3D tensor [N, H, D_h], got shape {tuple(xf.shape)}")
         n, h, d_h = xf.shape
         flat = xf.reshape(n, h * d_h)
-        raw_kurt = excess_kurtosis(flat, dead_tol=dead_tol)
-        raw_skew = skewness(flat, dead_tol=dead_tol)
+        raw_kurt, raw_skew = _kurtosis_and_skewness(flat, dead_tol=dead_tol)
         rot_mats = random_orthogonal(
             d_h, generator=generator, dtype=torch.float64, device=dev, batch_shape=(h,)
         )
@@ -174,8 +213,7 @@ def unit_cleanliness(
     else:
         if xf.ndim != 2:
             raise ValueError(f"per_head=False expects 2D tensor [N, C], got shape {tuple(xf.shape)}")
-        raw_kurt = excess_kurtosis(xf, dead_tol=dead_tol)
-        raw_skew = skewness(xf, dead_tol=dead_tol)
+        raw_kurt, raw_skew = _kurtosis_and_skewness(xf, dead_tol=dead_tol)
         rot_mat = random_orthogonal(
             xf.shape[-1], generator=generator, dtype=torch.float64, device=dev
         )
@@ -219,22 +257,27 @@ def _diagonal_concentration_head(
     else:
         k_chunk = min(t_k, max(1, target_elems // max(1, d_h)))
         q_chunk = min(t_q, max(1, target_elems // max(1, k_chunk * d_h)))
+    per_seq_elems = max(1, q_chunk * k_chunk * d_h)
+    b_chunk = min(b, max(1, target_elems // per_seq_elems))
 
     qh_abs = qh.abs()
     kh_abs = kh.abs()
 
     total_pairs = b * t_q * t_k
-    for bi in range(b):
-        qb = qh_abs[bi]
-        kb = kh_abs[bi]
+    k_eff = max(1, k_take)
+    for b0 in range(0, b, b_chunk):
+        qb = qh_abs[b0 : b0 + b_chunk]  # [cb, t_q, D_h]
+        kb = kh_abs[b0 : b0 + b_chunk]  # [cb, t_k, D_h]
         for q0 in range(0, t_q, q_chunk):
-            q_blk = qb[q0 : q0 + q_chunk]  # [cq, D_h]
+            q_blk = qb[:, q0 : q0 + q_chunk]  # [cb, cq, D_h]
             for k0 in range(0, t_k, k_chunk):
-                k_blk = kb[k0 : k0 + k_chunk]  # [ck, D_h]
-                prod = q_blk[:, None, :] * k_blk[None, :, :]  # [cq, ck, D_h]
+                k_blk = kb[:, k0 : k0 + k_chunk]  # [cb, ck, D_h]
+                prod = q_blk[:, :, None, :] * k_blk[:, None, :, :]  # [cb, cq, ck, D_h]
                 denom = prod.sum(dim=-1).clamp_min(1e-12)
-                top1_acc += (prod.max(dim=-1).values / denom).sum()
-                topk_acc += (prod.topk(k_take, dim=-1).values.sum(dim=-1) / denom).sum()
+                top_vals = prod.topk(k_eff, dim=-1, sorted=False).values
+                top1_acc += (top_vals.max(dim=-1).values / denom).sum()
+                if k_take > 0:
+                    topk_acc += (top_vals.sum(dim=-1) / denom).sum()
     norm = max(1, total_pairs)
     return top1_acc / norm, topk_acc / norm
 
@@ -246,7 +289,14 @@ def _bilinear_concentration_head(
     k_take: int,
     chunk_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunked exact top-1 and top-k L1 mass fraction for one bilinear head ``[B, T, D_h]``."""
+    """Chunked exact top-1 and top-k L1 mass fraction for one bilinear head ``[B, T, D_h]``.
+
+    Uses exact algebraic reductions:
+    - Denominator ``sum_{a,b} |q_a| |B_{a,b}| |k_b| = (|q| @ |B|) @ |k|^T``.
+    - Top-``k`` candidates: since ``|k_b| >= 0`` scales column ``b`` monotonically, the global
+      top-``k`` over all ``D_h^2`` pairs must belong to the per-column top-``min(k, D_h)``
+      entries of ``|q_a| * |B_{a,b}|``, reducing candidate width from ``D_h^2`` to ``k_col * D_h``.
+    """
     b, t_q, d_h = qh.shape
     t_k = kh.shape[1]
     if chunk_size is not None and chunk_size < 1:
@@ -255,32 +305,46 @@ def _bilinear_concentration_head(
     topk_acc = torch.zeros((), dtype=torch.float64, device=qh.device)
     if b == 0 or t_q == 0 or t_k == 0:
         return top1_acc, topk_acc
+    k_eff = max(1, k_take)
+    k_col = min(k_eff, d_h)
+    cand_width = k_col * d_h
     dd = d_h * d_h
     target_elems = 8 * 1024 * 1024  # ~64 MiB in FP64
+    max_q_for_mat = max(1, target_elems // max(1, dd))
     if chunk_size is not None:
         q_chunk = min(t_q, chunk_size)
-        k_chunk = min(t_k, max(1, target_elems // max(1, q_chunk * dd)))
+        k_chunk = min(t_k, max(1, target_elems // max(1, q_chunk * cand_width)))
     else:
-        k_chunk = min(t_k, max(1, target_elems // max(1, dd)))
-        q_chunk = min(t_q, max(1, target_elems // max(1, k_chunk * dd)))
+        k_chunk = min(t_k, max(1, target_elems // max(1, cand_width)))
+        q_chunk = min(t_q, max_q_for_mat, max(1, target_elems // max(1, k_chunk * cand_width)))
+    per_seq_elems = max(1, q_chunk * dd, q_chunk * k_chunk * cand_width)
+    b_chunk = min(b, max(1, target_elems // per_seq_elems))
 
     qh_abs = qh.abs()
     kh_abs = kh.abs()
     bh_abs = bh.abs()
 
     total_pairs = b * t_q * t_k
-    for bi in range(b):
-        qb = qh_abs[bi]
-        kb = kh_abs[bi]
+    for b0 in range(0, b, b_chunk):
+        qb = qh_abs[b0 : b0 + b_chunk]  # [cb, t_q, D_h]
+        kb = kh_abs[b0 : b0 + b_chunk]  # [cb, t_k, D_h]
         for q0 in range(0, t_q, q_chunk):
-            q_blk = qb[q0 : q0 + q_chunk]  # [cq, D_h]
-            qb_mat = q_blk[:, :, None] * bh_abs[None, :, :]  # [cq, D_h, D_h]
+            q_blk = qb[:, q0 : q0 + q_chunk]  # [cb, cq, D_h]
+            qb_sum = q_blk @ bh_abs  # [cb, cq, D_h]
+            qb_mat = q_blk[:, :, :, None] * bh_abs[None, None, :, :]  # [cb, cq, D_h, D_h]
+            col_top = (
+                qb_mat
+                if k_col == d_h
+                else qb_mat.topk(k_col, dim=2, sorted=False).values
+            )  # [cb, cq, k_col, D_h]
             for k0 in range(0, t_k, k_chunk):
-                k_blk = kb[k0 : k0 + k_chunk]  # [ck, D_h]
-                prod = (qb_mat[:, None, :, :] * k_blk[None, :, None, :]).flatten(-2)
-                denom = prod.sum(dim=-1).clamp_min(1e-12)
-                top1_acc += (prod.max(dim=-1).values / denom).sum()
-                topk_acc += (prod.topk(k_take, dim=-1).values.sum(dim=-1) / denom).sum()
+                k_blk = kb[:, k0 : k0 + k_chunk]  # [cb, ck, D_h]
+                denom = torch.matmul(qb_sum, k_blk.transpose(-1, -2)).clamp_min(1e-12)
+                cand = (col_top[:, :, None, :, :] * k_blk[:, None, :, None, :]).flatten(-2)
+                top_vals = cand.topk(k_eff, dim=-1, sorted=False).values
+                top1_acc += (top_vals.max(dim=-1).values / denom).sum()
+                if k_take > 0:
+                    topk_acc += (top_vals.sum(dim=-1) / denom).sum()
     norm = max(1, total_pairs)
     return top1_acc / norm, topk_acc / norm
 
@@ -310,10 +374,9 @@ def qk_dot_concentration(
     kf = k.detach().to(device=dev).to(dtype=torch.float64)
     b, _t, h, d_h = qf.shape
     h_kv = kf.shape[2]
-    if h_kv != h:
-        if h_kv < 1 or h % h_kv != 0:
-            raise ValueError(f"q heads ({h}) must be divisible by k heads ({h_kv})")
-        kf = kf.repeat_interleave(h // h_kv, dim=2)
+    if h_kv < 1 or h % h_kv != 0:
+        raise ValueError(f"q heads ({h}) must be divisible by k heads ({h_kv})")
+    rep = h // h_kv
 
     if b > max_pairs:
         qf = qf[:max_pairs]
@@ -328,14 +391,17 @@ def qk_dot_concentration(
     rot_topk_sum = torch.zeros((), dtype=torch.float64, device=dev)
 
     if qk_bilinear is None:
+        rots = random_orthogonal(
+            d_h, generator=generator, dtype=torch.float64, device=dev, batch_shape=(h,)
+        )
         for hi in range(h):
             qh = qf[:, :, hi, :]
-            kh = kf[:, :, hi, :]
+            kh = kf[:, :, hi // rep, :]
             t1, tk = _diagonal_concentration_head(qh, kh, k_take, chunk_size=chunk_size)
             top1_sum += t1
             topk_sum += tk
 
-            r = random_orthogonal(d_h, generator=generator, dtype=torch.float64, device=dev)
+            r = rots[hi]
             qr = qh @ r
             kr = kh @ r
             rt1, rtk = _diagonal_concentration_head(qr, kr, k_take, chunk_size=chunk_size)
@@ -343,16 +409,22 @@ def qk_dot_concentration(
             rot_topk_sum += rtk
     else:
         bf = qk_bilinear.detach().to(device=dev).to(dtype=torch.float64)
+        rqs = random_orthogonal(
+            d_h, generator=generator, dtype=torch.float64, device=dev, batch_shape=(h,)
+        )
+        rks = random_orthogonal(
+            d_h, generator=generator, dtype=torch.float64, device=dev, batch_shape=(h,)
+        )
         for hi in range(h):
             qh = qf[:, :, hi, :]
-            kh = kf[:, :, hi, :]
+            kh = kf[:, :, hi // rep, :]
             bh = bf[hi]
             t1, tk = _bilinear_concentration_head(qh, kh, bh, k_take, chunk_size=chunk_size)
             top1_sum += t1
             topk_sum += tk
 
-            rq = random_orthogonal(d_h, generator=generator, dtype=torch.float64, device=dev)
-            rk = random_orthogonal(d_h, generator=generator, dtype=torch.float64, device=dev)
+            rq = rqs[hi]
+            rk = rks[hi]
             qr = qh @ rq
             kr = kh @ rk
             br = rq.T @ bh @ rk
@@ -382,47 +454,92 @@ def bilinear_matrix_stats(b_mat: torch.Tensor) -> dict[str, float]:
         raise ValueError(f"Expected [H, D, D] or [D, D] matrix, got shape {tuple(b_mat.shape)}")
     _, d_h, _ = bf.shape
 
-    sq = bf.square()
+    bf_abs = bf.abs()
+    mat_scale = bf_abs.amax(dim=(-2, -1), keepdim=True)
+    nonzero_mat = mat_scale > 0.0
+    bf_n = bf / torch.where(nonzero_mat, mat_scale, torch.ones_like(mat_scale))
+    nonzero = nonzero_mat.squeeze(-1).squeeze(-1)
+    zeros = torch.zeros_like(nonzero, dtype=torch.float64)
+
+    sq = bf_n.square()
     total = sq.sum(dim=(-2, -1)).clamp_min(1e-12)
-    diag = torch.diagonal(bf, dim1=-2, dim2=-1)
+    diag = torch.diagonal(bf_n, dim1=-2, dim2=-1)
     diag_sq = diag.square().sum(dim=-1)
 
-    diag_e = diag_sq / total
-    off_diag_frac = 1.0 - diag_e
-    cos_to_eye = diag.sum(dim=-1) / (total.sqrt() * math.sqrt(d_h))
+    diag_e = torch.where(nonzero, diag_sq / total, zeros)
+    off_diag_frac = torch.where(nonzero, 1.0 - diag_e, zeros)
+    cos_to_eye = torch.where(nonzero, diag.sum(dim=-1) / (total.sqrt() * math.sqrt(d_h)), zeros)
 
     neg_mask = bf < 0.0
     neg_frac = neg_mask.to(torch.float64).mean(dim=(-2, -1))
-    neg_e = (sq * neg_mask.to(torch.float64)).sum(dim=(-2, -1)) / total
+    neg_e = torch.where(nonzero, (sq * neg_mask.to(torch.float64)).sum(dim=(-2, -1)) / total, zeros)
 
-    row_e = sq.sum(dim=-1).clamp_min(1e-12)
-    col_e = sq.sum(dim=-2).clamp_min(1e-12)
-    row_top1 = (sq.max(dim=-1).values / row_e).mean(dim=-1)
-    col_top1 = (sq.max(dim=-2).values / col_e).mean(dim=-1)
+    bf_n_abs = bf_n.abs()
+    row_scale = bf_n_abs.amax(dim=-1, keepdim=True)
+    row_nz = row_scale > 0.0
+    row_sq = (bf_n_abs / torch.where(row_nz, row_scale, torch.ones_like(row_scale))).square()
+    row_e = row_sq.sum(dim=-1).clamp_min(1e-12)
+    row_nz_1d = row_nz.squeeze(-1)
+    row_zeros = torch.zeros_like(row_e)
+    row_top1 = torch.where(row_nz_1d, row_sq.max(dim=-1).values / row_e, row_zeros).mean(dim=-1)
+    row_pr = torch.where(
+        row_nz_1d, row_e.square() / row_sq.square().sum(dim=-1).clamp_min(1e-12), row_zeros
+    ).mean(dim=-1)
 
-    row_pr = participation_ratio(bf, dim=-1, order="l2").mean(dim=-1)
-    col_pr = participation_ratio(bf, dim=-2, order="l2").mean(dim=-1)
+    col_scale = bf_n_abs.amax(dim=-2, keepdim=True)
+    col_nz = col_scale > 0.0
+    col_sq = (bf_n_abs / torch.where(col_nz, col_scale, torch.ones_like(col_scale))).square()
+    col_e = col_sq.sum(dim=-2).clamp_min(1e-12)
+    col_nz_1d = col_nz.squeeze(-2)
+    col_zeros = torch.zeros_like(col_e)
+    col_top1 = torch.where(col_nz_1d, col_sq.max(dim=-2).values / col_e, col_zeros).mean(dim=-1)
+    col_pr = torch.where(
+        col_nz_1d, col_e.square() / col_sq.square().sum(dim=-2).clamp_min(1e-12), col_zeros
+    ).mean(dim=-1)
 
-    sv = torch.linalg.svdvals(bf)
-    sv_pr = participation_ratio(sv, dim=-1, order="l2")
-    p_sv = sv.square()
-    p_sv = p_sv / p_sv.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    sv = torch.linalg.svdvals(bf_n)
+    sv_scale = sv.amax(dim=-1, keepdim=True)
+    sv_nz = sv_scale > 0.0
+    sv_n = sv / torch.where(sv_nz, sv_scale, torch.ones_like(sv_scale))
+    sv_sq = sv_n.square()
+    sv_sum = sv_sq.sum(dim=-1)
+    sv_nz_1d = sv_nz.squeeze(-1)
+    sv_pr = torch.where(
+        sv_nz_1d, sv_sum.square() / sv_sq.square().sum(dim=-1).clamp_min(1e-12), zeros
+    )
+    p_sv = sv_sq / sv_sum.unsqueeze(-1).clamp_min(1e-12)
     ent = -(p_sv * p_sv.clamp_min(1e-12).log()).sum(dim=-1)
-    eff_rank_frac = ent.exp() / d_h
+    eff_rank_frac = torch.where(nonzero, ent.exp() / d_h, zeros)
 
-    return {
-        "off_diag_frac": float(off_diag_frac.mean().item()),
-        "diag_E": float(diag_e.mean().item()),
-        "cos_to_eye": float(cos_to_eye.mean().item()),
-        "neg_frac": float(neg_frac.mean().item()),
-        "neg_E": float(neg_e.mean().item()),
-        "row_top1_energy": float(row_top1.mean().item()),
-        "col_top1_energy": float(col_top1.mean().item()),
-        "row_pr": float(row_pr.mean().item()),
-        "col_pr": float(col_pr.mean().item()),
-        "sv_pr": float(sv_pr.mean().item()),
-        "eff_rank_frac": float(eff_rank_frac.mean().item()),
-    }
+    vals = torch.stack(
+        (
+            off_diag_frac.mean(),
+            diag_e.mean(),
+            cos_to_eye.mean(),
+            neg_frac.mean(),
+            neg_e.mean(),
+            row_top1.mean(),
+            col_top1.mean(),
+            row_pr.mean(),
+            col_pr.mean(),
+            sv_pr.mean(),
+            eff_rank_frac.mean(),
+        )
+    ).tolist()
+    keys = (
+        "off_diag_frac",
+        "diag_E",
+        "cos_to_eye",
+        "neg_frac",
+        "neg_E",
+        "row_top1_energy",
+        "col_top1_energy",
+        "row_pr",
+        "col_pr",
+        "sv_pr",
+        "eff_rank_frac",
+    )
+    return {k: float(v) for k, v in zip(keys, vals)}
 
 
 @torch.no_grad()
@@ -570,12 +687,20 @@ def unroll_bgdn(
         qk = qk.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
     eye = torch.eye(T, dtype=w_dt, device=dev)
     L_mat = eye + bt[..., None] * (kk * gam * strict.to(w_dt))
-    L_inv = solve_triangular_lower_unit(L_mat, eye.expand_as(L_mat))
-
-    M_mat = L_inv * bt[..., None, :]
     W_mat = qk * gam
-    A_gdn = torch.matmul(W_mat, M_mat)
-    u_pseudo = torch.matmul(M_mat, vh)
+    if dev.type == "mps":
+        L_inv = solve_triangular_lower_unit(L_mat, eye.expand_as(L_mat))
+        M_mat = L_inv * bt[..., None, :]
+        A_gdn = torch.matmul(W_mat, M_mat)
+        u_pseudo = torch.matmul(M_mat, vh)
+    else:
+        Y = torch.linalg.solve_triangular(
+            L_mat.mT, W_mat.mT, upper=True, unitriangular=True
+        )
+        A_gdn = Y.mT * bt[..., None, :]
+        u_pseudo = torch.linalg.solve_triangular(
+            L_mat, bt[..., None] * vh, upper=False, unitriangular=True
+        )
 
     o_raw = torch.matmul(A_gdn, vh).transpose(1, 2)  # [B, T, H_v, D_v]
     inv_rms_o = torch.rsqrt(o_raw.square().mean(dim=-1, keepdim=True) + eps)
@@ -647,12 +772,29 @@ def bgdn_slot_to_ov_energy(
             factor = factor * un.output_norm.to(w_dt)
         g_sc = factor.permute(0, 2, 1, 3)  # [B, H_v, T, D_v]
 
+    t_chunk = 64
+    norm = max(1, B * T)
     for c0 in range(0, D_k, chunk_size):
         c1 = min(D_k, c0 + chunk_size)
-        ku = (kh[:, :, :, c0:c1, None] * uh[:, :, :, None, :]).reshape(B, H_v, T, (c1 - c0) * D_v)
-        acc = torch.matmul(gam, ku).reshape(B, H_v, T, c1 - c0, D_v)
-        contrib = qr[:, :, :, c0:c1, None] * acc
-        if g_sc is not None:
-            contrib = contrib * g_sc[:, :, :, None, :]
-        out[:, c0:c1, :] = contrib.square().mean(dim=(0, 2)).sqrt()
+        cc = c1 - c0
+        energy_acc = torch.zeros((H_v, cc, D_v), dtype=w_dt, device=un.u.device)
+        state: torch.Tensor | None = None
+        for t0 in range(0, T, t_chunk):
+            t1 = min(T, t0 + t_chunk)
+            tc = t1 - t0
+            ku = (
+                kh[:, :, t0:t1, c0:c1, None] * uh[:, :, t0:t1, None, :]
+            ).reshape(B, H_v, tc, cc * D_v)
+            local = torch.matmul(gam[:, :, t0:t1, t0:t1], ku).view(B, H_v, tc, cc, D_v)
+            if state is not None:
+                d_prev = gam[:, :, t0:t1, t0 - 1]
+                local.addcmul_(d_prev[:, :, :, None, None], state[:, :, None, :, :])
+            if t1 < T:
+                state = local[:, :, -1, :, :].clone()
+            local.mul_(qr[:, :, t0:t1, c0:c1, None])
+            if g_sc is not None:
+                local.mul_(g_sc[:, :, t0:t1, None, :])
+            local.square_()
+            energy_acc.add_(local.sum(dim=(0, 2)))
+        out[:, c0:c1, :] = (energy_acc / norm).sqrt()
     return out

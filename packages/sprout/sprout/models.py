@@ -16,7 +16,16 @@ from typing import Any, Literal, cast, overload
 import torch
 from torch import nn
 
-from .blocks import BGDNMixer, BlockRouter, BTGAAttention, HeadRMSNorm, RMSNorm, SwiGLUMLP
+from .blocks import (
+    BGDNMixer,
+    BlockRouter,
+    BTGAAttention,
+    HeadRMSNorm,
+    RMSNorm,
+    SwiGLUMLP,
+    compute_router_inv_rms,
+    should_cache_router_inv_rms,
+)
 from .optim import (
     BASE_NORMAL_INIT_STD,
     CONTROL_LR_SCALE,
@@ -37,7 +46,7 @@ class OrganismConfig:
 
     arch: ArchType = "btga"
     d_model: int = 8
-    n_layers: int = 2
+    n_layers: int = cast(int, None)
     n_heads: int = 2
     n_kv_heads: int | None = None
     btga_head_dim: int | None = None
@@ -79,8 +88,7 @@ class OrganismConfig:
         if self.btga_head_dim is None and self.d_model % self.n_heads != 0:
             if not (
                 self.arch == "bgdn"
-                and self.gdn_heads is not None
-                and self.gdn_head_dim is not None
+                and (self.gdn_heads is not None or self.gdn_head_dim is not None)
             ):
                 raise ValueError(
                     f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
@@ -94,6 +102,10 @@ class OrganismConfig:
         if self.mlp_dim < 0:
             raise ValueError(f"mlp_dim must be >= 0, got {self.mlp_dim}")
 
+        n_layers_explicit = self.n_layers is not None
+        if not n_layers_explicit:
+            self.n_layers = 2
+
         # Resolve block layout (n_blocks * layers_per_block == n_layers).
         if self.n_blocks is not None and self.layers_per_block is not None:
             if self.n_blocks < 1 or self.layers_per_block < 1:
@@ -102,7 +114,7 @@ class OrganismConfig:
                 )
             expected_l = self.n_blocks * self.layers_per_block
             if self.n_layers != expected_l:
-                if self.n_layers == 2:
+                if not n_layers_explicit:
                     self.n_layers = expected_l
                 else:
                     raise ValueError(
@@ -167,11 +179,23 @@ class OrganismConfig:
                     f"gdn_heads ({self.gdn_heads}) and gdn_head_dim ({self.gdn_head_dim}) must be >= 1"
                 )
         elif self.arch == "bgdn":
-            if self.gdn_heads is None:
+            if self.gdn_heads is None and self.gdn_head_dim is None:
                 self.gdn_heads = self.n_heads
-            if self.gdn_head_dim is None:
                 self.gdn_head_dim = self.d_model // self.n_heads
-            if self.gdn_heads < 1 or self.gdn_head_dim < 1:
+            elif self.gdn_heads is None:
+                assert self.gdn_head_dim is not None
+                if self.gdn_head_dim < 1 or self.d_model % self.gdn_head_dim != 0:
+                    raise ValueError(
+                        f"gdn_head_dim ({self.gdn_head_dim}) must divide d_model ({self.d_model})"
+                    )
+                self.gdn_heads = self.d_model // self.gdn_head_dim
+            elif self.gdn_head_dim is None:
+                if self.gdn_heads < 1 or self.d_model % self.gdn_heads != 0:
+                    raise ValueError(
+                        f"gdn_heads ({self.gdn_heads}) must divide d_model ({self.d_model})"
+                    )
+                self.gdn_head_dim = self.d_model // self.gdn_heads
+            elif self.gdn_heads < 1 or self.gdn_head_dim < 1:
                 raise ValueError(
                     f"gdn_heads ({self.gdn_heads}) and gdn_head_dim ({self.gdn_head_dim}) must be >= 1"
                 )
@@ -376,6 +400,7 @@ class OrganismBlock(nn.Module):
         opens: bool,
         return_cache: Literal[False] = False,
         last_only: bool = False,
+        bank_inv_rms: list[torch.Tensor] | None = None,
     ) -> torch.Tensor: ...
 
     @overload
@@ -387,6 +412,7 @@ class OrganismBlock(nn.Module):
         opens: bool,
         return_cache: Literal[True],
         last_only: bool = False,
+        bank_inv_rms: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, LayerCache]: ...
 
     def forward(
@@ -397,6 +423,7 @@ class OrganismBlock(nn.Module):
         opens: bool,
         return_cache: bool = False,
         last_only: bool = False,
+        bank_inv_rms: list[torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, LayerCache]:
         a_scale = self.branch_scale * self.attn_scale
 
@@ -424,12 +451,19 @@ class OrganismBlock(nn.Module):
                 resid_out = resid_mid
             return resid_out, self._make_cache(ac, mc, resid_mid, resid_out)
 
+        attn_inv_rms: list[torch.Tensor | None] | None
         if opens:
             attn_sources = banks
+            attn_inv_rms = None if bank_inv_rms is None else list(bank_inv_rms)
         else:
             assert cell_partial is not None
             attn_sources = [*banks, cell_partial]
-        x_attn = attn_sources[0] if self.attn_router is None else self.attn_router(attn_sources)
+            attn_inv_rms = None if bank_inv_rms is None else [*bank_inv_rms, None]
+        x_attn = (
+            attn_sources[0]
+            if self.attn_router is None
+            else self.attn_router(attn_sources, source_inv_rms=attn_inv_rms)
+        )
 
         if not return_cache:
             a = a_scale * self.attn(self.pre_attn_norm(x_attn), last_only=last_only)
@@ -445,7 +479,14 @@ class OrganismBlock(nn.Module):
                     and self.mlp_router is not None
                 )
                 mlp_banks = [s[:, -1:] for s in banks] if last_only else banks
-                x_mlp = self.mlp_router([*mlp_banks, partial])
+                mlp_inv_rms: list[torch.Tensor | None] | None
+                if bank_inv_rms is None:
+                    mlp_inv_rms = None
+                elif last_only:
+                    mlp_inv_rms = [*(r[:, -1:] for r in bank_inv_rms), None]
+                else:
+                    mlp_inv_rms = [*bank_inv_rms, None]
+                x_mlp = self.mlp_router([*mlp_banks, partial], source_inv_rms=mlp_inv_rms)
                 m = (self.branch_scale * self.mlp_scale) * self.mlp(self.pre_mlp_norm(x_mlp))
                 partial = partial + m
             return partial
@@ -464,7 +505,10 @@ class OrganismBlock(nn.Module):
                 and self.mlp_scale is not None
                 and self.mlp_router is not None
             )
-            x_mlp = self.mlp_router([*banks, resid_mid])
+            mlp_inv_rms_c: list[torch.Tensor | None] | None = (
+                None if bank_inv_rms is None else [*bank_inv_rms, None]
+            )
+            x_mlp = self.mlp_router([*banks, resid_mid], source_inv_rms=mlp_inv_rms_c)
             mlp_out, mc_raw = self.mlp(self.pre_mlp_norm(x_mlp), return_cache=True)
             mc = dict(mc_raw)
             resid_out = resid_mid + (self.branch_scale * self.mlp_scale) * mlp_out
@@ -576,20 +620,35 @@ class _TrunkBase(nn.Module):
         assert self.readout_router is not None
         k_blk = self.cfg.layers_per_block or self.cfg.n_layers
         banks: list[torch.Tensor] = [h]
+        cache_inv_rms = should_cache_router_inv_rms(h, 1 + (self.cfg.n_blocks or 1))
+        bank_inv_rms: list[torch.Tensor] | None = (
+            [compute_router_inv_rms(h, self.cfg.eps)] if cache_inv_rms else None
+        )
         partial: torch.Tensor | None = None
         for l, block in enumerate(self.blocks):
             is_last = (self.cfg.readout != "all") and (l == n_layers - 1)
             opens = (l % k_blk) == 0
-            partial = block(banks, partial, opens=opens, last_only=is_last)
+            partial = block(
+                banks, partial, opens=opens, last_only=is_last, bank_inv_rms=bank_inv_rms
+            )
             if (l + 1) % k_blk == 0 or l == n_layers - 1:
                 assert partial is not None
                 banks.append(partial)
+                if bank_inv_rms is not None:
+                    bank_inv_rms.append(compute_router_inv_rms(partial, self.cfg.eps))
                 partial = None
         if self.cfg.readout == "all":
-            h_top = self.readout_router(banks)
+            h_top = self.readout_router(
+                banks, source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
+            )
         else:
             ro_sources = [s[:, -1:] if s.shape[1] > 1 else s for s in banks]
-            h_top = self.readout_router(ro_sources)[:, 0]
+            ro_inv_rms: list[torch.Tensor | None] | None = (
+                None
+                if bank_inv_rms is None
+                else [r[:, -1:] if r.shape[1] > 1 else r for r in bank_inv_rms]
+            )
+            h_top = self.readout_router(ro_sources, source_inv_rms=ro_inv_rms)[:, 0]
         return self._readout_logits(h_top)[0]
 
     def forward_with_cache(self, x: torch.Tensor) -> tuple[torch.Tensor, ModelCache]:
@@ -607,16 +666,26 @@ class _TrunkBase(nn.Module):
         assert self.readout_router is not None
         k_blk = self.cfg.layers_per_block or self.cfg.n_layers
         banks: list[torch.Tensor] = [h]
+        cache_inv_rms = should_cache_router_inv_rms(h, 1 + (self.cfg.n_blocks or 1))
+        bank_inv_rms: list[torch.Tensor] | None = (
+            [compute_router_inv_rms(h, self.cfg.eps)] if cache_inv_rms else None
+        )
         partial: torch.Tensor | None = None
         for l, block in enumerate(self.blocks):
             opens = (l % k_blk) == 0
-            partial, lc = block(banks, partial, opens=opens, return_cache=True)
+            partial, lc = block(
+                banks, partial, opens=opens, return_cache=True, bank_inv_rms=bank_inv_rms
+            )
             layer_caches.append(lc)
             if (l + 1) % k_blk == 0 or l == n_layers - 1:
                 assert partial is not None
                 banks.append(partial)
+                if bank_inv_rms is not None:
+                    bank_inv_rms.append(compute_router_inv_rms(partial, self.cfg.eps))
                 partial = None
-        h_all = self.readout_router(banks)
+        h_all = self.readout_router(
+            banks, source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
+        )
         h_top = h_all if self.cfg.readout == "all" else h_all[:, -1]
         out, final_h = self._readout_logits(h_top)
         return out, ModelCache(layers=layer_caches, final_hidden=final_h)

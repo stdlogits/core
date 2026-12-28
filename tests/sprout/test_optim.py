@@ -448,8 +448,8 @@ def test_normuonh_shared_scratch_mixed_dtype_foreach_and_many_shapes(
     import sprout.optim as optim_mod
 
     torch.manual_seed(61)
-    # 10 distinct canonical shapes -> tests shared scratch sizing AND no Dynamo cache-limit-8 crash.
-    shapes = [(8 + 2 * i, 6 + i) for i in range(10)]
+    # 10 distinct canonical shapes + one wide matrix so both zero-copy singleton and scratch paths run.
+    shapes = [(8 + 2 * i, 6 + i) for i in range(10)] + [(6, 12)]
     params_eager = [nn.Parameter(torch.randn(r, c)) for r, c in shapes]
     params_comp = [nn.Parameter(p.detach().clone()) for p in params_eager]
 
@@ -484,9 +484,10 @@ def test_normuonh_shared_scratch_mixed_dtype_foreach_and_many_shapes(
     assert list(opt_e._grad_scratch.keys()) == [(torch.device("cpu"), torch.float32)]
     assert opt_e._grad_scratch[(torch.device("cpu"), torch.float32)].numel() == max_bucket_numel
 
-    # Compiled optimizer uses native BF16 grad scratch (fusing FP32 cast inside compiled kernel).
+    # Compiled optimizer skips _grad_scratch for untransposed contiguous singletons, so its
+    # native BF16 scratch is sized only to the wide (6, 12) matrix (72 elements).
     assert list(opt_c._grad_scratch.keys()) == [(torch.device("cpu"), torch.bfloat16)]
-    assert opt_c._grad_scratch[(torch.device("cpu"), torch.bfloat16)].numel() == max_bucket_numel
+    assert opt_c._grad_scratch[(torch.device("cpu"), torch.bfloat16)].numel() == 6 * 12
 
     for pe, pc in zip(params_eager, params_comp):
         assert torch.allclose(
@@ -824,5 +825,224 @@ def test_normuonh_compile_bumps_dynamo_cache_size_limit() -> None:
         dynamo_cfg.cache_size_limit = 64
         NorMuonH([w], compile=True)
         assert int(dynamo_cfg.cache_size_limit) == 64
+
+        dynamo_cfg.cache_size_limit = 8
+        NAdam([w], compile=True)
+        assert int(dynamo_cfg.cache_size_limit) >= 32
     finally:
         dynamo_cfg.cache_size_limit = orig_limit
+
+
+def test_normuonh_and_nadam_add_param_group_hyperparam_mutations_and_closure() -> None:
+    torch.manual_seed(301)
+    # 1. NorMuonH: add_param_group after materialize() must update newly added parameter.
+    p1 = nn.Parameter(torch.randn(8, 6))
+    p2 = nn.Parameter(torch.randn(8, 6))
+    p2_init = p2.detach().clone()
+    opt_m = NorMuonH([{"params": [p1], "lr": 0.1, "hyperball": True}])
+    opt_m.materialize()
+    opt_m.add_param_group({"params": [p2], "lr": 0.1, "hyperball": True})
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    opt_m.step()
+    assert not torch.equal(p2.detach(), p2_init)
+
+    # 2. NorMuonH: mutating hyperball=True -> False after materialize/step stops sphere retraction.
+    r1_before = p1.detach().norm().item()
+    opt_m.param_groups[0]["hyperball"] = False
+    for _ in range(3):
+        p1.grad = -p1.detach().clone()  # radial outward gradient
+        p2.grad = torch.randn_like(p2)
+        opt_m.step()
+    assert abs(p1.detach().norm().item() - r1_before) > 1e-2
+
+    # 3. NorMuonH: standard PyTorch closure calling backward() succeeds.
+    def closure_m() -> float:
+        opt_m.zero_grad()
+        loss = (p1.square().sum() + p2.square().sum()) * 0.5
+        loss.backward()
+        return float(loss.item())
+
+    loss_m = opt_m.step(closure_m)
+    assert loss_m is not None and math.isfinite(loss_m)
+
+    # 4. NAdam: add_param_group after materialize(), min_val mutation, and closure().
+    v1 = nn.Parameter(torch.full((8,), 0.2))
+    v2 = nn.Parameter(torch.full((8,), 0.2))
+    v2_init = v2.detach().clone()
+    opt_n = NAdam([{"params": [v1], "lr": 0.5, "min_val": 0.1}])
+    opt_n.materialize()
+    opt_n.add_param_group({"params": [v2], "lr": 0.5, "min_val": None})
+    v1.grad = torch.full_like(v1, 5.0)
+    v2.grad = torch.full_like(v2, 5.0)
+    opt_n.step()
+    assert not torch.equal(v2.detach(), v2_init)
+    assert (v1.detach() >= 0.1 - 1e-6).all()
+
+    opt_n.param_groups[0]["min_val"] = None
+    for _ in range(5):
+        v1.grad = torch.full_like(v1, 10.0)
+        v2.grad = torch.full_like(v2, 1.0)
+        opt_n.step()
+    assert (v1.detach() < 0.0).all()
+
+    def closure_n() -> float:
+        opt_n.zero_grad()
+        loss = (v1.square().sum() + v2.square().sum()) * 0.5
+        loss.backward()
+        return float(loss.item())
+
+    loss_n = opt_n.step(closure_n)
+    assert loss_n is not None and math.isfinite(loss_n)
+
+
+def test_normuonh_pure_free_norm_bucket_matches_mixed_bucket() -> None:
+    torch.manual_seed(302)
+    c_pure = nn.Parameter(torch.randn(10, 6))
+    c_mix = nn.Parameter(c_pure.detach().clone())
+    hb = nn.Parameter(torch.randn(10, 6))
+
+    opt_pure = NorMuonH([{"params": [c_pure], "lr": 0.05, "hyperball": False}])
+    opt_mix = NorMuonH(
+        [
+            {"params": [hb], "lr": 0.05, "hyperball": True},
+            {"params": [c_mix], "lr": 0.05, "hyperball": False},
+        ]
+    )
+    for _ in range(4):
+        g = torch.randn_like(c_pure)
+        c_pure.grad = g.clone()
+        c_mix.grad = g.clone()
+        hb.grad = torch.randn_like(hb)
+        opt_pure.step()
+        opt_mix.step()
+
+    assert torch.allclose(c_pure.detach(), c_mix.detach(), atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.mps
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_normuonh_mps_bf16_ns_preserves_sphere() -> None:
+    dev = torch.device("mps")
+    torch.manual_seed(303)
+    w = nn.Parameter(torch.randn(32, 16, device=dev, dtype=torch.float32))
+    r0 = w.detach().norm().item()
+    opt = NorMuonH([w], lr=0.05, hyperball=True, bf16_ns=True)
+    opt.materialize()
+    with torch.no_grad():
+        w.data = w.data.to(torch.bfloat16)
+    for _ in range(5):
+        w.grad = torch.randn_like(w)
+        opt.step()
+    assert abs(opt.state[w]["master"].norm().item() - r0) < 1e-4
+
+
+def test_normuonh_hyperball_tiny_grad_no_step_and_all_hyperball_parity() -> None:
+    from sprout.optim import _NORMUONH_MAX_BUCKET_ELEMENTS
+
+    torch.manual_seed(304)
+    # 1. Tiny noise gradient (eps < u_norm <= tiny) must take zero step for both Hyperball & free-norm.
+    w_hb = nn.Parameter(torch.randn(8, 8))
+    w_free = nn.Parameter(w_hb.detach().clone())
+    w_mix_hb = nn.Parameter(w_hb.detach().clone())
+    w_mix_free = nn.Parameter(w_hb.detach().clone())
+
+    opt_hb = NorMuonH([w_hb], lr=0.1, hyperball=True)
+    opt_free = NorMuonH([w_free], lr=0.1, hyperball=False)
+    opt_mix = NorMuonH(
+        [
+            {"params": [w_mix_hb], "lr": 0.1, "hyperball": True},
+            {"params": [w_mix_free], "lr": 0.1, "hyperball": False},
+        ]
+    )
+
+    g_tiny = torch.randn(8, 8) * 1e-24
+    snap = w_hb.detach().clone()
+    for p in (w_hb, w_free, w_mix_hb, w_mix_free):
+        p.grad = g_tiny.clone()
+    opt_hb.step()
+    opt_free.step()
+    opt_mix.step()
+    assert torch.equal(w_hb.detach(), snap)
+    assert torch.equal(w_free.detach(), snap)
+    assert torch.equal(w_mix_hb.detach(), snap)
+    assert torch.equal(w_mix_free.detach(), snap)
+
+    # 2. Pure all_hyperball bucket matches mixed Hyperball+free-norm bucket exactly.
+    hb_pure = nn.Parameter(torch.randn(10, 6))
+    hb_mix = nn.Parameter(hb_pure.detach().clone())
+    ctrl = nn.Parameter(torch.randn(10, 6))
+
+    opt_all_hb = NorMuonH([{"params": [hb_pure], "lr": 0.05, "hyperball": True}])
+    opt_mixed = NorMuonH(
+        [
+            {"params": [hb_mix], "lr": 0.05, "hyperball": True},
+            {"params": [ctrl], "lr": 0.05, "hyperball": False},
+        ]
+    )
+    for _ in range(4):
+        g = torch.randn_like(hb_pure)
+        hb_pure.grad = g.clone()
+        hb_mix.grad = g.clone()
+        ctrl.grad = torch.randn_like(ctrl)
+        opt_all_hb.step()
+        opt_mixed.step()
+    assert torch.allclose(hb_pure.detach(), hb_mix.detach(), atol=1e-6, rtol=1e-6)
+
+    # 3. Default bucket cap accommodates multi-matrix Sprout-micro MLP buckets (6656 x 1536 = 10.22M).
+    assert _NORMUONH_MAX_BUCKET_ELEMENTS >= 32 * 1024 * 1024
+
+
+def test_normuonh_spectral_norm_and_baddbmm_ns_parity() -> None:
+    from sprout.optim import NS_COEFFS, _newton_schulz_batched, _spectral_norm_batched
+
+    torch.manual_seed(305)
+    mat = torch.randn(4, 24, 12)
+    vec = torch.randn(4, 12)
+    vec = vec / vec.norm(dim=-1, keepdim=True)
+    sigma, v_out = _spectral_norm_batched(mat, vec, eps=1e-8)
+
+    # Exact parity against explicit transposed power-iteration reference.
+    row_ref = torch.linalg.vector_norm(mat, dim=-1).argmax(dim=-1)
+    restart_ref = mat.gather(1, row_ref[:, None, None].expand(-1, 1, mat.shape[-1])).squeeze(1)
+    restart_ref = restart_ref / restart_ref.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    warm_img = torch.bmm(mat, vec.unsqueeze(-1)).squeeze(-1)
+    rest_img = torch.bmm(mat, restart_ref.unsqueeze(-1)).squeeze(-1)
+    img = torch.where(
+        warm_img.square().sum(dim=-1, keepdim=True) > rest_img.square().sum(dim=-1, keepdim=True),
+        warm_img,
+        rest_img,
+    )
+    cur = vec
+    for it in range(3):
+        if it:
+            img = torch.bmm(mat, cur.unsqueeze(-1)).squeeze(-1)
+        left = img / img.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        cur = torch.bmm(mat.mT, left.unsqueeze(-1)).squeeze(-1)
+        cur = cur / cur.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    sigma_ref = torch.bmm(mat, cur.unsqueeze(-1)).squeeze(-1).norm(dim=-1, keepdim=True).unsqueeze(-1)
+    assert torch.allclose(sigma, sigma_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(v_out, cur, atol=1e-6, rtol=1e-6)
+
+    # Converges to true leading singular value with more steps.
+    sigma_conv, _ = _spectral_norm_batched(mat, vec, eps=1e-8, steps=30)
+    true_sigma = torch.linalg.svdvals(mat)[:, 0].view(4, 1, 1)
+    assert torch.allclose(sigma_conv, true_sigma, rtol=1e-3, atol=1e-3)
+
+    # baddbmm Newton-Schulz matches explicit polynomial formula to machine precision in FP32.
+    a, b, c = NS_COEFFS
+    x_ref = mat.mT
+    x_ref = x_ref / (x_ref.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    for _ in range(5):
+        g = torch.bmm(x_ref, x_ref.mT)
+        x_ref = a * x_ref + torch.bmm(b * g + c * torch.bmm(g, g), x_ref)
+    x_ref = x_ref.mT
+    x_new = _newton_schulz_batched(mat, 5, bf16_ns=False)
+    assert torch.allclose(x_new, x_ref, atol=1e-6, rtol=1e-6)
+
+    if torch.backends.mps.is_available():
+        s_mps, v_mps = _spectral_norm_batched(mat.to("mps"), vec.to("mps"), eps=1e-8)
+        assert torch.allclose(s_mps.cpu(), sigma, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(v_mps.cpu(), v_out, atol=1e-5, rtol=1e-5)
+        x_mps = _newton_schulz_batched(mat.to("mps"), 5, bf16_ns=False)
+        assert torch.allclose(x_mps.cpu(), x_new, atol=1e-5, rtol=1e-5)

@@ -42,8 +42,8 @@ from relp.spec import (
 )
 
 _MATCH_RTOL = 3e-2
-_NORM_OFFSET_CACHE: weakref.WeakKeyDictionary[nn.Module, float] = weakref.WeakKeyDictionary()
-_NORM_OFFSET_LOCK = threading.Lock()
+_NORM_KIND_CACHE: weakref.WeakKeyDictionary[nn.Module, tuple[bool, float]] = weakref.WeakKeyDictionary()
+_NORM_KIND_LOCK = threading.Lock()
 _EMBED_SCALE_CACHE: weakref.WeakKeyDictionary[nn.Module, float] = weakref.WeakKeyDictionary()
 _EMBED_SCALE_LOCK = threading.Lock()
 _META_ZERO_CENTRED = frozenset({
@@ -389,6 +389,7 @@ def _zero_weight_offset(
     norm: nn.Module,
     x: torch.Tensor,
     normalized: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> float | None:
     weight = getattr(norm, "weight", None)
     if not isinstance(weight, torch.Tensor):
@@ -411,6 +412,8 @@ def _zero_weight_offset(
         return None
     if tuple(y.shape) != tuple(normalized.shape):
         return None
+    if bias is not None:
+        y = y - bias
     implied = y / normalized
     for offset in (0.0, 1.0):
         if bool(((implied - offset).abs() <= _MATCH_RTOL).all()):
@@ -429,6 +432,129 @@ def _norm_eps_of(norm: nn.Module) -> float:
     return float(eps)
 
 
+def probe_norm_kind(norm: nn.Module) -> tuple[bool, float]:
+    """Structurally detect ``(centred, offset)`` for an ``nn.Module`` norm.
+
+    Returns ``(True, offset)`` for LayerNorm (including custom non-``nn.LayerNorm`` implementations)
+    and ``(False, offset)`` for RMSNorm, where ``offset`` is ``0.0`` (scale ``w``) or ``1.0``
+    (zero-centred ``1 + w``). Cached per live module; never fires registered forward hooks.
+    """
+    if isinstance(norm, nn.LayerNorm):
+        return True, 0.0
+
+    with _NORM_KIND_LOCK:
+        cached = _NORM_KIND_CACHE.get(norm)
+    if cached is not None:
+        return cached
+
+    weight = getattr(norm, "weight", None)
+    bias = getattr(norm, "bias", None)
+    has_bias = isinstance(bias, torch.Tensor)
+
+    if isinstance(weight, torch.Tensor):
+        if weight.device.type == "meta" or not weight.is_floating_point():
+            res = (has_bias, 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0)
+            return res
+        dev = weight.device
+        dt = weight.dtype
+        shape = (2, *tuple(weight.shape))
+    else:
+        ns = getattr(norm, "normalized_shape", None)
+        if isinstance(ns, (tuple, list)) and len(ns) > 0:
+            shape = (2, *(int(s) for s in ns))
+        else:
+            dim = getattr(norm, "dim", getattr(norm, "hidden_size", 8))
+            shape = (2, int(dim))
+        if isinstance(bias, torch.Tensor) and bias.device.type != "meta" and bias.is_floating_point():
+            dev, dt = bias.device, bias.dtype
+        else:
+            p = next(norm.parameters(), None)
+            if p is None:
+                p = next(norm.buffers(), None)
+            if p is not None and p.device.type == "meta":
+                return has_bias, 0.0
+            dev = p.device if p is not None else torch.device("cpu")
+            dt = p.dtype if (p is not None and p.is_floating_point()) else torch.float32
+
+    eps = _norm_eps_of(norm)
+    # Shift by +2.5 so mean is nonzero and centred (LN) vs uncentred (RMS) norms separate cleanly.
+    x_cpu = _probe_tensor(shape) + 2.5
+    x_dev = x_cpu.to(device=dev, dtype=dt)
+    try:
+        with torch.no_grad():
+            y = cast(torch.Tensor, norm.forward(x_dev)).float().cpu()
+    except Exception:
+        res = (has_bias, 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0)
+        with _NORM_KIND_LOCK:
+            _NORM_KIND_CACHE[norm] = res
+        return res
+
+    x_ref = x_cpu.to(dtype=dt).float()
+    r_rms = torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + eps)
+    norm_rms = x_ref * r_rms
+    xc = x_ref - x_ref.mean(-1, keepdim=True)
+    r_ln = torch.rsqrt(xc.pow(2).mean(-1, keepdim=True) + eps)
+    norm_ln = xc * r_ln
+    b_cpu = bias.detach().float().cpu() if isinstance(bias, torch.Tensor) else None
+
+    if not isinstance(weight, torch.Tensor):
+        rms_err = float(((y - norm_rms).abs() / norm_rms.abs().clamp_min(1.0)).max())
+        ln_ref = norm_ln if b_cpu is None else (norm_ln + b_cpu)
+        ln_err = float(((y - ln_ref).abs() / ln_ref.abs().clamp_min(1.0)).max())
+        centred = ln_err <= _MATCH_RTOL and ln_err < rms_err
+        res = (centred, 0.0)
+        with _NORM_KIND_LOCK:
+            _NORM_KIND_CACHE[norm] = res
+        return res
+
+    w = weight.detach().float().cpu()
+    rms_fits: dict[float, float] = {}
+    ln_fits: dict[float, float] = {}
+    for cand in (0.0, 1.0):
+        gain = w + cand
+        if b_cpu is None:
+            y_rms = gain * norm_rms
+            err_rms = (y - y_rms).abs() / y_rms.abs().clamp_min(1.0)
+            if bool((err_rms <= _MATCH_RTOL).all()):
+                rms_fits[cand] = float(err_rms.median())
+        y_ln = gain * norm_ln + (0.0 if b_cpu is None else b_cpu)
+        err_ln = (y - y_ln).abs() / y_ln.abs().clamp_min(1.0)
+        if bool((err_ln <= _MATCH_RTOL).all()):
+            ln_fits[cand] = float(err_ln.median())
+
+    if rms_fits and not ln_fits:
+        if len(rms_fits) == 1:
+            offset = next(iter(rms_fits))
+        else:
+            probed = _zero_weight_offset(norm, x_dev, norm_rms)
+            offset = min(rms_fits, key=rms_fits.__getitem__) if probed is None else probed
+        res = (False, offset)
+    elif ln_fits and not rms_fits:
+        if len(ln_fits) == 1:
+            offset = next(iter(ln_fits))
+        else:
+            probed = _zero_weight_offset(norm, x_dev, norm_ln, bias=b_cpu)
+            offset = min(ln_fits, key=ln_fits.__getitem__) if probed is None else probed
+        res = (True, offset)
+    elif rms_fits and ln_fits:
+        # Both match only when gain == 0 everywhere (e.g. zero-initialized weight with offset 0).
+        best_rms = min(rms_fits.values())
+        best_ln = min(ln_fits.values())
+        if best_ln < best_rms:
+            offset = min(ln_fits, key=ln_fits.__getitem__)
+            res = (True, offset)
+        else:
+            probed = _zero_weight_offset(norm, x_dev, norm_rms)
+            offset = min(rms_fits, key=rms_fits.__getitem__) if probed is None else probed
+            res = (False, offset)
+    else:
+        res = (has_bias, 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0)
+
+    with _NORM_KIND_LOCK:
+        _NORM_KIND_CACHE[norm] = res
+    return res
+
+
 def probe_norm_offset(norm: nn.Module) -> float:
     """Structurally detect whether an RMSNorm multiplies by ``w`` (``0.0``) or ``1 + w`` (``1.0``).
 
@@ -436,56 +562,7 @@ def probe_norm_offset(norm: nn.Module) -> float:
     back to zero-weight ``functional_call`` if gains are so large that ``w`` and ``1 + w`` both
     fit within bf16 rounding). LayerNorms and weightless norms return ``0.0`` immediately.
     """
-    if isinstance(norm, nn.LayerNorm):
-        return 0.0
-    weight = getattr(norm, "weight", None)
-    if not isinstance(weight, torch.Tensor):
-        return 0.0
-    if weight.device.type == "meta" or not weight.is_floating_point():
-        return 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0
-
-    with _NORM_OFFSET_LOCK:
-        cached = _NORM_OFFSET_CACHE.get(norm)
-    if cached is not None:
-        return cached
-
-    eps = _norm_eps_of(norm)
-    shape = (2, *tuple(weight.shape))
-    x_cpu = _probe_tensor(shape)
-    x_dev = x_cpu.to(device=weight.device, dtype=weight.dtype)
-    try:
-        with torch.no_grad():
-            y = cast(torch.Tensor, norm.forward(x_dev)).float().cpu()
-    except Exception:
-        offset = 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0
-        with _NORM_OFFSET_LOCK:
-            _NORM_OFFSET_CACHE[norm] = offset
-        return offset
-
-    x_ref = x_cpu.to(dtype=weight.dtype).float()
-    r = torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + eps)
-    normalized = x_ref * r
-    implied = y / normalized
-    w = weight.detach().float().cpu()
-
-    fits: dict[float, float] = {}
-    for cand in (0.0, 1.0):
-        gain = w + cand
-        err = (implied - gain).abs() / gain.abs().clamp_min(1.0)
-        if bool((err <= _MATCH_RTOL).all()):
-            fits[cand] = float(err.median())
-
-    if len(fits) == 1:
-        offset = next(iter(fits))
-    elif len(fits) > 1:
-        probed = _zero_weight_offset(norm, x_dev, normalized)
-        offset = min(fits, key=fits.__getitem__) if probed is None else probed
-    else:
-        offset = 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0
-
-    with _NORM_OFFSET_LOCK:
-        _NORM_OFFSET_CACHE[norm] = offset
-    return offset
+    return probe_norm_kind(norm)[1]
 
 
 def norm_to_spec(norm: nn.Module | torch.Tensor | None, *, default_eps: float = 1e-6) -> NormSpec | None:
@@ -503,10 +580,13 @@ def norm_to_spec(norm: nn.Module | torch.Tensor | None, *, default_eps: float = 
         )
     eps = _norm_eps_of(norm)
     weight = getattr(norm, "weight", None)
+    bias = proj_bias(norm)
+    centred, offset = probe_norm_kind(norm)
+    if not centred and bias is not None:
+        raise ValueError(f"{type(norm).__name__}: RMSNorm bias is not supported")
     if not isinstance(weight, torch.Tensor):
-        return NormSpec(weight=None, eps=eps, centred=False)
-    offset = probe_norm_offset(norm)
-    return NormSpec(weight=weight, eps=eps, centred=False, offset=offset)
+        return NormSpec(weight=None, eps=eps, centred=centred, bias=bias if centred else None)
+    return NormSpec(weight=weight, eps=eps, centred=centred, bias=bias if centred else None, offset=offset)
 
 
 # ------------------------------------------------------------------ activation & component adapters
@@ -626,6 +706,9 @@ def _probe_embed_scale(emb: nn.Module | None, stack: nn.Module) -> float:
 def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
     """Convert a Gated DeltaNet / bGDN ``nn.Module`` into a pure-tensor :class:`DeltaNetSpec`."""
     if hasattr(la, "in_proj_qkv"):
+        for pname in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
+            if proj_bias(cast(nn.Module, getattr(la, pname))) is not None:
+                raise ValueError(f"{type(la).__name__}: DeltaNet {pname} bias is not supported")
         w_qkv = proj_weight(cast(nn.Module, la.in_proj_qkv))
         w_z = proj_weight(cast(nn.Module, la.in_proj_z))
         w_b = proj_weight(cast(nn.Module, la.in_proj_b))
@@ -634,6 +717,9 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
         out_norm_mod = getattr(la, "norm", None)
         beta_scale = 2.0 if getattr(la, "allow_neg_eigval", False) else 1.0
     elif hasattr(la, "q_proj"):
+        for pname in ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "a_proj", "o_proj"):
+            if proj_bias(cast(nn.Module, getattr(la, pname))) is not None:
+                raise ValueError(f"{type(la).__name__}: DeltaNet {pname} bias is not supported")
         qw = proj_weight(cast(nn.Module, la.q_proj))
         kw = proj_weight(cast(nn.Module, la.k_proj))
         vw = proj_weight(cast(nn.Module, la.v_proj))
@@ -758,6 +844,8 @@ def attention_to_spec(
 
     if hasattr(at, "sliding_window"):
         sw_raw = getattr(at, "sliding_window")
+    elif config is not None and getattr(config, "use_sliding_window", True) is False:
+        sw_raw = None
     else:
         sw_raw = getattr(config, "sliding_window", None) if config is not None else None
     sliding_window = None if sw_raw is None else int(sw_raw)
@@ -845,6 +933,8 @@ def mlp_to_spec(mlp: nn.Module) -> DenseMLPSpec | MoESpec:
         router = cast(nn.Module, getattr(mlp, "gate"))
         shared_mod = getattr(mlp, "shared_expert", None)
         shared_gate_mod = getattr(mlp, "shared_expert_gate", None)
+        if isinstance(shared_gate_mod, nn.Module) and proj_bias(shared_gate_mod) is not None:
+            raise ValueError(f"{type(mlp).__name__}: shared_expert_gate bias is not supported")
         return MoESpec(
             router_w=proj_weight(router),
             router_b=proj_bias(router),
@@ -1137,6 +1227,7 @@ __all__ = [
     "module",
     "norm_to_spec",
     "parts",
+    "probe_norm_kind",
     "probe_norm_offset",
     "proj_bias",
     "proj_weight",

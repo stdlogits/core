@@ -28,14 +28,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from relp._device import promote_work_dtype
+from relp._device import no_tf32, promote_work_dtype
 from relp.adapters import from_module
+from relp.kernels import cuda as cuda_kernels
+from relp.kernels import mps as mps_kernels
 from relp.layers.deltanet import _decays, _unit_tril_inv
 from relp.layers.norms import CHUNK
 from relp.ops import (
     _DELTA_CHUNK_THRESHOLD,
+    _GroupedLinearWorkFn,
+    _RelpGatedHalfFn,
     _apply_rope,
     _causal_depthwise_conv_diff,
+    _grouped_mm_compatible,
     _linear_work,
     _resolve_rope,
     relp_act,
@@ -43,7 +48,6 @@ from relp.ops import (
     relp_norm,
     relp_silu,
 )
-from relp.rules import act_factor, apply_act
 from relp.spec import (
     AttentionSpec,
     BlockSpec,
@@ -145,9 +149,29 @@ def _build_attn_mask_add(
     return torch.zeros((1, 1, T, T), device=device, dtype=work).masked_fill(blocked, float("-inf"))
 
 
-def _attn_head_chunk(T: int) -> int:
-    """Head chunk size bounding transient ``[B, hc, T, T]`` attention buffers."""
-    return 1 if T >= 2048 else 4
+_GL_TENSOR_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _gauss_legendre_01_tensors(n: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (n, device)
+    cached = _GL_TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    nodes, weights = _gauss_legendre_01(n)
+    nt = torch.tensor(nodes, device=device, dtype=torch.float32)
+    wt = torch.tensor(weights, device=device, dtype=torch.float32)
+    _GL_TENSOR_CACHE[key] = (nt, wt)
+    return nt, wt
+
+
+def _attn_head_chunk(T: int, B: int = 1, Hq: int | None = None) -> int:
+    """Head chunk size bounding transient ``[B, hc, T, T]`` attention buffers (~16 MB budget)."""
+    if T <= 0:
+        return 1
+    budget = 16 * 1024 * 1024
+    hc = max(1, budget // max(1, B * T * T * 4))
+    cap = 16 if Hq is None else min(32, Hq)
+    return min(hc, cap)
 
 
 def _iter_head_chunks(Hq: int, Hk: int, hc: int) -> Iterator[tuple[int, int, int, int]]:
@@ -207,7 +231,7 @@ def _chunked_attn_forward(
     B, Hq, T, hd = q0.shape
     Hk = int(k0.shape[1])
     dv_dim = int(v0.shape[-1])
-    hc = _attn_head_chunk(T)
+    hc = _attn_head_chunk(T, B, Hq)
     if mask_add is None and (causal or sliding_window is not None):
         mask_add = _build_attn_mask_add(T, q0.device, q0.dtype, causal=causal, sliding_window=sliding_window)
     o = torch.empty((B, Hq, T, dv_dim), device=q0.device, dtype=q0.dtype)
@@ -238,8 +262,9 @@ def _chunked_attn_forward(
 class _FreezeRoutingAttnFn(torch.autograd.Function):
     """Memory-lean freeze-routing softmax attention saving only ``(q0, k0)`` (zero ``[B, Hq, T, T]`` tensors).
 
-    Recomputes attention probabilities in head chunks inside ``backward()`` to compute
-    ``dv = sum_q probs^T @ grad_out``.
+    When ``probs_cap`` is already materialized (``capture_internals=True``), reuses it directly in
+    ``backward()`` instead of recomputing ``q @ k^T`` and ``softmax``; otherwise recomputes
+    attention probabilities in head chunks inside ``backward()``.
     """
 
     @staticmethod
@@ -255,6 +280,7 @@ class _FreezeRoutingAttnFn(torch.autograd.Function):
         logit_softcap: float | None,
         causal: bool,
         sliding_window: int | None,
+        probs_cap: torch.Tensor | None = None,
     ) -> torch.Tensor:
         q_det = q0.detach()
         k_det = k0.detach()
@@ -282,14 +308,19 @@ class _FreezeRoutingAttnFn(torch.autograd.Function):
         ctx.causal = bool(causal)
         ctx.sliding_window = sliding_window
         ctx.v_dtype = v.dtype
+        ctx.Hk = int(k_det.shape[1])
+        ctx.has_probs_cap = probs_cap is not None
         ctx.has_pos_bias = pb_det is not None
         ctx.has_mask_add = ma_det is not None
-        saved: list[torch.Tensor] = [q_det, k_det]
-        if pb_det is not None:
-            saved.append(pb_det)
-        if ma_det is not None:
-            saved.append(ma_det)
-        ctx.save_for_backward(*saved)
+        if probs_cap is not None:
+            ctx.save_for_backward(probs_cap.detach())
+        else:
+            saved: list[torch.Tensor] = [q_det, k_det]
+            if pb_det is not None:
+                saved.append(pb_det)
+            if ma_det is not None:
+                saved.append(ma_det)
+            ctx.save_for_backward(*saved)
         return o_out
 
     @staticmethod
@@ -307,9 +338,27 @@ class _FreezeRoutingAttnFn(torch.autograd.Function):
         None,
         None,
         None,
+        None,
     ]:
         if not ctx.needs_input_grad[0]:
-            return None, None, None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None, None, None
+        if ctx.has_probs_cap:
+            (probs_cap,) = ctx.saved_tensors
+            with torch.no_grad():
+                G = grad_out if grad_out.dtype == probs_cap.dtype else grad_out.to(probs_cap.dtype)
+                B, Hq, T, _ = probs_cap.shape
+                Hk: int = ctx.Hk
+                if Hq == Hk:
+                    dv = torch.matmul(probs_cap.transpose(-1, -2), G)
+                else:
+                    g = Hq // Hk
+                    dv = torch.matmul(
+                        probs_cap.view(B, Hk, g, T, T).transpose(-1, -2),
+                        G.view(B, Hk, g, T, int(G.shape[-1])),
+                    ).sum(dim=2)
+                dv_out = dv if dv.dtype == ctx.v_dtype else dv.to(ctx.v_dtype)
+            return dv_out, None, None, None, None, None, None, None, None, None, None
+
         saved = ctx.saved_tensors
         q0, k0 = saved[0], saved[1]
         idx = 2
@@ -326,7 +375,7 @@ class _FreezeRoutingAttnFn(torch.autograd.Function):
         B, Hq, T, hd = q0.shape
         Hk = int(k0.shape[1])
         dv_dim = int(grad_out.shape[-1])
-        hc = _attn_head_chunk(T)
+        hc = _attn_head_chunk(T, B, Hq)
 
         with torch.no_grad():
             G = grad_out if grad_out.dtype == q0.dtype else grad_out.to(q0.dtype)
@@ -359,7 +408,7 @@ class _FreezeRoutingAttnFn(torch.autograd.Function):
                 dv[:, k_s:k_e].add_(torch.matmul(probs.transpose(-1, -2), G_c).sum(dim=2))
 
             dv_out = dv if dv.dtype == ctx.v_dtype else dv.to(ctx.v_dtype)
-        return dv_out, None, None, None, None, None, None, None, None, None
+        return dv_out, None, None, None, None, None, None, None, None, None, None
 
 
 class _LooksSoftmaxFn(torch.autograd.Function):
@@ -439,8 +488,11 @@ class _LooksSoftmaxFn(torch.autograd.Function):
             G = grad_out if grad_out.dtype == q0.dtype else grad_out.to(q0.dtype)
             B, Hq, T, hd = q0.shape
             Hk = int(k0.shape[1])
-            hc = _attn_head_chunk(T)
-            if mask_add is None and (ctx.causal or ctx.sliding_window is not None):
+            hc = _attn_head_chunk(T, B, Hq)
+            use_mps_quad = q0.is_mps and q0.dtype == torch.float32 and mps_kernels.available()
+            use_cuda_quad = q0.is_cuda and q0.dtype == torch.float32 and cuda_kernels.available()
+            use_fused_quad = use_mps_quad or use_cuda_quad
+            if not use_fused_quad and mask_add is None and (ctx.causal or ctx.sliding_window is not None):
                 mask_add = _build_attn_mask_add(
                     T,
                     q0.device,
@@ -448,7 +500,13 @@ class _LooksSoftmaxFn(torch.autograd.Function):
                     causal=ctx.causal,
                     sliding_window=ctx.sliding_window,
                 )
-            nodes, weights = _gauss_legendre_01(look_nodes)
+            if use_fused_quad:
+                nodes_t, weights_t = _gauss_legendre_01_tensors(look_nodes, q0.device)
+                nodes_py: tuple[float, ...] = ()
+                weights_py: tuple[float, ...] = ()
+            else:
+                nodes_t = weights_t = None
+                nodes_py, weights_py = _gauss_legendre_01(look_nodes)
 
             dq = torch.empty_like(q0) if need_q else None
             dk = torch.zeros_like(k0) if need_k else None
@@ -468,33 +526,50 @@ class _LooksSoftmaxFn(torch.autograd.Function):
                 sr0 = torch.matmul(q_c, k_c.transpose(-1, -2)) * scaling
                 gv0 = torch.matmul(G_c, v_c.transpose(-1, -2)) if need_qk else None
 
-                a_bar = torch.zeros_like(sr0) if need_v else None
-                g_s = torch.zeros_like(sr0) if need_qk else None
+                if use_fused_quad:
+                    assert nodes_t is not None and weights_t is not None
+                    quad_fn = mps_kernels.looks_softmax_quad if use_mps_quad else cuda_kernels.looks_softmax_quad
+                    a_bar, g_s = quad_fn(
+                        sr0,
+                        gv0,
+                        pb_c,
+                        mask_c,
+                        nodes_t,
+                        weights_t,
+                        logit_softcap=logit_softcap,
+                        causal=bool(ctx.causal) if mask_c is None else False,
+                        sliding_window=ctx.sliding_window if mask_c is None else None,
+                        need_v=need_v,
+                        need_qk=need_qk,
+                    )
+                else:
+                    a_bar = torch.zeros_like(sr0) if need_v else None
+                    g_s = torch.zeros_like(sr0) if need_qk else None
 
-                for alpha, wn in zip(nodes, weights):
-                    a2 = alpha * alpha
-                    s_a = a2 * sr0
-                    if logit_softcap is not None:
-                        t = torch.tanh(s_a / logit_softcap)
-                        s_eff = logit_softcap * t
-                        ds_factor: torch.Tensor | float = 1.0 - t * t
-                    else:
-                        s_eff = s_a
-                        ds_factor = 1.0
-                    if pb_c is not None:
-                        s_eff = s_eff + pb_c
-                    if mask_c is not None:
-                        s_eff = s_eff + mask_c
-                    A = torch.softmax(s_eff, dim=-1)
-                    if a_bar is not None:
-                        a_bar.add_(A, alpha=wn)
-                    if g_s is not None and gv0 is not None:
-                        a_gv0 = A * gv0
-                        centered = gv0 - a_gv0.sum(dim=-1, keepdim=True)
-                        term = A * centered
-                        if isinstance(ds_factor, torch.Tensor):
-                            term = term * ds_factor
-                        g_s.add_(term, alpha=wn * a2)
+                    for alpha, wn in zip(nodes_py, weights_py):
+                        a2 = alpha * alpha
+                        s_a = a2 * sr0
+                        if logit_softcap is not None:
+                            t = torch.tanh(s_a / logit_softcap)
+                            s_eff = logit_softcap * t
+                            ds_factor: torch.Tensor | float = 1.0 - t * t
+                        else:
+                            s_eff = s_a
+                            ds_factor = 1.0
+                        if pb_c is not None:
+                            s_eff = s_eff + pb_c
+                        if mask_c is not None:
+                            s_eff = s_eff + mask_c
+                        A = torch.softmax(s_eff, dim=-1)
+                        if a_bar is not None:
+                            a_bar.add_(A, alpha=wn)
+                        if g_s is not None and gv0 is not None:
+                            a_gv0 = A * gv0
+                            centered = gv0 - a_gv0.sum(dim=-1, keepdim=True)
+                            term = A * centered
+                            if isinstance(ds_factor, torch.Tensor):
+                                term = term * ds_factor
+                            g_s.add_(term, alpha=wn * a2)
 
                 if dq is not None and g_s is not None:
                     dq[:, q_s:q_e] = (torch.matmul(g_s, k_c) * scaling).reshape(B, q_cnt, T, hd)
@@ -546,6 +621,60 @@ def _looks_softmax(
     )
 
 
+class _LinearLiveSliceWorkFn(torch.autograd.Function):
+    """Forward computes full ``F.linear(x, w, b)`` and returns the live sub-slice (saving original ``w``);
+    backward multiplies only the live rows of ``w`` (avoiding zero-grad GEMM FLOPs and extra weight copies)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        b: torch.Tensor | None,
+        work: torch.dtype,
+        n_groups: int,
+        n_parts: int,
+        live_part: int,
+        part_dim: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_w = x if x.dtype == work else x.to(work)
+        w_w = w if w.dtype == work else w.to(work)
+        b_w = None if b is None else (b if b.dtype == work else b.to(work))
+        full = F.linear(x_w, w_w, b_w)
+        full_v = full.view(*x.shape[:-1], n_groups, n_parts, part_dim)
+        live = full_v[..., live_part, :].contiguous()
+        ctx.work = work
+        ctx.x_dtype = x.dtype
+        ctx.n_groups = n_groups
+        ctx.n_parts = n_parts
+        ctx.live_part = live_part
+        ctx.part_dim = part_dim
+        ctx.save_for_backward(w)
+        ctx.mark_non_differentiable(full)
+        return live, full.detach()
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_live: torch.Tensor,
+        _grad_full: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, None, None, None, None, None, None, None]:
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None, None, None
+        (w,) = ctx.saved_tensors
+        work: torch.dtype = ctx.work
+        go = (grad_live if grad_live.dtype == work else grad_live.to(work)).reshape(
+            *grad_live.shape[:-2], ctx.n_groups * ctx.part_dim
+        )
+        w_slice = w.view(ctx.n_groups, ctx.n_parts, ctx.part_dim, -1)[:, ctx.live_part]
+        w_w = (w_slice if w_slice.dtype == work else w_slice.to(work)).reshape(
+            ctx.n_groups * ctx.part_dim, -1
+        )
+        gx = torch.matmul(go, w_w)
+        grad_x = gx if gx.dtype == ctx.x_dtype else gx.to(ctx.x_dtype)
+        return grad_x, None, None, None, None, None, None, None
+
+
 def _conservative_attention(
     x: torch.Tensor,
     spec: AttentionSpec,
@@ -564,17 +693,21 @@ def _conservative_attention(
     if mode == "freeze_routing":
         if spec.wqkv is not None:
             if spec.wqkv_layout == "chunked":
-                with torch.no_grad():
-                    qkv_d = _linear_work(x.detach(), spec.wqkv, spec.bqkv, work)
-                    q_all, k_all, _ = qkv_d.chunk(3, dim=-1)
-                    q, k = q_all.view(B, T, Hq, hd), k_all.view(B, T, Hk, hd)
                 v_start = Hq * hd + Hk * hd
+                with torch.no_grad():
+                    bqk = None if spec.bqkv is None else spec.bqkv[:v_start]
+                    qk_d = _linear_work(x.detach(), spec.wqkv[:v_start], bqk, work)
+                    q_all, k_all = qk_d.split([Hq * hd, Hk * hd], dim=-1)
+                    q, k = q_all.view(B, T, Hq, hd), k_all.view(B, T, Hk, hd)
                 bv = None if spec.bqkv is None else spec.bqkv[v_start:]
                 v = _linear_work(x, spec.wqkv[v_start:], bv, work).view(B, T, Hk, hd)
             else:
-                qkv = _linear_work(x, spec.wqkv, spec.bqkv, work)
-                q_r, k_r, v = qkv.view(B, T, Hq, 3, hd).unbind(dim=3)
-                q, k = q_r.detach(), k_r.detach()
+                v, qkv_det = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    _LinearLiveSliceWorkFn.apply(x, spec.wqkv, spec.bqkv, work, Hq, 3, 2, hd),
+                )
+                q_r, k_r, _ = qkv_det.view(B, T, Hq, 3, hd).unbind(dim=3)
+                q, k = q_r, k_r
         else:
             assert spec.wq is not None and spec.wk is not None
             with torch.no_grad():
@@ -596,7 +729,7 @@ def _conservative_attention(
                 v = _linear_work(x, spec.wv, spec.bv, work).view(B, T, Hk, hd)
 
         with torch.no_grad():
-            if spec.key_shift_dims > 0:
+            if spec.key_shift_dims > 0 and T > 0:
                 ks = spec.key_shift_dims
                 k = torch.cat((F.pad(k[:, :-1, :, :ks], (0, 0, 0, 0, 1, 0)), k[:, :, :, ks:]), dim=-1)
             if spec.qk_silu:
@@ -623,9 +756,11 @@ def _conservative_attention(
         else:
             assert spec.wq is not None and spec.wk is not None
             if spec.gate_in_q:
-                qg = _linear_work(x, spec.wq, spec.bq, work).view(B, T, Hq, 2 * hd)
-                q = qg[..., :hd]
-                gate = qg[..., hd:].detach().reshape(B, T, Hq * hd)
+                q, qg_det = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    _LinearLiveSliceWorkFn.apply(x, spec.wq, spec.bq, work, Hq, 2, 0, hd),
+                )
+                gate = qg_det.view(B, T, Hq, 2 * hd)[..., hd:].reshape(B, T, Hq * hd)
             else:
                 q = _linear_work(x, spec.wq, spec.bq, work).view(B, T, Hq, hd)
                 if spec.w_gate is not None:
@@ -634,7 +769,7 @@ def _conservative_attention(
             k = _linear_work(x, spec.wk, spec.bk, work).view(B, T, Hk, hd)
             v = k if spec.wv is None else _linear_work(x, spec.wv, spec.bv, work).view(B, T, Hk, hd)
 
-        if spec.key_shift_dims > 0:
+        if spec.key_shift_dims > 0 and T > 0:
             ks = spec.key_shift_dims
             k = torch.cat((F.pad(k[:, :-1, :, :ks], (0, 0, 0, 0, 1, 0)), k[:, :, :, ks:]), dim=-1)
 
@@ -669,59 +804,87 @@ def _conservative_attention(
             pb_add = pb[:, :, :T, :T]
 
         if mask is not None:
-            if mask.dtype == torch.bool:
-                explicit_mask_add = torch.zeros(mask.shape, device=x.device, dtype=work).masked_fill(
-                    ~mask, float("-inf")
+            m4 = mask
+            if m4.ndim == 2:
+                m4 = m4[None, None]
+            elif m4.ndim == 3:
+                m4 = m4.unsqueeze(1) if m4.shape[0] == B else m4.unsqueeze(0)
+            if m4.dtype == torch.bool:
+                explicit_mask_add = torch.zeros(m4.shape, device=x.device, dtype=work).masked_fill(
+                    ~m4, float("-inf")
                 )
             else:
-                explicit_mask_add = mask.to(work).detach()
+                explicit_mask_add = m4.to(work).detach()
 
-        eff_causal = spec.causal if explicit_mask_add is None else False
-        eff_sw = spec.sliding_window if explicit_mask_add is None else None
-        o_actual, probs_cap = _chunked_attn_forward(
+    eff_causal = spec.causal if explicit_mask_add is None else False
+    eff_sw = spec.sliding_window if explicit_mask_add is None else None
+    probs_cap: torch.Tensor | None = None
+
+    use_sdpa = (
+        mode == "freeze_routing"
+        and spec.logit_softcap is None
+        and pb_add is None
+        and eff_sw is None
+        and explicit_mask_add is None
+        and not capture_internals
+        and T > 0
+    )
+    if use_sdpa:
+        o = F.scaled_dot_product_attention(
             qh.detach(),
             kh.detach(),
-            vh.detach(),
-            scaling=spec.scaling,
-            logit_softcap=spec.logit_softcap,
-            pos_bias=pb_add,
-            mask_add=explicit_mask_add,
-            causal=eff_causal,
-            sliding_window=eff_sw,
-            capture_probs=capture_internals,
-        )
-
-    if mode == "slots":
-        o = _looks_softmax(
-            qh,
-            kh,
             vh,
-            None,
-            o_actual,
-            spec.scaling,
-            look_nodes,
-            logit_softcap=spec.logit_softcap,
-            pos_bias=pb_add,
-            mask_add=explicit_mask_add,
-            causal=eff_causal,
-            sliding_window=eff_sw,
+            is_causal=eff_causal,
+            scale=spec.scaling,
+            enable_gqa=(Hq != Hk),
         )
     else:
-        o = cast(
-            torch.Tensor,
-            _FreezeRoutingAttnFn.apply(
-                vh,
+        with torch.no_grad():
+            o_actual, probs_cap = _chunked_attn_forward(
+                qh.detach(),
+                kh.detach(),
+                vh.detach(),
+                scaling=spec.scaling,
+                logit_softcap=spec.logit_softcap,
+                pos_bias=pb_add,
+                mask_add=explicit_mask_add,
+                causal=eff_causal,
+                sliding_window=eff_sw,
+                capture_probs=capture_internals,
+            )
+
+        if mode == "slots":
+            o = _looks_softmax(
                 qh,
                 kh,
+                vh,
+                None,
                 o_actual,
-                pb_add,
-                explicit_mask_add,
                 spec.scaling,
-                spec.logit_softcap,
-                eff_causal,
-                eff_sw,
-            ),
-        )
+                look_nodes,
+                logit_softcap=spec.logit_softcap,
+                pos_bias=pb_add,
+                mask_add=explicit_mask_add,
+                causal=eff_causal,
+                sliding_window=eff_sw,
+            )
+        else:
+            o = cast(
+                torch.Tensor,
+                _FreezeRoutingAttnFn.apply(
+                    vh,
+                    qh,
+                    kh,
+                    o_actual,
+                    pb_add,
+                    explicit_mask_add,
+                    spec.scaling,
+                    spec.logit_softcap,
+                    eff_causal,
+                    eff_sw,
+                    probs_cap if capture_internals else None,
+                ),
+            )
 
     o_flat = o.transpose(1, 2).reshape(B, T, Hq * hd)
     sg: torch.Tensor | None = None
@@ -762,6 +925,16 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
         # Q, K: [B, Hv, T, dk]; V: [B, Hv, T, dv]; beta, g: [B, Hv, T] (beta and g are detached).
         B, hv, T, dk = Q.shape
         dv = int(V.shape[-1])
+        ctx.T = T
+        ctx.B = B
+        ctx.hv = hv
+        ctx.dk = dk
+        ctx.dv = dv
+        ctx.slots = bool(slots)
+        if T == 0:
+            ctx.save_for_backward()
+            return V.new_zeros((B, hv, 0, dv))
+
         BH = B * hv
         tp = ((T + CHUNK - 1) // CHUNK) * CHUNK
         n = tp // CHUNK
@@ -780,20 +953,19 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
         vc = V0.unflatten(1, (n, CHUNK))
         bc = bf.unflatten(1, (n, CHUNK))
         eye = torch.eye(CHUNK, device=Q.device, dtype=Q.dtype)
+        kkd = ((kc @ kc.mT) * dec).tril(-1)
+        tinv = _unit_tril_inv(eye + bc[..., None] * kkd)
+        qkd = (qc @ kc.mT) * dec
 
         S = Q0.new_zeros((BH, dk, dv))
         u_chunks: list[torch.Tensor] = []
         o_chunks: list[torch.Tensor] = []
         for c in range(n):
             q_c, k_c, v_c, b_c = qc[:, c], kc[:, c], vc[:, c], bc[:, c]
-            d_c = dec[:, c]
             qd_c, kd_c = qd[:, c, :, None], kd[:, c, :, None]
-            kkd_c = ((k_c @ k_c.mT) * d_c).tril(-1)
-            tinv_c = _unit_tril_inv(eye + b_c[..., None] * kkd_c)
-            qkd_c = (q_c @ k_c.mT) * d_c
             kh_c = (k_c * qd_c) @ S
-            u_c = tinv_c @ (b_c[..., None] * (v_c - kh_c))
-            o_c = (q_c * qd_c) @ S + qkd_c @ u_c
+            u_c = tinv[:, c] @ (b_c[..., None] * (v_c - kh_c))
+            o_c = (q_c * qd_c) @ S + qkd[:, c] @ u_c
             S = cd[:, c, None, None] * S + (k_c * kd_c).mT @ u_c
             if slots:
                 u_chunks.append(u_c)
@@ -801,15 +973,11 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
 
         o_out = torch.stack(o_chunks, dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dv)
 
-        ctx.T = T
-        ctx.B = B
-        ctx.hv = hv
-        ctx.slots = bool(slots)
         if slots:
             u_pad = torch.stack(u_chunks, dim=1).flatten(1, 2)
-            ctx.save_for_backward(Q0, K0, u_pad, bf, gc)
+            ctx.save_for_backward(Q0, K0, u_pad, bf, gc, tinv, qkd)
         else:
-            ctx.save_for_backward(Q0, K0, bf, gc)
+            ctx.save_for_backward(Q0, K0, bf, gc, tinv, qkd)
         return o_out
 
     @staticmethod
@@ -817,24 +985,34 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
         ctx: Any,
         grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None, None]:
-        slots: bool = ctx.slots
-        if slots:
-            Q0, K0, u_pad, bf, gc = ctx.saved_tensors
-        else:
-            Q0, K0, bf, gc = ctx.saved_tensors
-            u_pad = None
-
         T: int = ctx.T
         B: int = ctx.B
         hv: int = ctx.hv
+        slots: bool = ctx.slots
+        need_q = slots and bool(ctx.needs_input_grad[0])
+        need_k = slots and bool(ctx.needs_input_grad[1])
+        need_v = bool(ctx.needs_input_grad[2])
+        if T == 0:
+            dk: int = ctx.dk
+            dv: int = ctx.dv
+            return (
+                grad_out.new_zeros((B, hv, 0, dk)) if need_q else None,
+                grad_out.new_zeros((B, hv, 0, dk)) if need_k else None,
+                grad_out.new_zeros((B, hv, 0, dv)) if need_v else None,
+                None,
+                None,
+                None,
+            )
+        if slots:
+            Q0, K0, u_pad, bf, gc, tinv, qkd = ctx.saved_tensors
+        else:
+            Q0, K0, bf, gc, tinv, qkd = ctx.saved_tensors
+            u_pad = None
+
         BH, tp, dk = Q0.shape
         dv = int(grad_out.shape[-1])
         n = tp // CHUNK
         pad_t = tp - T
-
-        need_q = slots and bool(ctx.needs_input_grad[0])
-        need_k = slots and bool(ctx.needs_input_grad[1])
-        need_v = bool(ctx.needs_input_grad[2])
 
         with torch.no_grad():
             go = grad_out if grad_out.dtype == Q0.dtype else grad_out.to(Q0.dtype)
@@ -844,11 +1022,6 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
             kc = K0.unflatten(1, (n, CHUNK))
             bc = bf.unflatten(1, (n, CHUNK))
             goc = go_pad.unflatten(1, (n, CHUNK))
-
-            kkd = ((kc @ kc.mT) * dec).tril(-1)
-            eye = torch.eye(CHUNK, device=Q0.device, dtype=Q0.dtype)
-            tinv = _unit_tril_inv(eye + bc[..., None] * kkd)
-            qkd = (qc @ kc.mT) * dec
 
             uc = u_pad.unflatten(1, (n, CHUNK)) if u_pad is not None else None
 
@@ -860,34 +1033,38 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
             gv_list: list[torch.Tensor | None] = [None] * n
 
             inv3 = 1.0 / 3.0 if slots else 1.0
+            k_qd = kc * qd[..., None]
+            k_kd = kc * kd[..., None]
+            q_qd = qc * qd[..., None]
 
-            if need_q and uc is not None:
+            p_all = ((goc @ uc.mT) * dec) if ((need_q or need_k) and uc is not None) else None
+
+            if need_q and uc is not None and p_all is not None:
+                p_k = p_all @ kc
+                k_kd_t_u = k_kd.mT @ uc
+                go_qd = goc * qd[..., None]
                 hku = Q0.new_zeros((BH, dk, dv))
                 for c in range(n):
-                    k_c, u_c, go_c = kc[:, c], uc[:, c], goc[:, c]
-                    p = (go_c @ u_c.mT) * dec[:, c]
-                    gq_list[c] = (p @ k_c + (go_c * qd[:, c, :, None]) @ hku.mT) * inv3
-                    hku = cd[:, c, None, None] * hku + (k_c * kd[:, c, :, None]).mT @ u_c
+                    gq_list[c] = (p_k[:, c] + go_qd[:, c] @ hku.mT) * inv3
+                    hku = cd[:, c, None, None] * hku + k_kd_t_u[:, c]
 
             if need_v or need_k:
+                q_qd_t_go = q_qd.mT @ goc
+                qkd_t_go = (qkd.mT @ goc) if need_v else None
+                p_t_q = (p_all.mT @ qc) if (need_k and p_all is not None) else None
+                u_kd = (uc * kd[..., None]) if (need_k and uc is not None) else None
+
                 for c in reversed(range(n)):
-                    q_c, k_c, b_c = qc[:, c], kc[:, c], bc[:, c]
-                    d_c = dec[:, c]
-                    qd_c, kd_c = qd[:, c, :, None], kd[:, c, :, None]
-                    go_c = goc[:, c]
-
-                    if need_v and A is not None:
-                        rhs = qkd[:, c].mT @ go_c + (k_c * kd_c) @ A
+                    if need_v and A is not None and qkd_t_go is not None:
+                        rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
                         gr = tinv[:, c].mT @ rhs
-                        rv = b_c[..., None] * gr
+                        rv = bc[:, c, :, None] * gr
                         gv_list[c] = rv * inv3 if slots else rv
-                        A = cd[:, c, None, None] * A + (q_c * qd_c).mT @ go_c - (k_c * qd_c).mT @ rv
+                        A = cd[:, c, None, None] * A + q_qd_t_go[:, c] - k_qd[:, c].mT @ rv
 
-                    if need_k and uc is not None and B_adj is not None:
-                        u_c = uc[:, c]
-                        p = (go_c @ u_c.mT) * d_c
-                        gk_list[c] = (p.mT @ q_c + (u_c * kd_c) @ B_adj.mT) * inv3
-                        B_adj = cd[:, c, None, None] * B_adj + (q_c * qd_c).mT @ go_c
+                    if need_k and p_t_q is not None and u_kd is not None and B_adj is not None:
+                        gk_list[c] = (p_t_q[:, c] + u_kd[:, c] @ B_adj.mT) * inv3
+                        B_adj = cd[:, c, None, None] * B_adj + q_qd_t_go[:, c]
 
             gq = (
                 torch.stack(cast(list[torch.Tensor], gq_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dk)
@@ -925,12 +1102,26 @@ def _conservative_deltanet(
     hk, hv, dk, dv = spec.num_k_heads, spec.num_v_heads, spec.head_k_dim, spec.head_v_dim
     rep = hv // hk
 
-    mixed = _linear_work(x, spec.w_qkv, None, work)
-    conv_out = _causal_depthwise_conv_diff(mixed, spec.conv_w.to(work))
-    cq, ck, cv = conv_out.split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
+    if mode == "freeze_routing":
+        qk_dim = 2 * spec.key_dim
+        with torch.no_grad():
+            xd = x.detach()
+            mixed_qk = _linear_work(xd, spec.w_qkv[:qk_dim], None, work)
+            conv_qk = _causal_depthwise_conv_diff(mixed_qk, spec.conv_w[:qk_dim].to(work))
+            cq, ck = conv_qk.split([spec.key_dim, spec.key_dim], dim=-1)
+        mixed_v = _linear_work(x, spec.w_qkv[qk_dim:], None, work)
+        cv = _causal_depthwise_conv_diff(mixed_v, spec.conv_w[qk_dim:].to(work))
+    else:
+        mixed = _linear_work(x, spec.w_qkv, None, work)
+        conv_out = _causal_depthwise_conv_diff(mixed, spec.conv_w.to(work))
+        cq, ck, cv = conv_out.split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
 
     v = relp_silu(cv, rules="relp").view(B, T, hv, dv)
-    z = _linear_work(x, spec.w_z, None, work).view(B, T, hv, dv)
+    if spec.gate_act == "sigmoid":
+        with torch.no_grad():
+            z = _linear_work(x.detach(), spec.w_z, None, work).view(B, T, hv, dv)
+    else:
+        z = _linear_work(x, spec.w_z, None, work).view(B, T, hv, dv)
     with torch.no_grad():
         xd = x.detach()
         beta = spec.beta_scale * torch.sigmoid(_linear_work(xd, spec.w_b, None, work))
@@ -965,12 +1156,27 @@ def _conservative_deltanet(
 
     W0: torch.Tensor | None = None
     M: torch.Tensor | None = None
-    if T > _DELTA_CHUNK_THRESHOLD and not capture_internals:
+    if T == 0:
+        o = v.new_zeros((B, 0, hv, dv))
+        if capture_internals:
+            W0 = Q.new_zeros((B, hv, 0, 0))
+            M = Q.new_zeros((B, hv, 0, 0))
+    elif T > _DELTA_CHUNK_THRESHOLD:
         o_h = cast(
             torch.Tensor,
             _ConservativeDeltaNetFn.apply(Q, K, V, bt, gt, mode == "slots"),
         )
         o = o_h.transpose(1, 2)  # [B, T, Hv, dv]
+        if capture_internals:
+            with torch.no_grad():
+                Q0, K0 = Q.detach(), K.detach()
+                gc = gt.cumsum(dim=-1)
+                ar = torch.arange(T, device=x.device)
+                gam = (gc[..., :, None] - gc[..., None, :]).masked_fill(ar[None, :] > ar[:, None], float("-inf")).exp()
+                eye = torch.eye(T, device=x.device, dtype=work)
+                Lm = eye + bt[..., None] * torch.matmul(K0, K0.transpose(-1, -2)) * gam * (ar[None, :] < ar[:, None])
+                M = _unit_tril_inv(Lm) * bt[..., None, :]
+                W0 = torch.matmul(Q0, K0.transpose(-1, -2)) * gam
     else:
         Q0, K0 = Q.detach(), K.detach()
         gc = gt.cumsum(dim=-1)  # [B, Hv, T]
@@ -1009,7 +1215,7 @@ def _conservative_deltanet(
         sz = relp_silu(z, rules="relp")
         y = relp_half(on, sz, beta_a=0.5, beta_b=0.5, rules="relp")
 
-    ov = y.reshape(B, T, -1)
+    ov = y.reshape(B, T, hv * dv)
     out = _linear_work(ov, spec.w_out, None, work)
 
     info: dict[str, torch.Tensor] = {}
@@ -1018,137 +1224,89 @@ def _conservative_deltanet(
         C_mat = torch.matmul(W0, M).detach()
         info["A"] = C_mat
         info["C"] = C_mat
-        info["o"] = o.detach().reshape(B, T, -1)
+        info["o"] = o.detach().reshape(B, T, hv * dv)
         info["phi"] = torch.sigmoid(cv.detach())
         info["r"] = r0.squeeze(-1)
         if sg is not None:
-            info["sg"] = sg.reshape(B, T, -1)
+            info["sg"] = sg.reshape(B, T, hv * dv)
     return out, ov, qh_live, kh_live, info
 
 
-class _RelpGatedHalfFn(torch.autograd.Function):
-    """Fused ``relp_act(g, act_name) * u`` under RelP identity + half rules.
+def _make_moe_sorted_rel_hooks(
+    store: list[torch.Tensor | None],
+    idx: int,
+    B: int,
+    T: int,
+    k: int,
+    I: int,
+    inv_order: torch.Tensor,
+    h_ord_det: torch.Tensor,
+    sh_det: torch.Tensor | None,
+    release_flag: list[bool],
+) -> tuple[Callable[[torch.Tensor], None], Callable[[torch.Tensor], None] | None]:
+    """Compute MoE slot-ordered relevance in backward hooks without double gather/scatter in forward."""
+    sh_dim = 0 if sh_det is None else int(sh_det.shape[-1])
+    total_w = k * I + sh_dim
+    routed_box: list[torch.Tensor | None] = [h_ord_det]
+    inv_box: list[torch.Tensor | None] = [inv_order]
 
-    Saves only ``(cg, cu) = (0.5 * phi(g) * u, 0.5 * act(g))`` cast to ``save_dtype`` (BF16 when
-    model weights are BF16, else ``work``), cutting saved state from 4 FP32 tensors to 2 ``save_dtype``
-    tensors.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        g: torch.Tensor,
-        u: torch.Tensor,
-        act_name: str,
-        save_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        work = promote_work_dtype(g.dtype)
-        gw = g.detach() if g.dtype == work else g.detach().to(work)
-        uw = u.detach() if u.dtype == work else u.detach().to(work)
-        a = apply_act(act_name, gw)
-        phi = act_factor(act_name, gw)
-        out = a * uw
-        cg = (0.5 * phi * uw).to(save_dtype)
-        cu = (0.5 * a).to(save_dtype)
-        ctx.g_dtype = g.dtype
-        ctx.u_dtype = u.dtype
-        ctx.work = work
-        ctx.save_for_backward(cg, cu)
-        return out if out.dtype == g.dtype else out.to(g.dtype)
-
-    @staticmethod
-    def backward(  # type: ignore[override]
-        ctx: Any,
-        grad_out: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
-        cg, cu = ctx.saved_tensors
-        work: torch.dtype = ctx.work
-        go = grad_out if grad_out.dtype == work else grad_out.to(work)
-        grad_g: torch.Tensor | None = None
-        if ctx.needs_input_grad[0]:
-            gg = go * (cg if cg.dtype == work else cg.to(work))
-            grad_g = gg if gg.dtype == ctx.g_dtype else gg.to(ctx.g_dtype)
-        grad_u: torch.Tensor | None = None
-        if ctx.needs_input_grad[1]:
-            gu = go * (cu if cu.dtype == work else cu.to(work))
-            grad_u = gu if gu.dtype == ctx.u_dtype else gu.to(ctx.u_dtype)
-        return grad_g, grad_u, None, None
-
-
-class _GroupedLinearWorkFn(torch.autograd.Function):
-    """Differentiable grouped GEMM ``x_e @ w_e.T`` via ``F.grouped_mm`` saving native-dtype 3D weights."""
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        x: torch.Tensor,
-        w: torch.Tensor,
-        offs: torch.Tensor,
-        work: torch.dtype,
-    ) -> torch.Tensor:
-        gemm_dt = w.dtype
-        x_g = x.contiguous() if x.dtype == gemm_dt else x.to(gemm_dt).contiguous()
-        w_c = w.contiguous()
-        offs_c = offs.to(dtype=torch.int32).contiguous()
-        out = F.grouped_mm(x_g, w_c.transpose(1, 2), offs=offs_c)
-        ctx.x_dtype = x.dtype
-        ctx.gemm_dt = gemm_dt
-        ctx.w_needs_grad = w.requires_grad
-        if w.requires_grad:
-            ctx.save_for_backward(w_c, offs_c, x_g)
+    def _routed_hook(grad: torch.Tensor) -> None:
+        h_det = routed_box[0]
+        inv_o = inv_box[0]
+        if h_det is None or inv_o is None:
+            return
+        rel_routed = (h_det * grad)[inv_o].view(B, T, k * I)
+        if release_flag[0]:
+            routed_box[0] = None
+            inv_box[0] = None
+        prev = store[idx]
+        if sh_dim == 0:
+            store[idx] = rel_routed if prev is None else (prev + rel_routed)
         else:
-            ctx.save_for_backward(w_c, offs_c)
-        return out if out.dtype == work else out.to(work)
+            if prev is None:
+                buf = rel_routed.new_zeros((B, T, total_w))
+                buf[..., : k * I] = rel_routed
+                store[idx] = buf
+            else:
+                prev[..., : k * I] = prev[..., : k * I] + rel_routed
 
-    @staticmethod
-    def backward(  # type: ignore[override]
-        ctx: Any,
-        grad_out: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
-        gemm_dt: torch.dtype = ctx.gemm_dt
-        if ctx.w_needs_grad:
-            w_c, offs_c, x_g = ctx.saved_tensors
+    if sh_det is None:
+        return _routed_hook, None
+
+    sh_box: list[torch.Tensor | None] = [sh_det]
+
+    def _shared_hook(grad: torch.Tensor) -> None:
+        s_det = sh_box[0]
+        if s_det is None:
+            return
+        rel_sh = (s_det * grad).view(B, T, sh_dim)
+        if release_flag[0]:
+            sh_box[0] = None
+        prev = store[idx]
+        if prev is None:
+            buf = rel_sh.new_zeros((B, T, total_w))
+            buf[..., k * I :] = rel_sh
+            store[idx] = buf
         else:
-            w_c, offs_c = ctx.saved_tensors
-            x_g = None
-        go_g = grad_out.contiguous() if grad_out.dtype == gemm_dt else grad_out.to(gemm_dt).contiguous()
-        grad_x: torch.Tensor | None = None
-        if ctx.needs_input_grad[0]:
-            gx = F.grouped_mm(go_g, w_c, offs=offs_c)
-            grad_x = gx if gx.dtype == ctx.x_dtype else gx.to(ctx.x_dtype)
-        grad_w: torch.Tensor | None = None
-        if ctx.needs_input_grad[1]:
-            assert x_g is not None
-            gw = F.grouped_mm(go_g.transpose(0, 1), x_g, offs=offs_c)
-            grad_w = gw if gw.dtype == w_c.dtype else gw.to(w_c.dtype)
-        return grad_x, grad_w, None, None
+            prev[..., k * I :] = prev[..., k * I :] + rel_sh
 
-
-def _grouped_mm_compatible(x: torch.Tensor, w_gu: torch.Tensor, w_dn: torch.Tensor) -> bool:
-    """Whether ``F.grouped_mm`` is supported on CUDA for this MoE layer's shapes and dtypes."""
-    if not (hasattr(F, "grouped_mm") and x.is_cuda and w_gu.is_cuda and w_dn.is_cuda):
-        return False
-    if w_gu.dtype != w_dn.dtype or w_gu.dtype != torch.bfloat16:
-        return False
-    if torch.cuda.get_device_capability(x.device)[0] < 8:
-        return False
-    elem = w_gu.element_size()
-    return (
-        (int(w_gu.shape[1]) * elem) % 16 == 0
-        and (int(w_gu.shape[2]) * elem) % 16 == 0
-        and (int(w_dn.shape[1]) * elem) % 16 == 0
-        and (int(w_dn.shape[2]) * elem) % 16 == 0
-    )
+    return _routed_hook, _shared_hook
 
 
 def _conservative_mlp(
     x: torch.Tensor,
     spec: DenseMLPSpec | MoESpec,
+    *,
+    hook_store: list[torch.Tensor | None] | None = None,
+    hook_idx: int = 0,
+    release_flag: list[bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Conservative dense or sparse MoE MLP returning ``(out [B, T, d], hidden_act, moe_idx)``.
 
     For sparse MoE layers, ``hidden_act`` stores only the active routed slots
     ``[B, T, top_k * I (+ shared_dim)]`` rather than a dense ``[B, T, E * I]`` allocation.
+    When ``hook_store`` is provided on sparse MoE, avoids the forward/backward double gather/scatter
+    by keeping routed hidden states in expert-sorted order and applying ``inv_order`` in the hook.
     """
     work = promote_work_dtype(x.dtype)
     if isinstance(spec, DenseMLPSpec):
@@ -1180,11 +1338,13 @@ def _conservative_mlp(
     offs: torch.Tensor | None = None
     use_gmm = BT > 0 and _grouped_mm_compatible(xf, spec.gate_up_proj, spec.down_proj)
     save_dtype = torch.bfloat16 if spec.down_proj.dtype == torch.bfloat16 else work
+    keep_sorted = hook_store is not None and BT > 0
 
     if BT == 0:
         order = torch.empty(0, dtype=torch.long, device=x.device)
         inv_order = order
-        h_slots = xf.new_zeros((0, k, I))
+        h_ord: torch.Tensor | None = None
+        h_slots: torch.Tensor | None = xf.new_zeros((0, k, I))
     else:
         flat_idx = top_idx.reshape(-1)
         order = torch.argsort(flat_idx, stable=True)
@@ -1198,24 +1358,20 @@ def _conservative_mlp(
             gu = cast(torch.Tensor, _GroupedLinearWorkFn.apply(x_ord, spec.gate_up_proj, offs, work))
             gate, up = gu.chunk(2, dim=-1)
             h_ord = cast(torch.Tensor, _RelpGatedHalfFn.apply(gate, up, spec.act_name, save_dtype)) * w_ord[:, None]
-            h_slots = h_ord[inv_order].view(BT, k, I)
         else:
             counts: list[int] = torch.bincount(flat_idx, minlength=E).tolist()
-            h_ord_parts: list[torch.Tensor] = []
+            gu_parts: list[torch.Tensor] = []
             start = 0
             for e, cnt in enumerate(counts):
                 if cnt == 0:
                     continue
                 end = start + cnt
-                gate, up = _linear_work(x_ord[start:end], spec.gate_up_proj[e], None, work).chunk(2, dim=-1)
-                h_e = (
-                    cast(torch.Tensor, _RelpGatedHalfFn.apply(gate, up, spec.act_name, save_dtype))
-                    * w_ord[start:end, None]
-                )
-                h_ord_parts.append(h_e)
+                gu_parts.append(_linear_work(x_ord[start:end], spec.gate_up_proj[e], None, work))
                 active.append((e, start, end))
                 start = end
-            h_slots = torch.cat(h_ord_parts, dim=0)[inv_order].view(BT, k, I)
+            gate, up = torch.cat(gu_parts, dim=0).chunk(2, dim=-1)
+            h_ord = cast(torch.Tensor, _RelpGatedHalfFn.apply(gate, up, spec.act_name, save_dtype)) * w_ord[:, None]
+        h_slots = None if keep_sorted else h_ord[inv_order].view(BT, k, I)
 
     sh_h: torch.Tensor | None = None
     if spec.shared_expert is not None:
@@ -1231,6 +1387,42 @@ def _conservative_mlp(
             with torch.no_grad():
                 sg = torch.sigmoid(_linear_work(xf.detach(), spec.shared_expert_gate_w, None, work))
             sh_h = sh_h * sg
+
+    if keep_sorted:
+        assert h_ord is not None and hook_store is not None
+        r_hook, s_hook = _make_moe_sorted_rel_hooks(
+            hook_store,
+            hook_idx,
+            B,
+            T,
+            k,
+            I,
+            inv_order,
+            h_ord.detach(),
+            None if sh_h is None else sh_h.detach(),
+            [False] if release_flag is None else release_flag,
+        )
+        if h_ord.requires_grad:
+            h_ord.register_hook(r_hook)
+        if sh_h is not None and s_hook is not None and sh_h.requires_grad:
+            sh_h.register_hook(s_hook)
+        if use_gmm:
+            assert offs is not None
+            eo = cast(torch.Tensor, _GroupedLinearWorkFn.apply(h_ord, spec.down_proj, offs, work))
+            out = eo[inv_order].view(BT, k, D).sum(dim=1)
+        else:
+            eo_parts = [
+                _linear_work(h_ord[s:e_end], spec.down_proj[e], None, work)
+                for e, s, e_end in active
+            ]
+            out = torch.cat(eo_parts, dim=0)[inv_order].view(BT, k, D).sum(dim=1)
+        if spec.shared_expert is not None:
+            assert sh_h is not None
+            out = out + _linear_work(sh_h, spec.shared_expert.wd, spec.shared_expert.bd, work)
+        return out.view(B, T, D), h_ord, top_idx.view(B, T, k).detach()
+
+    assert h_slots is not None
+    if sh_h is not None:
         h_active_2d = torch.cat((h_slots.reshape(BT, k * I), sh_h), dim=-1)
     else:
         h_active_2d = h_slots.reshape(BT, k * I)
@@ -1283,11 +1475,52 @@ def _make_rel_hook(
     store: list[torch.Tensor | None],
     idx: int,
     act_det: torch.Tensor,
+    release_flag: list[bool],
 ) -> Callable[[torch.Tensor], None]:
     """Compute ``act * grad`` on-the-fly during backward without pinning ``.grad`` via ``retain_grad()``."""
+    act_box: list[torch.Tensor | None] = [act_det]
 
     def _hook(grad: torch.Tensor) -> None:
-        term = act_det * grad
+        act = act_box[0]
+        if act is None:
+            return
+        term = act * grad
+        if release_flag[0]:
+            act_box[0] = None
+        prev = store[idx]
+        store[idx] = term if prev is None else (prev + term)
+
+    return _hook
+
+
+class _ResidCutFn(torch.autograd.Function):
+    """Zero-copy identity pass-through isolating a residual cut node for hook-based relevance capture."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
+        return grad_out
+
+
+def _make_resid_rel_hook(
+    store: list[torch.Tensor | None],
+    idx: int,
+    act_det: torch.Tensor,
+    release_flag: list[bool],
+) -> Callable[[torch.Tensor], None]:
+    """Accumulate ``(act * grad).sum(dim=-1)`` on-the-fly without pinning ``[B, T, d]`` gradients."""
+    act_box: list[torch.Tensor | None] = [act_det]
+
+    def _hook(grad: torch.Tensor) -> None:
+        act = act_box[0]
+        if act is None:
+            return
+        term = (act * grad).sum(dim=-1)
+        if release_flag[0]:
+            act_box[0] = None
         prev = store[idx]
         store[idx] = term if prev is None else (prev + term)
 
@@ -1316,6 +1549,8 @@ class TraceSession:
         captures: dict[str, Any],
         mlp_hook_rels: list[torch.Tensor | None] | None = None,
         ov_hook_rels: list[torch.Tensor | None] | None = None,
+        resid_hook_rels: list[torch.Tensor | None] | None = None,
+        release_hooks: list[bool] | None = None,
     ) -> None:
         self.spec = spec
         self.work = work
@@ -1333,14 +1568,22 @@ class TraceSession:
         self._captures = captures
         self._mlp_hook_rels = mlp_hook_rels
         self._ov_hook_rels = ov_hook_rels
+        self._resid_hook_rels = resid_hook_rels
+        self._release_hooks = [False] if release_hooks is None else release_hooks
 
     def _zero_grads(self) -> None:
         self.emb.grad = None
-        self.hf.grad = None
-        self.h_pre_final.grad = None
-        for cut in self.resid_cuts:
-            for t in cut:
-                t.grad = None
+        if self.hf.retains_grad or self.hf.is_leaf:
+            self.hf.grad = None
+        if self.h_pre_final.retains_grad or self.h_pre_final.is_leaf:
+            self.h_pre_final.grad = None
+        if self._resid_hook_rels is not None:
+            for i in range(len(self._resid_hook_rels)):
+                self._resid_hook_rels[i] = None
+        else:
+            for cut in self.resid_cuts:
+                for t in cut:
+                    t.grad = None
         if self.capture_grads:
             for m in self.mlp_caps:
                 if m is not None:
@@ -1369,10 +1612,11 @@ class TraceSession:
     ) -> TraceResult:
         """Backpropagate from any scalar ``target`` tensor in this session's graph."""
         self._zero_grads()
-        target.backward(retain_graph=retain_graph)
+        self._release_hooks[0] = not retain_graph
+        with no_tf32():
+            target.backward(retain_graph=retain_graph)
 
         with torch.no_grad():
-            target_val = float(target.detach().item())
             emb_grad = self.emb.grad
             if emb_grad is not None:
                 emb_rel = (self.emb.detach() * emb_grad).sum(dim=-1)
@@ -1381,18 +1625,28 @@ class TraceSession:
 
             resid_rows: list[torch.Tensor] = []
             active_cut_mask: list[bool] = []
-            for cut in self.resid_cuts:
-                acc: torch.Tensor | None = None
-                for r in cut:
-                    if r.grad is not None:
-                        term = (r.detach() * r.grad).sum(dim=-1)
-                        acc = term if acc is None else (acc + term)
-                if acc is not None:
-                    resid_rows.append(acc)
-                    active_cut_mask.append(True)
-                else:
-                    resid_rows.append(torch.zeros_like(emb_rel))
-                    active_cut_mask.append(False)
+            if self._resid_hook_rels is not None:
+                for i, acc in enumerate(self._resid_hook_rels):
+                    if acc is not None:
+                        resid_rows.append(acc)
+                        active_cut_mask.append(True)
+                    else:
+                        resid_rows.append(torch.zeros_like(emb_rel))
+                        active_cut_mask.append(False)
+                    self._resid_hook_rels[i] = None
+            else:
+                for cut in self.resid_cuts:
+                    acc = None
+                    for r in cut:
+                        if r.grad is not None:
+                            term = (r.detach() * r.grad).sum(dim=-1)
+                            acc = term if acc is None else (acc + term)
+                    if acc is not None:
+                        resid_rows.append(acc)
+                        active_cut_mask.append(True)
+                    else:
+                        resid_rows.append(torch.zeros_like(emb_rel))
+                        active_cut_mask.append(False)
 
             resid_rel = torch.stack(resid_rows, dim=0)
             if self.capture_grads or self._mlp_hook_rels is None or self._ov_hook_rels is None:
@@ -1408,14 +1662,19 @@ class TraceSession:
             q_rel = {l: (q.detach() * q.grad) for l, q in self.qh_caps.items() if q.grad is not None}
             k_rel = {l: (k.detach() * k.grad) for l, k in self.kh_caps.items() if k.grad is not None}
 
-            emb_err = abs(float(emb_rel.sum().item()) - target_val)
+            target_t = target.detach().to(device=emb_rel.device, dtype=emb_rel.dtype).reshape(())
+            emb_sum_t = emb_rel.sum().reshape(())
             active_indices = [idx for idx, ok in enumerate(active_cut_mask) if ok]
             if active_indices:
                 active_resid = resid_rel[active_indices]
                 resid_sums = active_resid.sum(dim=tuple(range(1, active_resid.ndim)))
-                resid_err = float((resid_sums - target_val).abs().max().item())
+                resid_err_t = (resid_sums - target_t).abs().max().reshape(())
             else:
-                resid_err = 0.0
+                resid_err_t = target_t.new_zeros(())
+            target_val, emb_sum_val, resid_err = (
+                float(v) for v in torch.stack((target_t, emb_sum_t, resid_err_t)).tolist()
+            )
+            emb_err = abs(emb_sum_val - target_val)
             cons_err = max(emb_err, resid_err)
 
             mlp_act: list[torch.Tensor | None] = []
@@ -1663,16 +1922,36 @@ def begin_trace(
     else:
         n_run = n_layers
 
+    spec_dev: torch.device | None = None
+    if spec.embed_weight is not None:
+        spec_dev = spec.embed_weight.device
+    else:
+        for blk in spec.blocks:
+            if isinstance(blk.mixer, AttentionSpec):
+                spec_dev = blk.mixer.wo.device
+                break
+            if isinstance(blk.mixer, DeltaNetSpec):
+                spec_dev = blk.mixer.w_qkv.device
+                break
+            if isinstance(blk.mlp, DenseMLPSpec):
+                spec_dev = blk.mlp.wd.device
+                break
+            if isinstance(blk.mlp, MoESpec):
+                spec_dev = blk.mlp.gate_up_proj.device
+                break
+
     embeds_in = is_embeds or inputs.is_floating_point()
-    with torch.enable_grad():
+    with no_tf32(), torch.enable_grad():
         if embeds_in:
             unbatched = inputs.ndim == 2
             emb0 = (inputs.unsqueeze(0) if unbatched else inputs).detach()
+            if spec_dev is not None and emb0.device != spec_dev:
+                emb0 = emb0.to(device=spec_dev)
         else:
             if spec.embed_weight is None:
                 raise ValueError("StackSpec.embed_weight is required when passing token IDs")
             unbatched = inputs.ndim == 1
-            ids = inputs.unsqueeze(0) if unbatched else inputs
+            ids = (inputs.unsqueeze(0) if unbatched else inputs).to(device=spec.embed_weight.device, dtype=torch.long)
             emb0 = F.embedding(ids, spec.embed_weight).detach()
             if spec.embed_pos_weight is not None:
                 emb0 = emb0 + spec.embed_pos_weight[: ids.shape[1]].unsqueeze(0).to(emb0.dtype).detach()
@@ -1690,7 +1969,9 @@ def begin_trace(
         partial: torch.Tensor | None = None
 
         need_grads = capture_grads or capture_internals
+        release_hooks: list[bool] = [False]
         resid_cuts: list[list[torch.Tensor]] = []
+        resid_hook_rels: list[torch.Tensor | None] = []
         mlp_caps: list[torch.Tensor | None] = []
         ov_caps: list[torch.Tensor | None] = []
         mlp_hook_rels: list[torch.Tensor | None] | None = None if need_grads else []
@@ -1704,22 +1985,33 @@ def begin_trace(
         )
 
         for blk in spec.blocks[:n_run]:
+            cut_idx = len(resid_hook_rels)
+            resid_hook_rels.append(None)
             if is_bar:
-                # Clone active bank (+ partial) into an isolated Euler cut node for layer `blk.layer_idx`.
+                # Zero-copy pass-through isolates each active bank (+ partial) node for layer `blk.layer_idx`.
                 new_bank: list[torch.Tensor] = []
                 cut_nodes: list[torch.Tensor] = []
                 for s in bank:
-                    s_cut = s.clone()
-                    s_cut.retain_grad()
+                    s_cut = cast(torch.Tensor, _ResidCutFn.apply(s))
+                    if s_cut.requires_grad:
+                        s_cut.register_hook(
+                            _make_resid_rel_hook(resid_hook_rels, cut_idx, s_cut.detach(), release_hooks)
+                        )
                     new_bank.append(s_cut)
-                    cut_nodes.append(s_cut)
+                    if need_grads:
+                        cut_nodes.append(s_cut)
                 bank = new_bank
                 if not blk.opens_cell and partial is not None:
-                    p_cut = partial.clone()
-                    p_cut.retain_grad()
+                    p_cut = cast(torch.Tensor, _ResidCutFn.apply(partial))
+                    if p_cut.requires_grad:
+                        p_cut.register_hook(
+                            _make_resid_rel_hook(resid_hook_rels, cut_idx, p_cut.detach(), release_hooks)
+                        )
                     partial = p_cut
-                    cut_nodes.append(p_cut)
-                resid_cuts.append(cut_nodes)
+                    if need_grads:
+                        cut_nodes.append(p_cut)
+                if need_grads:
+                    resid_cuts.append(cut_nodes)
                 attn_srcs = bank if (blk.opens_cell or partial is None) else [*bank, partial]
                 h_a = (
                     _conservative_bar_router(blk.attn_router, attn_srcs)
@@ -1727,9 +2019,12 @@ def begin_trace(
                     else attn_srcs[-1]
                 )
             else:
-                h_a = h
-                h_a.retain_grad()
-                resid_cuts.append([h_a])
+                h_a = cast(torch.Tensor, _ResidCutFn.apply(h))
+                if h_a.requires_grad:
+                    h_a.register_hook(_make_resid_rel_hook(resid_hook_rels, cut_idx, h_a.detach(), release_hooks))
+                if need_grads:
+                    resid_cuts.append([h_a])
+                h = h_a
 
             if blk.mixer is not None:
                 x1 = relp_norm(h_a, blk.n1, rules="relp")
@@ -1760,13 +2055,13 @@ def begin_trace(
                             captures[key][blk.layer_idx] = info[key]
                 if need_grads:
                     ov.retain_grad()
+                    ov_caps.append(ov)
                 else:
                     assert ov_hook_rels is not None
                     ov_idx = len(ov_hook_rels)
                     ov_hook_rels.append(None)
                     if ov.requires_grad:
-                        ov.register_hook(_make_rel_hook(ov_hook_rels, ov_idx, ov.detach()))
-                ov_caps.append(ov)
+                        ov.register_hook(_make_rel_hook(ov_hook_rels, ov_idx, ov.detach(), release_hooks))
                 if blk.post1 is not None:
                     a = relp_norm(a, blk.post1, rules="relp")
                 if isinstance(blk.attn_gain, torch.Tensor):
@@ -1775,7 +2070,8 @@ def begin_trace(
                     a = a * blk.attn_gain
             else:
                 a = torch.zeros_like(h_a)
-                ov_caps.append(None)
+                if need_grads:
+                    ov_caps.append(None)
                 if ov_hook_rels is not None:
                     ov_hook_rels.append(None)
 
@@ -1792,16 +2088,28 @@ def begin_trace(
 
             if blk.mlp is not None:
                 x2 = relp_norm(h_mid, blk.n2, rules="relp")
-                z, h_mlp, moe_idx = _conservative_mlp(x2, blk.mlp)
-                if need_grads:
-                    h_mlp.retain_grad()
-                else:
+                if not need_grads and isinstance(blk.mlp, MoESpec):
                     assert mlp_hook_rels is not None
                     mlp_idx = len(mlp_hook_rels)
                     mlp_hook_rels.append(None)
-                    if h_mlp.requires_grad:
-                        h_mlp.register_hook(_make_rel_hook(mlp_hook_rels, mlp_idx, h_mlp.detach()))
-                mlp_caps.append(h_mlp)
+                    z, h_mlp, moe_idx = _conservative_mlp(
+                        x2,
+                        blk.mlp,
+                        hook_store=mlp_hook_rels,
+                        hook_idx=mlp_idx,
+                        release_flag=release_hooks,
+                    )
+                else:
+                    z, h_mlp, moe_idx = _conservative_mlp(x2, blk.mlp)
+                    if need_grads:
+                        h_mlp.retain_grad()
+                        mlp_caps.append(h_mlp)
+                    else:
+                        assert mlp_hook_rels is not None
+                        mlp_idx = len(mlp_hook_rels)
+                        mlp_hook_rels.append(None)
+                        if h_mlp.requires_grad:
+                            h_mlp.register_hook(_make_rel_hook(mlp_hook_rels, mlp_idx, h_mlp.detach(), release_hooks))
                 if capture_internals and moe_idx is not None:
                     captures["moe_idx"][blk.layer_idx] = moe_idx
                 if blk.post2 is not None:
@@ -1812,7 +2120,8 @@ def begin_trace(
                     z = z * blk.mlp_gain
             else:
                 z = torch.zeros_like(h_mid)
-                mlp_caps.append(None)
+                if need_grads:
+                    mlp_caps.append(None)
                 if mlp_hook_rels is not None:
                     mlp_hook_rels.append(None)
 
@@ -1840,13 +2149,21 @@ def begin_trace(
                 else final_srcs[-1]
             )
 
-        h.retain_grad()
-        resid_cuts.append([h])
+        final_cut_idx = len(resid_hook_rels)
+        resid_hook_rels.append(None)
+        h_final_cut = cast(torch.Tensor, _ResidCutFn.apply(h))
+        if h_final_cut.requires_grad:
+            h_final_cut.register_hook(
+                _make_resid_rel_hook(resid_hook_rels, final_cut_idx, h_final_cut.detach(), release_hooks)
+            )
+        if capture_internals:
+            h_final_cut.retain_grad()
+        h = h_final_cut
+        if need_grads:
+            resid_cuts.append([h])
 
         do_final_norm = apply_final_norm and target_layer is None and spec.final_norm is not None
         hf = relp_norm(h, spec.final_norm, rules="relp") if do_final_norm else h
-        if hf is not h:
-            hf.retain_grad()
 
     return TraceSession(
         spec=spec,
@@ -1865,6 +2182,8 @@ def begin_trace(
         captures=captures,
         mlp_hook_rels=mlp_hook_rels,
         ov_hook_rels=ov_hook_rels,
+        resid_hook_rels=resid_hook_rels,
+        release_hooks=release_hooks,
     )
 
 

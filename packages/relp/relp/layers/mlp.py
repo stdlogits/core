@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from relp._device import promote_work_dtype
+from relp._device import _cuda_sm_major, promote_work_dtype
 from relp.layers.norms import (
     DenseMLP,
     Layer,
@@ -17,18 +17,48 @@ from relp.layers.norms import (
     _nt,
     _pure_scale,
     cuda_kernels,
+    mps_kernels,
 )
 from relp.rules import HALF_RULE_BETA, act_derivative, act_factor, apply_act
 from relp.spec import DenseMLPSpec, MoESpec, NormSpec
+
+_CONTRACT_ROWS_BUDGET_BYTES: int = 256 * 1024 * 1024
+
+
+def _gmm_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
+    if not hasattr(F, "grouped_mm"):
+        return False
+    if x.dtype != w.dtype or x.device != w.device:
+        return False
+    if x.is_cuda:
+        if x.dtype != torch.bfloat16:
+            return False
+        dev_idx = 0 if x.device.index is None else int(x.device.index)
+        if _cuda_sm_major(dev_idx) < 8:
+            return False
+    elif x.is_mps or x.device.type == "cpu":
+        if x.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            return False
+    else:
+        return False
+    elem = w.element_size()
+    return (
+        x.stride(-1) == 1
+        and (w.stride(1) == 1 or w.stride(2) == 1)
+        and (int(x.stride(0)) * elem) % 16 == 0
+        and (int(w.stride(0)) * elem) % 16 == 0
+        and (int(w.shape[1]) * elem) % 16 == 0
+        and (int(w.shape[2]) * elem) % 16 == 0
+    )
 
 
 def _gmm(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """Grouped matrix multiply ``x`` ``[S, in]`` against expert weights ``w`` ``[E, out, in]``.
 
-    Uses ``F.grouped_mm`` on FP32/BF16/FP16 and an exact per-expert loop on FP64 (where
-    ``F.grouped_mm`` is unsupported).
+    Uses ``F.grouped_mm`` when dtype, device, SM version, and 16-byte stride alignment are
+    satisfied, falling back cleanly to an exact per-expert loop otherwise.
     """
-    if x.dtype != torch.float64 and hasattr(F, "grouped_mm"):
+    if _gmm_supported(x, w):
         return F.grouped_mm(x, w.transpose(1, 2), offs=offs)
     out = x.new_empty((x.shape[0], w.shape[1]))
     ends: list[int] = offs.detach().cpu().tolist()
@@ -85,6 +115,8 @@ def _moe_primal(
     x: torch.Tensor,
     S: int,
     exact: bool,
+    *,
+    save_scores_u: bool = False,
 ) -> tuple[torch.Tensor, MoE]:
     """Primal sparse MoE MLP on ``x`` ``[B, T, d]``; returns ``(out [B, T, d], map)``."""
     B, T, d = x.shape
@@ -96,7 +128,13 @@ def _moe_primal(
     x_dt = x_flat.to(dt)
     x_w = x_flat.to(work)
 
-    logits = F.linear(x_w, spec.router_w.to(work), None if spec.router_b is None else spec.router_b.to(work))
+    if save_scores_u and spec.router_b is not None:
+        logits_nb = F.linear(x_w, spec.router_w.to(work))
+        logits = logits_nb + spec.router_b.to(work)
+    else:
+        logits = F.linear(x_w, spec.router_w.to(work), None if spec.router_b is None else spec.router_b.to(work))
+        logits_nb = logits
+    ru_pre = logits_nb.view(B, T, -1)[:, S:].reshape(B * N, -1) if save_scores_u else None
     probs = torch.softmax(logits, dim=-1)
     w_slot, idx = torch.topk(probs, k=spec.top_k, dim=-1)
     if spec.norm_topk_prob:
@@ -122,13 +160,17 @@ def _moe_primal(
     sg1: torch.Tensor | None = None
     dsg: torch.Tensor | None = None
     so1: torch.Tensor | None = None
+    su_pre: torch.Tensor | None = None
     if spec.shared_expert is not None:
         so, sm = _dense_primal(spec.shared_expert, x, S, exact)
         if spec.shared_expert_gate_w is None:
             sg = torch.ones((B, T, 1), device=x.device, dtype=work)
             ws = None
         else:
-            sg = torch.sigmoid(F.linear(x.to(work), spec.shared_expert_gate_w.to(work)))
+            sg_lin = F.linear(x.to(work), spec.shared_expert_gate_w.to(work))
+            if save_scores_u:
+                su_pre = sg_lin[:, S:].reshape(B * N, -1)
+            sg = torch.sigmoid(sg_lin)
             ws = spec.shared_expert_gate_w
         out_flat = out_flat + (sg * so).reshape(BT, d)
         sh = (sm.wg, sm.wu, sm.wd, sm.cg, sm.cu)
@@ -182,6 +224,8 @@ def _moe_primal(
         dsg=dsg,
         so=so1,
         p_all=p_all_v,
+        ru=ru_pre,
+        su=su_pre,
     )
     return out_flat.view(B, T, d), m
 
@@ -193,16 +237,21 @@ def _moe_scores_norm(
     r: torch.Tensor,
     S: int,
     work: torch.dtype,
+    *,
+    reuse_pre_u: bool = False,
 ) -> MoE:
     """Attach radial scores-norm correction for sparse MLP router & shared-expert gate."""
     x = h[:, S:].reshape(-1, h.shape[-1]).to(work)
     if norm.centred:
         x = x - x.mean(dim=-1, keepdim=True)
     rr = r[:, S:].reshape(-1, 1).to(work)
+    rx = x * rr.square()
+    if reuse_pre_u and norm.bias is None:
+        return m._replace(rx=rx)
     nw = norm.effective_weight(work)
     u = x * rr if nw is None else nw * x * rr
     su = None if m.ws is None else F.linear(u, m.ws.to(work))
-    return m._replace(rx=x * rr.square(), ru=F.linear(u, m.w_r.to(work)), su=su)
+    return m._replace(rx=rx, ru=F.linear(u, m.w_r.to(work)), su=su)
 
 
 def _slice_norm(n: Norm | None, s: int, e: int) -> Norm | None:
@@ -222,17 +271,54 @@ def slice_mlp(m: Layer, s: int, e: int) -> MLPChunk:
 
 def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tensor:
     """Contract a dense MLP's map for ``n`` rows into ``[n, d_out, d_in]``."""
-    n, d = g.cg.shape[0], g.wg.shape[1]
-    if cuda_kernels.available() and g.wd.is_cuda and g.wd.dtype == torch.bfloat16:
-        rows = cuda_kernels.build_rows_bf16(g.wg, g.wu, g.cg, g.cu, n2_a)
-    else:
-        rows = g.cg.T[..., None] * g.wg[:, None]
+    n, (d_ff, d) = int(g.cg.shape[0]), (int(g.wg.shape[0]), int(g.wg.shape[1]))
+    dt = g.wd.dtype
+    work = promote_work_dtype(dt)
+    elem = g.wg.element_size()
+    row_bytes = max(1, n * d * elem)
+
+    use_cuda_rows = cuda_kernels.available() and g.wd.is_cuda and dt == torch.bfloat16
+    use_mps_rows = (
+        not use_cuda_rows
+        and g.wd.is_mps
+        and mps_kernels.available()
+        and dt in (torch.bfloat16, torch.float16, torch.float32)
+    )
+    if use_cuda_rows or use_mps_rows:
+        raw_step = max(1, _CONTRACT_ROWS_BUDGET_BYTES // row_bytes)
+        f_step = d_ff if raw_step >= d_ff else max(64, (raw_step // 64) * 64)
+        build_fn = cuda_kernels.build_rows_bf16 if use_cuda_rows else mps_kernels.build_rows
+        if f_step >= d_ff:
+            rows = build_fn(g.wg, g.wu, g.cg, g.cu, n2_a)
+            return (g.wd @ rows).unflatten(1, (n, d)).transpose(0, 1)
+        acc: torch.Tensor | None = None
+        for f0 in range(0, d_ff, f_step):
+            f1 = min(f0 + f_step, d_ff)
+            rows = build_fn(
+                g.wg[f0:f1],
+                None if g.wu is None else g.wu[f0:f1],
+                g.cg[:, f0:f1],
+                None if g.cu is None else g.cu[:, f0:f1],
+                n2_a,
+            )
+            prod = (g.wd[:, f0:f1] @ rows).to(work)
+            acc = prod if acc is None else acc.add_(prod)
+        assert acc is not None
+        return acc.to(dt).unflatten(1, (n, d)).transpose(0, 1)
+
+    f_step = max(1, min(d_ff, (64 * 1024 * 1024) // row_bytes))
+    acc_fb: torch.Tensor | None = None
+    for f0 in range(0, d_ff, f_step):
+        f1 = min(f0 + f_step, d_ff)
+        rows_f = g.cg[:, f0:f1].T[..., None] * g.wg[f0:f1, None]
         if g.wu is not None and g.cu is not None:
-            rows = rows + g.cu.T[..., None] * g.wu[:, None]
+            rows_f.addcmul_(g.cu[:, f0:f1].T[..., None], g.wu[f0:f1, None])
         if n2_a is not None:
-            rows = rows * n2_a[None]
-        rows = rows.flatten(1)
-    return (g.wd @ rows).unflatten(1, (n, d)).transpose(0, 1)
+            rows_f.mul_(n2_a[None])
+        prod = g.wd[:, f0:f1] @ rows_f.flatten(1)
+        acc_fb = prod if acc_fb is None else acc_fb.add_(prod)
+    assert acc_fb is not None
+    return acc_fb.unflatten(1, (n, d)).transpose(0, 1)
 
 
 def contract_chunk_fp8(
@@ -378,10 +464,9 @@ def _experts_bwd(m: MoE, g: torch.Tensor) -> torch.Tensor:
     return _combine(m, _gmm(h, m.w_gu.transpose(1, 2), offs).view(-1, b, d))
 
 
-def _moe_jvp(m: MoE, xn: torch.Tensor) -> torch.Tensor:
+def _moe_jvp(m: MoE, xn: torch.Tensor, c: torch.Tensor | None = None) -> torch.Tensor:
     work = promote_work_dtype(m.w_gu.dtype)
-    c: torch.Tensor | None = None
-    if m.rx is not None:
+    if m.rx is not None and c is None:
         xn, c = xn[..., :-1], xn[..., -1:].to(work)
     b, _, _ = xn.shape
     out = _experts_fwd(m, xn)
@@ -406,7 +491,11 @@ def _moe_jvp(m: MoE, xn: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _moe_vjp(m: MoE, G: torch.Tensor) -> torch.Tensor:
+def _moe_vjp(
+    m: MoE,
+    G: torch.Tensor,
+    split_rx: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
     dt = m.w_gu.dtype
     work = promote_work_dtype(dt)
     b, N, _ = G.shape
@@ -433,6 +522,8 @@ def _moe_vjp(m: MoE, G: torch.Tensor) -> torch.Tensor:
             if e is not None and m.su is not None:
                 e = e - gs * m.su
     gx = gx + _experts_bwd(m, G.to(dt))
+    if split_rx:
+        return gx, e
     return gx if e is None else torch.cat((gx, e), dim=-1)
 
 

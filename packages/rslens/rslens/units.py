@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from relp._device import f64_device
+from relp._device import f64_device, no_tf32
 from relp.spec import AttentionSpec, BlockSpec, DenseMLPSpec, NormSpec
 
+from rslens.hessian import _safe_to
 from rslens.metric import cov_norm
 
 _MIN_VARIANCE: float = 1e-30
@@ -89,7 +90,11 @@ class EmbeddingStats:
         calc_dt = torch.float64 if (embeddings.dtype == torch.float64 and dev.type != "mps") else torch.float32
         sc = float(scale)
         step = max(1, int(chunk))
-        total = torch.zeros(d, dtype=calc_dt, device=dev)
+        # Shifted single-pass covariance: subtracting the first chunk's mean prevents catastrophic
+        # cancellation while halving passes over large embedding tables (especially on MPS/CUDA).
+        m0: torch.Tensor | None = None
+        delta_sum = torch.zeros(d, dtype=calc_dt, device=dev)
+        xx = torch.zeros(d, d, dtype=calc_dt, device=dev)
         for s in range(0, n_kept, step):
             e = min(n_kept, s + step)
             rows = (
@@ -97,20 +102,15 @@ class EmbeddingStats:
                 if kept_idx is None
                 else embeddings.index_select(0, kept_idx[s:e]).detach().to(calc_dt)
             )
-            total.add_(rows.sum(dim=0))
-        mean = total * (sc / float(n_kept))
-
-        cov = torch.zeros(d, d, dtype=calc_dt, device=dev)
-        for s in range(0, n_kept, step):
-            e = min(n_kept, s + step)
-            rows = (
-                embeddings[s:e].detach().to(calc_dt)
-                if kept_idx is None
-                else embeddings.index_select(0, kept_idx[s:e]).detach().to(calc_dt)
-            )
-            centred = rows * sc - mean
-            cov.add_(centred.T @ centred)
-        cov.div_(float(n_kept))
+            if m0 is None:
+                m0 = rows.mean(dim=0)
+            shifted = rows - m0
+            delta_sum.add_(shifted.sum(dim=0))
+            xx.add_(shifted.T @ shifted)
+        assert m0 is not None
+        delta_mean = delta_sum / float(n_kept)
+        mean = (m0 + delta_mean) * sc
+        cov = (xx / float(n_kept) - torch.outer(delta_mean, delta_mean)) * (sc * sc)
         return cls(weight=embeddings, scale=sc, keep=mask, mean=mean, cov=cov, n_kept=n_kept)
 
 
@@ -122,7 +122,7 @@ def _norm_weight(norm: NormSpec | None, *, device: torch.device, dtype: torch.dt
     """Extract effective norm weight ``weight + offset`` in ``(device, dtype)``."""
     if norm is None or norm.weight is None:
         return None
-    w = norm.weight.detach().to(device=device, dtype=dtype)
+    w = _safe_to(norm.weight.detach(), device, dtype)
     off = float(getattr(norm, "offset", 0.0))
     return w + off if off != 0.0 else w
 
@@ -143,12 +143,12 @@ def _apply_write_modifiers(
     if pw is not None:
         out = pw[:, None] * out
     if isinstance(gain, torch.Tensor):
-        out = out * gain.detach().to(device=out.device, dtype=out.dtype).reshape(())
+        out = out * _safe_to(gain.detach(), out.device, out.dtype).reshape(())
     elif gain != 1.0:
         out = out * float(gain)
     if scalar is not None:
         sc = (
-            scalar.detach().to(device=out.device, dtype=out.dtype).reshape(())
+            _safe_to(scalar.detach(), out.device, out.dtype).reshape(())
             if isinstance(scalar, torch.Tensor)
             else float(scalar)
         )
@@ -321,7 +321,13 @@ def ov_write_directions(block: BlockSpec, *, dtype: torch.dtype = torch.float32)
     else:
         wo = mixer.w_out.detach().to(dtype)
     centred = _norm_centred(block.n1) or _norm_centred(block.post1)
-    return _apply_write_modifiers(wo, block.post1, gain=block.attn_gain, scalar=None, centred=centred)
+    return _apply_write_modifiers(
+        wo,
+        block.post1,
+        gain=block.attn_gain,
+        scalar=block.scalar if block.parallel else None,
+        centred=centred,
+    )
 
 
 @torch.no_grad()
@@ -331,18 +337,17 @@ def ov_value_read_directions(block: BlockSpec, *, dtype: torch.dtype = torch.flo
     if mixer is None:
         raise ValueError(f"Block {block.layer_idx} has no mixer")
     if isinstance(mixer, AttentionSpec):
-        wv = _attn_v(mixer, dtype)
+        wv = _apply_read_modifiers(_attn_v(mixer, dtype), block.n1)
         d = int(wv.shape[1])
         wv_h = wv.view(mixer.n_kv_heads, mixer.head_dim, d)
         if mixer.group_size > 1:
             wv_h = wv_h.repeat_interleave(mixer.group_size, dim=0)
-        val = wv_h.reshape(mixer.n_heads * mixer.head_dim, d)
-    else:
-        kd_tot = mixer.key_dim
-        vd_tot = mixer.value_dim
-        v_raw = mixer.w_qkv.detach()[2 * kd_tot : 2 * kd_tot + vd_tot].to(dtype)
-        taps = mixer.conv_w.detach()[2 * kd_tot : 2 * kd_tot + vd_tot].to(dtype).sum(dim=-1)
-        val = v_raw * taps[:, None]
+        return wv_h.reshape(mixer.n_heads * mixer.head_dim, d)
+    kd_tot = mixer.key_dim
+    vd_tot = mixer.value_dim
+    v_raw = mixer.w_qkv.detach()[2 * kd_tot : 2 * kd_tot + vd_tot].to(dtype)
+    taps = mixer.conv_w.detach()[2 * kd_tot : 2 * kd_tot + vd_tot].to(dtype).sum(dim=-1)
+    val = v_raw * taps[:, None]
     return _apply_read_modifiers(val, block.n1)
 
 
@@ -453,7 +458,7 @@ def rms_norm_columns(
     x = t - t.mean(dim=0, keepdim=True) if centre else t
     out = x * torch.rsqrt(x.pow(2).mean(dim=0, keepdim=True) + eps)
     if gamma is not None:
-        out = out * gamma.to(device=out.device, dtype=out.dtype)[:, None]
+        out = out * _safe_to(gamma, out.device, out.dtype)[:, None]
     return out
 
 
@@ -462,7 +467,7 @@ def _transport_cols(vectors: torch.Tensor, jacobian: torch.Tensor | None) -> tor
     v = vectors.to(calc_dt)
     if jacobian is None:
         return v
-    return jacobian.to(device=v.device, dtype=calc_dt) @ v
+    return _safe_to(jacobian, v.device, calc_dt) @ v
 
 
 @torch.no_grad()
@@ -476,7 +481,7 @@ def _linear_stats(
     """Per-row mean and std of ``mat @ t`` (``[V, d] @ [d, n]``) via the ``[d, d]`` centred Gram of ``t``."""
     dev = mat.device
     calc_dt = torch.float64 if (mat.dtype == torch.float64 and t.dtype == torch.float64 and dev.type != "mps") else torch.float32
-    tf = t.to(device=dev, dtype=calc_dt)
+    tf = _safe_to(t, dev, calc_dt)
     live = torch.isfinite(tf).all(dim=0) & (tf.norm(dim=0) > 0)
     V, d = int(mat.shape[0]), int(mat.shape[1])
     if not bool(live.any().item()):
@@ -538,12 +543,12 @@ def layer_reads(
     "z": {s: [n, kz]}}`` (plus ``"skew"`` and ``"kurt"`` ``[n]`` when ``moments=True``).
     """
     dev = unembed.device
-    tr = _transport_cols(vectors.to(dev), jacobian)
+    tr = _transport_cols(_safe_to(vectors, dev), jacobian)
     if renorm:
         t = rms_norm_columns(tr, gamma, centre=centre)
     else:
         tc = tr - tr.mean(dim=0, keepdim=True) if centre else tr
-        t = tc if gamma is None else tc * gamma.to(device=tc.device, dtype=tc.dtype)[:, None]
+        t = tc if gamma is None else tc * _safe_to(gamma, tc.device, tc.dtype)[:, None]
     n = int(t.shape[1])
     V = int(unembed.shape[0])
     k_eff = min(int(k), V)
@@ -571,27 +576,43 @@ def layer_reads(
         f64 = f64_device(dev)
         live = torch.isfinite(t).all(dim=0) & (t.norm(dim=0) > 0)
         n_live = int(live.sum().item())
+        all_live = n_live == n
         cap_entries = min(_SOFTCAP_LOGITS_CAP, _READ_CHUNK_BYTES // max(1, int(unembed.element_size())))
         logits: torch.Tensor | None = (
             torch.empty((n, V), device=dev, dtype=mm_dt) if V * n <= cap_entries else None
         )
         total = torch.zeros(V, device=f64, dtype=torch.float64)
         sq = torch.zeros(V, device=f64, dtype=torch.float64)
-        for s in range(0, n, step):
-            e = min(s + step, n)
-            lg = (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
-            lg = torch.tanh(lg / softcap) * softcap
-            if logits is not None:
-                logits[s:e] = lg.to(mm_dt)
-            ls = live[s:e]
-            if bool(ls.any().item()):
-                lgl = (lg[ls] if not bool(ls.all().item()) else lg).to(f64).double()
-                total.add_(lgl.sum(dim=0))
-                sq.add_(lgl.pow(2).sum(dim=0))
+        if n_live > 0 or logits is not None:
+            for s in range(0, n, step):
+                e = min(s + step, n)
+                lg = (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
+                lg = torch.tanh(lg / softcap) * softcap
+                if logits is not None:
+                    logits[s:e] = lg.to(mm_dt)
+                if n_live == 0:
+                    continue
+                if all_live:
+                    lg_live: torch.Tensor | None = lg
+                else:
+                    ls = live[s:e]
+                    if bool(ls.any().item()):
+                        lg_live = lg if bool(ls.all().item()) else lg[ls]
+                    else:
+                        lg_live = None
+                if lg_live is not None:
+                    if f64 != dev:
+                        # On MPS, reduce [step, V] -> [V] on-device before transferring to CPU FP64.
+                        total.add_(_safe_to(lg_live.sum(dim=0), f64, torch.float64))
+                        sq.add_(_safe_to(lg_live.square().sum(dim=0), f64, torch.float64))
+                    else:
+                        lgl = lg_live.double()
+                        total.add_(lgl.sum(dim=0))
+                        sq.add_(lgl.square().sum(dim=0))
         if n_live > 0:
             mean64 = total / float(n_live)
-            mean = mean64.float().to(dev)
-            std = (sq / float(n_live) - mean64.pow(2)).clamp_min(1e-8).sqrt().float().to(dev)
+            mean = _safe_to(mean64, dev, torch.float32)
+            std = _safe_to((sq / float(n_live) - mean64.pow(2)).clamp_min(1e-8).sqrt(), dev, torch.float32)
         else:
             mean = torch.zeros(V, device=dev, dtype=torch.float32)
             std = torch.ones(V, device=dev, dtype=torch.float32)
@@ -622,13 +643,12 @@ def layer_reads(
         del z
         if moments:
             c = lg - lg.mean(dim=1, keepdim=True)
-            c2 = c * c
-            sd = c2.mean(dim=1).clamp_min(1e-30).sqrt()
-            u = c / sd[:, None]
-            u2 = u * u
-            skew_out.append((u2 * u).mean(dim=1))
-            kurt_out.append((u2 * u2).mean(dim=1))
-            del c, c2, sd, u, u2
+            sd = c.square().mean(dim=1).clamp_min(1e-30).sqrt()
+            c.div_(sd[:, None])
+            u2 = c * c
+            skew_out.append((u2 * c).mean(dim=1))
+            kurt_out.append(u2.square_().mean(dim=1))
+            del c, sd, u2
         for si, sign in enumerate(signs):
             slg = (lg.neg_() if si == len(signs) - 1 else -lg) if sign == -1 else lg
             top, idx = slg.topk(k_eff, dim=1)
@@ -673,7 +693,7 @@ def s_tops(
     }
     step = _default_read_chunk(V, chunk, factor_bytes=4, cap=2048)
     for s in range(0, n, step):
-        sc = (cov[s : s + step].to(device=emb.device, dtype=emb.dtype) @ emb.T).float()
+        sc = (_safe_to(cov[s : s + step], emb.device, emb.dtype) @ emb.T).float()
         for sign in signs:
             r = sc.topk(k_eff, dim=1, largest=(sign == 1))
             out[("raw", sign)].append((r.indices, r.values if sign == 1 else -r.values))
@@ -701,19 +721,24 @@ def null_subspace(
     V, d = int(unembed.shape[0]), int(unembed.shape[1])
     q = max(1, min(d, int(share * d) if k_null is None else int(k_null)))
     work = f64_device(unembed.device)
-    g = None if gamma is None else gamma.detach().to(device=unembed.device, dtype=torch.float32)
+    mm_dt = torch.float64 if (unembed.device.type != "mps" and unembed.dtype == torch.float64) else torch.float32
+    g = None if gamma is None else _safe_to(gamma.detach(), unembed.device, mm_dt)
     gram = torch.zeros(d, d, device=work, dtype=torch.float64)
     step = max(1, int(chunk))
-    for s in range(0, V, step):
-        u = unembed[s : s + step].detach().float()
-        if g is not None:
-            u = u * g
-        if centre:
-            u = u - u.mean(dim=-1, keepdim=True)
-        gram.add_((u.T @ u).to(work).double())
+    with no_tf32():
+        for s in range(0, V, step):
+            u = _safe_to(unembed[s : s + step].detach(), unembed.device, mm_dt)
+            if g is not None:
+                u = u * g
+            if centre:
+                u = u - u.mean(dim=-1, keepdim=True)
+            gram.add_(_safe_to(u.T @ u, work, torch.float64))
+    if centre:
+        gram = gram - gram.mean(dim=-1, keepdim=True)
+        gram = gram - gram.mean(dim=-2, keepdim=True)
     _, evecs = torch.linalg.eigh(0.5 * (gram + gram.T))
     out_dt = torch.float64 if (unembed.dtype == torch.float64 and unembed.device.type != "mps") else torch.float32
-    return evecs[:, :q].to(device=unembed.device, dtype=out_dt).contiguous()
+    return _safe_to(evecs[:, :q], unembed.device, out_dt).contiguous()
 
 
 @torch.no_grad()
@@ -739,7 +764,7 @@ def null_share(
     v = vectors.unsqueeze(1) if is_1d else vectors
     calc_dt = torch.float64 if (v.dtype == torch.float64 and v.device.type != "mps") else torch.float32
     vf = v.detach().to(calc_dt)
-    bf = basis.detach().to(device=vf.device, dtype=calc_dt)
+    bf = _safe_to(basis.detach(), vf.device, calc_dt)
     proj = bf.T @ vf
     num = proj.pow(2).sum(dim=0)
     den = vf.pow(2).sum(dim=0).clamp_min(1e-30)
@@ -772,7 +797,7 @@ def footprint_z(
     is_1d = covectors.ndim == 1
     dev = stats.weight.device
     calc_dt = stats.mean.dtype
-    u = (covectors.unsqueeze(0) if is_1d else covectors).detach().to(device=dev, dtype=calc_dt)
+    u = _safe_to((covectors.unsqueeze(0) if is_1d else covectors).detach(), dev, calc_dt)
     n_cov = int(u.shape[0])
     var = ((u @ stats.cov) * u).sum(dim=-1).clamp_min(_MIN_VARIANCE)
     std = var.sqrt()
@@ -781,6 +806,7 @@ def footprint_z(
         ids = token_ids.detach().to(device=dev, dtype=torch.long).reshape(-1)
         rows = stats.weight.index_select(0, ids).detach().to(calc_dt) * stats.scale - stats.mean
         z = (u @ rows.T) / std[:, None]
+        z = z.masked_fill(~stats.keep.index_select(0, ids).unsqueeze(0), float("-inf"))
         return z.squeeze(0) if is_1d else z
 
     V = int(stats.weight.shape[0])
@@ -788,17 +814,94 @@ def footprint_z(
     out = torch.empty((n_cov, V), dtype=calc_dt, device=dev)
     v_step = max(1, int(chunk))
     c_step = n_cov if cov_chunk is None else max(1, int(cov_chunk))
-    for cs in range(0, n_cov, c_step):
-        ce = min(n_cov, cs + c_step)
-        u_blk = u[cs:ce]
-        for s in range(0, V, v_step):
-            e = min(V, s + v_step)
-            rows = stats.weight[s:e].detach().to(calc_dt)
-            out[cs:ce, s:e] = (u_blk @ rows.T) * stats.scale
+    for s in range(0, V, v_step):
+        e = min(V, s + v_step)
+        rows_T = stats.weight[s:e].detach().to(calc_dt).T
+        for cs in range(0, n_cov, c_step):
+            ce = min(n_cov, cs + c_step)
+            out[cs:ce, s:e] = (u[cs:ce] @ rows_T) * stats.scale
     out.sub_(offset[:, None])
     out.div_(std[:, None])
     out[:, ~stats.keep] = float("-inf")
     return out.squeeze(0) if is_1d else out
+
+
+def _own_token_z_impl(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    chunk: int | None = None,
+    compute_copy: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """2-pass shifted ``own_token_z`` with optional fused ``copy_score`` accumulation."""
+    is_2d = A.ndim == 2
+    A3 = A.unsqueeze(1) if is_2d else A
+    B3 = B.unsqueeze(1) if is_2d else B
+    V, H, k = int(A3.shape[0]), int(A3.shape[1]), int(A3.shape[2])
+    dev = A3.device
+    calc_dt = (
+        torch.float64
+        if (A3.dtype == torch.float64 and B3.dtype == torch.float64 and dev.type != "mps")
+        else torch.float32
+    )
+    if V == 0:
+        empty = torch.empty((0, H), dtype=calc_dt, device=dev)
+        z_out = empty.squeeze(1) if is_2d else empty
+        if not compute_copy:
+            return z_out, None
+        cs_empty = torch.zeros((H,), dtype=torch.float32, device=dev)
+        return z_out, (cs_empty.squeeze(0) if is_2d else cs_empty)
+
+    elem_b = 8 if calc_dt == torch.float64 else 4
+    step = (
+        max(1, int(chunk))
+        if chunk is not None
+        else max(1, min(V, _READ_CHUNK_BYTES // max(1, H * k * elem_b * 2)))
+    )
+    # Pass 1: shifted mean & covariance of A3 in a single pass
+    a0: torch.Tensor | None = None
+    delta_sum = torch.zeros((H, k), dtype=calc_dt, device=dev)
+    xx = torch.zeros((H, k, k), dtype=calc_dt, device=dev)
+    for s in range(0, V, step):
+        e = min(V, s + step)
+        Af = _safe_to(A3[s:e].detach(), dev, calc_dt)
+        if a0 is None:
+            a0 = Af.mean(dim=0)
+        shifted = Af - a0
+        delta_sum.add_(shifted.sum(dim=0))
+        sh_h = shifted.transpose(0, 1)  # [H, step, k]
+        xx.add_(torch.bmm(sh_h.mT, sh_h))
+    assert a0 is not None
+    delta_mean = delta_sum / float(V)
+    abar = a0 + delta_mean
+    cov = xx / float(V) - delta_mean.unsqueeze(-1) * delta_mean.unsqueeze(-2)
+
+    work_f64 = f64_device(dev) if compute_copy else dev
+    bta: torch.Tensor | None = (
+        torch.zeros((H, k, k), dtype=torch.float64, device=work_f64) if compute_copy else None
+    )
+
+    # Pass 2: z-scores (via batched bmm) + optional fused B^T @ A for copy_score
+    z = torch.empty((V, H), dtype=calc_dt, device=dev)
+    for s in range(0, V, step):
+        e = min(V, s + step)
+        Af = _safe_to(A3[s:e].detach(), dev, calc_dt)
+        Bf = _safe_to(B3[s:e].detach(), dev, calc_dt)
+        Bf_h = Bf.transpose(0, 1)  # [H, step, k]
+        var = (torch.bmm(Bf_h, cov) * Bf_h).sum(dim=-1).transpose(0, 1)
+        z[s:e] = ((Af * Bf).sum(dim=-1) - (Bf * abar).sum(dim=-1)) / var.clamp_min(_MIN_VARIANCE).sqrt()
+        if bta is not None:
+            b_blk = _safe_to(Bf, work_f64, torch.float64).transpose(0, 1)
+            a_blk = _safe_to(Af, work_f64, torch.float64).transpose(0, 1)
+            bta.add_(torch.bmm(b_blk.mT, a_blk))
+
+    z_res = z.squeeze(1) if is_2d else z
+    if bta is None:
+        return z_res, None
+    lam = torch.linalg.eigvals(bta)
+    denom = lam.abs().sum(dim=-1).clamp_min(1e-30)
+    score = _safe_to(lam.real.sum(dim=-1) / denom, dev, torch.float32)
+    return z_res, (score.squeeze(0) if is_2d else score)
 
 
 @torch.no_grad()
@@ -813,47 +916,8 @@ def own_token_z(
     Accepts ``A, B`` of shape ``[V, H, k]`` (returns ``[V, H]``) or ``[V, k]`` (returns ``[V]``).
     Chunks over ``V`` so large vocabularies never materialize full ``[V, H, k]`` centred copies.
     """
-    is_2d = A.ndim == 2
-    A3 = A.unsqueeze(1) if is_2d else A
-    B3 = B.unsqueeze(1) if is_2d else B
-    V, H, k = int(A3.shape[0]), int(A3.shape[1]), int(A3.shape[2])
-    dev = A3.device
-    calc_dt = (
-        torch.float64
-        if (A3.dtype == torch.float64 and B3.dtype == torch.float64 and dev.type != "mps")
-        else torch.float32
-    )
-    if V == 0:
-        empty = torch.empty((0, H), dtype=calc_dt, device=dev)
-        return empty.squeeze(1) if is_2d else empty
-
-    elem_b = 8 if calc_dt == torch.float64 else 4
-    step = (
-        max(1, int(chunk))
-        if chunk is not None
-        else max(1, min(V, _READ_CHUNK_BYTES // max(1, H * k * elem_b * 2)))
-    )
-    total = torch.zeros((H, k), dtype=calc_dt, device=dev)
-    for s in range(0, V, step):
-        e = min(V, s + step)
-        total.add_(A3[s:e].detach().to(device=dev, dtype=calc_dt).sum(dim=0))
-    abar = total / float(V)
-
-    cov = torch.zeros((H, k, k), dtype=calc_dt, device=dev)
-    for s in range(0, V, step):
-        e = min(V, s + step)
-        Ac = A3[s:e].detach().to(device=dev, dtype=calc_dt) - abar
-        cov.add_(torch.einsum("vhi,vhj->hij", Ac, Ac))
-    cov.div_(float(V))
-
-    z = torch.empty((V, H), dtype=calc_dt, device=dev)
-    for s in range(0, V, step):
-        e = min(V, s + step)
-        Af = A3[s:e].detach().to(device=dev, dtype=calc_dt)
-        Bf = B3[s:e].detach().to(device=dev, dtype=calc_dt)
-        var = torch.einsum("vhi,hij,vhj->vh", Bf, cov, Bf)
-        z[s:e] = ((Af * Bf).sum(dim=-1) - (Bf * abar).sum(dim=-1)) / var.clamp_min(_MIN_VARIANCE).sqrt()
-    return z.squeeze(1) if is_2d else z
+    z, _ = _own_token_z_impl(A, B, chunk=chunk, compute_copy=False)
+    return z
 
 
 @torch.no_grad()
@@ -881,12 +945,12 @@ def copy_score(
     bta = torch.zeros((H, k, k), dtype=torch.float64, device=work)
     for s in range(0, V, step):
         e = min(V, s + step)
-        b_blk = B3[s:e].detach().to(work).double()
-        a_blk = A3[s:e].detach().to(work).double()
-        bta.add_(torch.einsum("vhi,vhj->hij", b_blk, a_blk))
+        b_blk = _safe_to(B3[s:e].detach(), work, torch.float64).transpose(0, 1)
+        a_blk = _safe_to(A3[s:e].detach(), work, torch.float64).transpose(0, 1)
+        bta.add_(torch.bmm(b_blk.mT, a_blk))
     lam = torch.linalg.eigvals(bta)
     denom = lam.abs().sum(dim=-1).clamp_min(1e-30)
-    score = (lam.real.sum(dim=-1) / denom).to(device=A3.device, dtype=torch.float32)
+    score = _safe_to(lam.real.sum(dim=-1) / denom, A3.device, torch.float32)
     return score.squeeze(0) if is_2d else score
 
 
@@ -898,7 +962,9 @@ def head_ov_copy_z(
     chunk: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(own_z, copy_scores)`` for factored head OV map ``M[u, v] = A_u . B_v``."""
-    return own_token_z(A, B, chunk=chunk), copy_score(A, B, chunk=chunk)
+    z, cs = _own_token_z_impl(A, B, chunk=chunk, compute_copy=True)
+    assert cs is not None
+    return z, cs
 
 
 __all__ = [

@@ -368,3 +368,193 @@ def test_qk_dot_concentration_empty_inputs_no_crash(
 
     with pytest.raises(ValueError, match="chunk_size"):
         qk_dot_concentration(q, k, qk_bilinear=bm, chunk_size=0)
+
+
+def test_bilinear_matrix_stats_zero_matrix_edge_case() -> None:
+    zeros = torch.zeros((2, 8, 8), dtype=torch.float64)
+    st = bilinear_matrix_stats(zeros)
+    for key, val in st.items():
+        assert math.isfinite(val), f"{key} was not finite: {val}"
+        assert val == 0.0, f"Expected 0.0 for all-zero matrix on {key}, got {val}"
+
+    mixed = torch.stack((torch.eye(8, dtype=torch.float64), torch.zeros((8, 8), dtype=torch.float64)))
+    st_mix = bilinear_matrix_stats(mixed)
+    assert math.isclose(st_mix["diag_E"], 0.5, abs_tol=1e-12)
+    assert math.isclose(st_mix["off_diag_frac"], 0.0, abs_tol=1e-12)
+    assert math.isclose(st_mix["eff_rank_frac"], 0.5, abs_tol=1e-9)
+
+
+@pytest.mark.parametrize("top_k", [1, 3, 10])
+def test_bilinear_concentration_algebraic_matches_brute_force_various_k(top_k: int) -> None:
+    gen = torch.Generator().manual_seed(404 + top_k)
+    B, T, H, H_kv, D = 2, 6, 4, 2, 6
+    q = torch.randn((B, T, H, D), generator=gen, dtype=torch.float64)
+    k = torch.randn((B, T, H_kv, D), generator=gen, dtype=torch.float64)
+    bm = torch.randn((H, D, D), generator=gen, dtype=torch.float64)
+
+    res = qk_dot_concentration(
+        q, k, qk_bilinear=bm, top_k=top_k, generator=torch.Generator().manual_seed(9)
+    )
+    k_exp = k.repeat_interleave(H // H_kv, dim=2)
+    t1_ref: list[float] = []
+    tk_ref: list[float] = []
+    for hi in range(H):
+        prod = (
+            q[:, :, None, hi, :, None]
+            * bm[None, None, None, hi, :, :]
+            * k_exp[:, None, :, hi, None, :]
+        ).abs().flatten(-2)
+        denom = prod.sum(dim=-1).clamp_min(1e-12)
+        t1_ref.append(float((prod.max(dim=-1).values / denom).mean().item()))
+        tk_ref.append(float((prod.topk(top_k, dim=-1).values.sum(dim=-1) / denom).mean().item()))
+
+    assert math.isclose(float(res["top1_dot"]), sum(t1_ref) / H, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(float(res["topk_dot"]), sum(tk_ref) / H, rel_tol=1e-12, abs_tol=1e-12)
+
+
+def test_participation_ratio_and_bilinear_matrix_stats_scale_invariance() -> None:
+    # Strict scale invariance across tiny and huge magnitudes while preserving exact 0.0 on zeros.
+    base = torch.ones(8, dtype=torch.float64)
+    for scale in (1e-12, 1e-7, 1e-4, 1.0, 1e8):
+        assert math.isclose(
+            float(participation_ratio(scale * base, order="l2").item()), 8.0, rel_tol=1e-12
+        )
+        assert math.isclose(
+            float(participation_ratio(scale * base, order="l1").item()), 8.0, rel_tol=1e-12
+        )
+
+    mixed_rows = torch.stack((torch.zeros(8, dtype=torch.float64), 1e-6 * base, base))
+    pr_l2 = participation_ratio(mixed_rows, dim=-1, order="l2")
+    pr_l1 = participation_ratio(mixed_rows, dim=-1, order="l1")
+    assert pr_l2[0].item() == 0.0 and pr_l1[0].item() == 0.0
+    assert math.isclose(pr_l2[1].item(), 8.0, rel_tol=1e-12)
+    assert math.isclose(pr_l2[2].item(), 8.0, rel_tol=1e-12)
+    assert math.isclose(pr_l1[1].item(), 8.0, rel_tol=1e-12)
+    assert math.isclose(pr_l1[2].item(), 8.0, rel_tol=1e-12)
+
+    # bilinear_matrix_stats is strictly scale-invariant on small matrices & mixed-magnitude rows.
+    eye = torch.eye(8, dtype=torch.float64)
+    st_unit = bilinear_matrix_stats(eye)
+    st_small = bilinear_matrix_stats(1e-4 * eye)
+    st_tiny = bilinear_matrix_stats(1e-12 * eye)
+    for key, val in st_unit.items():
+        assert math.isclose(st_small[key], val, rel_tol=1e-12, abs_tol=1e-12), key
+        assert math.isclose(st_tiny[key], val, rel_tol=1e-12, abs_tol=1e-12), key
+
+    # Row-wise scale invariance when one row is 1.0 and another is 1e-6.
+    asym = torch.diag(torch.tensor([1.0, 1e-6, 1e-6, 1e-6], dtype=torch.float64))
+    st_asym = bilinear_matrix_stats(asym)
+    assert math.isclose(st_asym["row_pr"], 1.0, rel_tol=1e-12)
+    assert math.isclose(st_asym["col_pr"], 1.0, rel_tol=1e-12)
+    assert math.isclose(st_asym["row_top1_energy"], 1.0, rel_tol=1e-12)
+    assert math.isclose(st_asym["col_top1_energy"], 1.0, rel_tol=1e-12)
+
+
+def test_bgdn_slot_to_ov_energy_long_t_chunking_and_unroll_parity() -> None:
+    torch.manual_seed(408)
+    B, H_k, H_v, T, D_k, D_v = 2, 2, 4, 150, 8, 12
+    q_routed = torch.randn((B, H_k, T, D_k), dtype=torch.float64)
+    k = torch.randn((B, H_k, T, D_k), dtype=torch.float64)
+    k = k / k.norm(dim=-1, keepdim=True)
+    v_act = torch.randn((B, H_v, T, D_v), dtype=torch.float64)
+    decay = -torch.rand((B, H_v, T), dtype=torch.float64) * 0.25
+    beta = torch.rand((B, H_v, T), dtype=torch.float64) * 1.4
+    g_pre = torch.randn((B, T, H_v, D_v), dtype=torch.float64)
+    o_norm = torch.rand((D_v,), dtype=torch.float64) + 0.5
+
+    un = unroll_bgdn(q_routed, k, v_act, decay, beta, g_pre=g_pre, output_norm=o_norm)
+
+    # Verify triangular-solve unroll_bgdn matches exact sequential recurrence at T = 150.
+    from sprout.gdn_ops import gdn_recurrence_sequential
+
+    o_seq, _ = gdn_recurrence_sequential(
+        q_routed, k, v_act, decay.exp(), beta, scale=D_k**-0.5
+    )
+    assert torch.allclose(un.o_raw, o_seq, atol=1e-10, rtol=1e-10)
+
+    # Verify T-chunked bgdn_slot_to_ov_energy matches full T x T matmul reference (ungated & gated).
+    k_rep = k.repeat_interleave(H_v // H_k, dim=1)
+    q_rep = (q_routed * (D_k**-0.5)).repeat_interleave(H_v // H_k, dim=1)
+    g_sc = (torch.sigmoid(g_pre) * un.inv_rms_o * o_norm).permute(0, 2, 1, 3)
+
+    for gated in (False, True):
+        e_chunked = bgdn_slot_to_ov_energy(un, include_gate_and_norm=gated, chunk_size=3)
+        e_ref = torch.zeros((H_v, D_k, D_v), dtype=torch.float64)
+        for c in range(D_k):
+            ku = k_rep[:, :, :, c, None] * un.u
+            acc = torch.matmul(un.gam, ku)
+            contrib = q_rep[:, :, :, c, None] * acc
+            if gated:
+                contrib = contrib * g_sc
+            e_ref[:, c, :] = contrib.square().mean(dim=(0, 2)).sqrt()
+        assert torch.allclose(e_chunked, e_ref, atol=1e-11, rtol=1e-11)
+
+
+def test_qk_dot_concentration_batched_b_parity_and_topk_zero() -> None:
+    torch.manual_seed(409)
+    B, T, H, D = 12, 8, 2, 6
+    q = torch.randn((B, T, H, D), dtype=torch.float64)
+    k = torch.randn((B, T, H, D), dtype=torch.float64)
+    bm = torch.randn((H, D, D), dtype=torch.float64)
+
+    for bmat in (None, bm):
+        res_batched = qk_dot_concentration(
+            q, k, qk_bilinear=bmat, top_k=3, generator=torch.Generator().manual_seed(17)
+        )
+        t1_sum = 0.0
+        tk_sum = 0.0
+        for bi in range(B):
+            r_bi = qk_dot_concentration(
+                q[bi : bi + 1],
+                k[bi : bi + 1],
+                qk_bilinear=bmat,
+                top_k=3,
+                generator=torch.Generator().manual_seed(17),
+            )
+            t1_sum += float(r_bi["top1_dot"])
+            tk_sum += float(r_bi["topk_dot"])
+        assert math.isclose(float(res_batched["top1_dot"]), t1_sum / B, rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(float(res_batched["topk_dot"]), tk_sum / B, rel_tol=1e-12, abs_tol=1e-12)
+
+        res_k0 = qk_dot_concentration(
+            q[:2], k[:2], qk_bilinear=bmat, top_k=0, generator=torch.Generator().manual_seed(17)
+        )
+        assert res_k0["topk_dot"] == 0.0
+        assert float(res_k0["top1_dot"]) > 0.0
+
+
+def test_pos_energy_frac_scale_invariance_and_edges() -> None:
+    # Extreme tiny and huge FP32 magnitudes stay strictly scale-invariant (no eps underflow or inf/inf NaN).
+    for scale in (1e-30, 1e-10, 1.0, 1e20):
+        pos = torch.full((10,), scale, dtype=torch.float32)
+        neg = torch.full((10,), -scale, dtype=torch.float32)
+        mixed = torch.tensor([-1.0, 3.0], dtype=torch.float32) * scale
+        assert math.isclose(float(pos_energy_frac(pos).item()), 1.0, rel_tol=1e-6)
+        assert float(pos_energy_frac(neg).item()) == 0.0
+        assert math.isclose(float(pos_energy_frac(mixed).item()), 0.9, rel_tol=1e-6)
+
+    # All-zero inputs return 0.0 cleanly, both scalar and per-dim.
+    zeros = torch.zeros((3, 4), dtype=torch.float32)
+    assert float(pos_energy_frac(zeros).item()) == 0.0
+    assert torch.equal(pos_energy_frac(zeros, dim=-1), torch.zeros(3, dtype=torch.float32))
+
+    # Multi-axis dim tuple with mixed-magnitude rows (including an all-zero slice).
+    x = torch.tensor(
+        [
+            [[1e-20, -1e-20], [1e-20, 1e-20]],
+            [[0.0, 0.0], [0.0, 0.0]],
+            [[-1e20, 3e20], [0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    out = pos_energy_frac(x, dim=(1, 2))
+    assert out.shape == (3,)
+    assert torch.allclose(out, torch.tensor([0.75, 0.0, 0.9], dtype=torch.float32), atol=1e-6)
+
+    # Empty tensors and zero-sized reduced/unreduced dims return zero tensors of matching shape.
+    assert float(pos_energy_frac(torch.empty(0, dtype=torch.float32)).item()) == 0.0
+    assert torch.equal(
+        pos_energy_frac(torch.empty((3, 0), dtype=torch.float32), dim=-1),
+        torch.zeros((3,), dtype=torch.float32),
+    )
+    assert pos_energy_frac(torch.empty((0, 4), dtype=torch.float32), dim=-1).shape == (0,)

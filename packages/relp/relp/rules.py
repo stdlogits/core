@@ -32,6 +32,7 @@ from relp._device import promote_work_dtype
 from relp.adapters import (
     _cat_qkv_cached,
     _first_attr,
+    _resolve_config,
     decoder_stack,
     embed_norm,
     final_norm,
@@ -39,6 +40,7 @@ from relp.adapters import (
     infer_act_name,
     module,
     parts,
+    probe_norm_kind,
     probe_norm_offset,
     proj_bias,
     proj_weight,
@@ -68,7 +70,7 @@ def is_centred(norm: nn.Module | NormSpec) -> bool:
     """Whether ``norm`` subtracts the last-dimension mean before scaling (LayerNorm vs RMSNorm)."""
     if isinstance(norm, NormSpec):
         return norm.centred
-    return isinstance(norm, nn.LayerNorm)
+    return probe_norm_kind(norm)[0]
 
 
 def norm_eps(norm: nn.Module | NormSpec) -> float:
@@ -264,9 +266,8 @@ def _check_norm(norm: nn.Module, ref: torch.Tensor) -> None:
     with _CHECKED_NORMS_LOCK:
         if _CHECKED_NORMS.get(norm):
             return
-    if is_centred(norm):
-        ln = cast(nn.LayerNorm, norm)
-        if len(ln.normalized_shape) != 1:
+    if isinstance(norm, nn.LayerNorm):
+        if len(norm.normalized_shape) != 1:
             raise ValueError("Only 1-D LayerNorms over the last dimension are supported")
         with _CHECKED_NORMS_LOCK:
             _CHECKED_NORMS[norm] = True
@@ -275,7 +276,9 @@ def _check_norm(norm: nn.Module, ref: torch.Tensor) -> None:
     src = raw_w if isinstance(raw_w, torch.Tensor) else ref
     if src.device.type == "meta":
         return
+    centred = is_centred(norm)
     w = norm_weight(norm)
+    b = proj_bias(norm) if centred else None
     if w is None:
         ns = getattr(norm, "normalized_shape", None)
         if isinstance(ns, (tuple, list)) and len(ns) > 0:
@@ -290,8 +293,12 @@ def _check_norm(norm: nn.Module, ref: torch.Tensor) -> None:
     with torch.no_grad():
         y = cast(torch.Tensor, norm.forward(x)).to(work)
         xf = x.to(work)
+        if centred:
+            xf = xf - xf.mean(-1, keepdim=True)
         r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + norm_eps(norm))
         lin = xf * r if w is None else w.to(work) * xf * r
+        if b is not None:
+            lin = lin + b.to(work)
     if not torch.allclose(lin, y, rtol=2e-2, atol=2e-2):
         raise ValueError(f"{type(norm).__name__} is not a supported RMSNorm")
     with _CHECKED_NORMS_LOCK:
@@ -321,6 +328,21 @@ def check_layer(layer: nn.Module) -> None:
         act_str = getattr(la, "activation", "silu")
         if act_str != "silu":
             raise ValueError(f"DeltaNet activation {act_str!r} has no RelP rule")
+        if hasattr(la, "conv1d") and getattr(la.conv1d, "bias", None) is not None:
+            raise ValueError(f"{type(la).__name__}: DeltaNet conv1d bias is not supported")
+        if hasattr(la, "q_conv"):
+            for cname in ("q_conv", "k_conv", "v_conv"):
+                if getattr(getattr(la, cname), "bias", None) is not None:
+                    raise ValueError(f"{type(la).__name__}: DeltaNet {cname} bias is not supported")
+        proj_names = (
+            ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
+            if hasattr(la, "in_proj_qkv")
+            else ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "a_proj", "o_proj")
+        )
+        for pname in proj_names:
+            pm = getattr(la, pname, None)
+            if isinstance(pm, nn.Module) and proj_bias(pm) is not None:
+                raise ValueError(f"{type(la).__name__}: DeltaNet {pname} bias is not supported")
     elif p.mixer is not None:
         at = cast(nn.Module, module(layer, p.mixer))
         for n in ("q_norm", "k_norm", "v_norm"):
@@ -369,15 +391,21 @@ def _scores_norm_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
 
 def _qkv_scores_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
     scores_in = cast(torch.Tensor, self._scores_norm._scores_in)
+    q_uses = bool(getattr(self, "_q_uses_scores", True))
+    k_uses = bool(getattr(self, "_k_uses_scores", True))
     w, b = proj_weight(self), proj_bias(self)
     q = F.linear(scores_in, w, b)
     v = cast(torch.Tensor, self._rules_orig_forward(x))
     if getattr(self, "_qkv_layout", "interleaved") == "chunked":
-        qq, kk, _ = q.chunk(3, dim=-1)
-        _, _, vv = v.chunk(3, dim=-1)
-        return torch.cat((qq, kk, vv), dim=-1)
+        qq_s, kk_s, _ = q.chunk(3, dim=-1)
+        qq_x, kk_x, vv = v.chunk(3, dim=-1)
+        return torch.cat((qq_s if q_uses else qq_x, kk_s if k_uses else kk_x, vv), dim=-1)
     shape = (*x.shape[:-1], int(self._heads), 3, -1)
-    return torch.cat((q.view(shape)[..., :2, :], v.view(shape)[..., 2:, :]), dim=-2).view(v.shape)
+    qv = q.view(shape)
+    vv = v.view(shape)
+    q_sl = qv[..., 0:1, :] if q_uses else vv[..., 0:1, :]
+    k_sl = qv[..., 1:2, :] if k_uses else vv[..., 1:2, :]
+    return torch.cat((q_sl, k_sl, vv[..., 2:3, :]), dim=-2).view(v.shape)
 
 
 def _proj_scores_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
@@ -465,6 +493,22 @@ def _delta_rule_inline(
     kf, vf, gf, bf = k.to(work), v.to(work), g.to(work), beta.to(work)
     B, T, Hv, dk = qf.shape
     dv = vf.shape[-1]
+    if T == 0:
+        return vf.new_zeros(B, 0, Hv, dv)
+    if T > 16:
+        from relp.ops import _ChunkedDeltaRuleFn
+
+        o_h = cast(
+            torch.Tensor,
+            _ChunkedDeltaRuleFn.apply(
+                qf.transpose(1, 2),
+                kf.transpose(1, 2),
+                vf.transpose(1, 2),
+                gf.transpose(1, 2),
+                bf.transpose(1, 2),
+            ),
+        )
+        return o_h.transpose(1, 2)
     state = qf.new_zeros(B, Hv, dk, dv)
     outs: list[torch.Tensor] = []
     for t in range(T):
@@ -498,8 +542,10 @@ def _gated_attn_patch(
     is_causal = bool(getattr(self, "is_causal", getattr(self, "causal", True)))
     gate: torch.Tensor | None = None
     if gate_in_q(self):
-        q = self.q_proj(q_in).view(*shape, -1, hd * 2)[..., :hd]
-        gate = self.q_proj(scores_in).view(*shape, -1, hd * 2)[..., hd:].reshape(*shape, -1)
+        q_raw = self.q_proj(q_in).view(*shape, -1, hd * 2)
+        q = q_raw[..., :hd]
+        g_raw = q_raw if scores_in is q_in else self.q_proj(scores_in).view(*shape, -1, hd * 2)
+        gate = g_raw[..., hd:].reshape(*shape, -1)
     else:
         gp = gate_proj(self)
         q = self.q_proj(q_in)
@@ -568,6 +614,12 @@ def _gated_attn_patch(
     sliding_window = None if sw_raw is None else int(sw_raw)
     pb_raw = getattr(self, "pos_bias", None)
     pos_bias = pb_raw if isinstance(pb_raw, torch.Tensor) else None
+    sc_raw = (
+        getattr(self, "attn_logit_softcapping")
+        if hasattr(self, "attn_logit_softcapping")
+        else getattr(getattr(self, "config", None), "attn_logit_softcapping", None)
+    )
+    softcap = None if (sc_raw is None or float(sc_raw) == 0.0) else float(sc_raw)
     if (
         eager_fn is not None
         and work == torch.float32
@@ -583,7 +635,7 @@ def _gated_attn_patch(
             attention_mask,
             scaling,
             is_causal=is_causal,
-            softcap=getattr(self, "attn_logit_softcapping", None),
+            softcap=softcap,
             sliding_window=sliding_window,
             pos_bias=pos_bias,
         )
@@ -610,6 +662,8 @@ def _delta_patch(
     work = promote_work_dtype(hidden_states.dtype)
     B, T, _ = hidden_states.shape
     w = delta_parts(self)
+    if T == 0:
+        return hidden_states.new_zeros((B, 0, int(w.out.shape[0])))
     if hasattr(self, "conv1d"):
         conv_w = cast(torch.Tensor, self.conv1d.weight)
         K = int(conv_w.shape[-1])
@@ -672,9 +726,9 @@ def _delta_patch(
 def _moe_patch(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
     B, T, D = hidden_states.shape
     BT = B * T
-    x = hidden_states.view(BT, D)
+    x = hidden_states.reshape(BT, D)
     scores_in = cast(torch.Tensor, self._scores_norm._scores_in) if hasattr(self, "_scores_norm") else hidden_states
-    xs = scores_in.view(BT, D)
+    xs = scores_in.reshape(BT, D)
     _, w, idx = self.gate(xs)
     ex = self.experts
     act = ex.act_fn
@@ -682,30 +736,46 @@ def _moe_patch(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
     if BT == 0:
         out = torch.zeros_like(x)
     else:
+        from relp.ops import _GroupedLinearWorkFn, _grouped_mm_compatible
+
         E = int(ex.gate_up_proj.shape[0])
         k = int(idx.shape[-1])
         flat_idx = idx.reshape(-1)
         order = torch.argsort(flat_idx, stable=True)
         inv_order = torch.empty_like(order)
         inv_order[order] = torch.arange(order.numel(), device=order.device)
-        counts: list[int] = torch.bincount(flat_idx, minlength=E).tolist()
         x_ord = x[order // k]
         w_ord = w.reshape(-1)[order].to(x.dtype)
-        eo_parts: list[torch.Tensor] = []
-        start = 0
-        for e, cnt in enumerate(counts):
-            if cnt == 0:
-                continue
-            end = start + cnt
-            gate, up = F.linear(x_ord[start:end], ex.gate_up_proj[e]).chunk(2, dim=-1)
+        if _grouped_mm_compatible(x, ex.gate_up_proj, ex.down_proj):
+            offs = torch.bincount(flat_idx, minlength=E).cumsum(0).to(torch.int32)
+            gu = cast(torch.Tensor, _GroupedLinearWorkFn.apply(x_ord, ex.gate_up_proj, offs, work))
+            gate, up = gu.chunk(2, dim=-1)
+            act_lin = gate * act_factor(act, gate).detach()
+            a_primal = cast(torch.Tensor, act(gate)) if callable(act) else apply_act(act, gate)
+            a_val = a_primal.detach() + (act_lin - act_lin.detach())
+            h = _half_inline(a_val, up)
+            eo = cast(torch.Tensor, _GroupedLinearWorkFn.apply(h, ex.down_proj, offs, work))
+            out = (eo.to(x.dtype) * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
+        else:
+            counts: list[int] = torch.bincount(flat_idx, minlength=E).tolist()
+            active: list[tuple[int, int, int]] = []
+            gu_parts: list[torch.Tensor] = []
+            start = 0
+            for e, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                end = start + cnt
+                gu_parts.append(F.linear(x_ord[start:end], ex.gate_up_proj[e]))
+                active.append((e, start, end))
+                start = end
+            gate, up = torch.cat(gu_parts, dim=0).chunk(2, dim=-1)
             gf = gate.to(work)
             act_lin = (gf * act_factor(act, gf).detach()).to(gate.dtype)
             a_primal = cast(torch.Tensor, act(gate)) if callable(act) else apply_act(act, gf).to(gate.dtype)
             a_val = a_primal.detach() + (act_lin - act_lin.detach())
-            eo = F.linear(_half_inline(a_val, up), ex.down_proj[e])
-            eo_parts.append(eo * w_ord[start:end, None])
-            start = end
-        out = torch.cat(eo_parts, dim=0)[inv_order].view(BT, k, D).sum(dim=1)
+            h = _half_inline(a_val, up)
+            eo_parts = [F.linear(h[s:e_end], ex.down_proj[e]) for e, s, e_end in active]
+            out = (torch.cat(eo_parts, dim=0) * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
     shared = getattr(self, "shared_expert", None)
     if isinstance(shared, nn.Module):
         sh_out = cast(torch.Tensor, shared(x))
@@ -735,6 +805,8 @@ def relp_rules(
         yield
         return
 
+    stack = decoder_stack(model)
+    cfg = _resolve_config(model, stack)
     layers = get_layers(model)
     patched: list[tuple[nn.Module, Any]] = []
     for layer in layers:
@@ -781,8 +853,26 @@ def relp_rules(
                     if isinstance(fused, nn.Module):
                         setattr(fused, "_scores_norm", n1)
                         setattr(fused, "_qkv_layout", "chunked" if hasattr(at, "c_attn") else "interleaved")
+                        setattr(fused, "_q_uses_scores", getattr(at, "q_norm", None) is None)
+                        setattr(fused, "_k_uses_scores", getattr(at, "k_norm", None) is None)
                         out_mod = cast(nn.Module, module(layer, p.out))
-                        hd = int(getattr(at, "head_dim", getattr(at, "head_size", 1)))
+                        hd_raw = getattr(at, "head_dim", getattr(at, "head_size", None))
+                        if hd_raw is None:
+                            at_cfg = getattr(at, "config", None) or cfg
+                            num_heads_attr = getattr(
+                                at,
+                                "num_heads",
+                                getattr(
+                                    at,
+                                    "num_attention_heads",
+                                    getattr(at, "n_heads", getattr(at_cfg, "num_attention_heads", None)),
+                                ),
+                            )
+                            if num_heads_attr is None:
+                                raise ValueError(f"{type(at).__name__}: cannot infer head_dim for fused QKV scores_norm")
+                            hd = int(proj_weight(out_mod).shape[1]) // int(num_heads_attr)
+                        else:
+                            hd = int(hd_raw)
                         setattr(fused, "_heads", int(proj_weight(out_mod).shape[1]) // hd)
                         patched.append((fused, _qkv_scores_patch))
                     else:
@@ -830,7 +920,7 @@ def relp_rules(
         for mod, _ in patched:
             delattr(mod, "forward")
             delattr(mod, "_rules_orig_forward")
-            for attr in ("_scores_norm", "_scores_in", "_heads", "_qkv_layout", "_returns_tuple"):
+            for attr in ("_scores_norm", "_scores_in", "_heads", "_qkv_layout", "_q_uses_scores", "_k_uses_scores", "_returns_tuple"):
                 mod.__dict__.pop(attr, None)
 
 

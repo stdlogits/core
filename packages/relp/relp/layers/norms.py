@@ -55,8 +55,6 @@ class Attention(NamedTuple):
     cos: torch.Tensor
     sin: torch.Tensor
     qr: torch.Tensor
-    kr: torch.Tensor
-    vn: torch.Tensor
     kc: torch.Tensor
     vc: torch.Tensor
     p: torch.Tensor
@@ -80,6 +78,9 @@ class Attention(NamedTuple):
     B: torch.Tensor | None = None
     v_norm_w: torch.Tensor | None = None
     batch_size: int = 1
+    q_centred: bool = False
+    k_centred: bool = False
+    v_centred: bool = False
 
 
 class DeltaNet(NamedTuple):
@@ -122,6 +123,7 @@ class DeltaNet(NamedTuple):
     gate_sigmoid: bool = False
     batch_size: int = 1
     w_qkv_parts: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    decays: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 class MoE(NamedTuple):
@@ -233,19 +235,12 @@ def router_jvp(rmap: RouterMap | None, dv_list: list[torch.Tensor]) -> torch.Ten
     w = rmap.w.to(work)
     vals = rmap.vals.to(work)
     u = rmap.u.to(work)
-    t0 = dv_list[0].to(work)
-    out = w[:, 0][None, :, None] * t0
-    dls = [(t0 * u[:, 0][None]).sum(dim=-1)]
-    for s in range(1, len(dv_list)):
-        ts = dv_list[s].to(work)
-        out = out + w[:, s][None, :, None] * ts
-        dls.append((ts * u[:, s][None]).sum(dim=-1))
-    wdl = w[:, 0][None] * dls[0]
-    for s in range(1, len(dv_list)):
-        wdl = wdl + w[:, s][None] * dls[s]
-    for s in range(len(dv_list)):
-        out = out + (w[:, s][None] * (dls[s] - wdl)).unsqueeze(-1) * vals[:, s][None]
-    return out
+    dv = torch.stack([t.to(work) for t in dv_list], dim=2)  # [k, N, S_n, d]
+    dl = (dv * u[None]).sum(dim=-1)  # [k, N, S_n]
+    wdl = (dl * w[None]).sum(dim=-1, keepdim=True)  # [k, N, 1]
+    coeff = w[None] * (dl - wdl)  # [k, N, S_n]
+    out = (w[None, :, :, None] * dv).sum(dim=2)
+    return out + torch.bmm(coeff.transpose(0, 1), vals).transpose(0, 1)
 
 
 def router_vjp(
@@ -266,13 +261,11 @@ def router_vjp(
     w = rmap.w.to(work)
     vals = rmap.vals.to(work)
     u = rmap.u.to(work)
-    gws = [(gf * vals[:, s][None]).sum(dim=-1) for s in range(w.shape[1])]
-    wgw = w[:, 0][None] * gws[0]
-    for s in range(1, w.shape[1]):
-        wgw = wgw + w[:, s][None] * gws[s]
+    gw = torch.bmm(gf.transpose(0, 1), vals.transpose(1, 2)).transpose(0, 1)  # [k, N, S_n]
+    wgw = (gw * w[None]).sum(dim=-1, keepdim=True)  # [k, N, 1]
+    coeff = w[None] * (gw - wgw)  # [k, N, S_n]
     for s in range(w.shape[1]):
-        coeff = w[:, s][None] * (gws[s] - wgw)
-        delta = w[:, s][None, :, None] * gf + coeff.unsqueeze(-1) * u[:, s][None]
+        delta = w[:, s][None, :, None] * gf + coeff[:, :, s : s + 1] * u[:, s][None]
         if sl is None:
             dst_list[s] = (dst_list[s].to(work) + delta).to(dst_list[s].dtype)
         else:
@@ -343,13 +336,28 @@ def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor
     return torch.cat((x[..., :rd] * cos + _rotate_half(x[..., :rd]) * sin, x[..., rd:]), dim=-1)
 
 
-def _norm_jvp(dx: torch.Tensor, x: torch.Tensor, r: torch.Tensor, w: torch.Tensor | float) -> torch.Tensor:
+def _norm_jvp(
+    dx: torch.Tensor,
+    x: torch.Tensor,
+    r: torch.Tensor,
+    w: torch.Tensor | float,
+    centred: bool = False,
+) -> torch.Tensor:
+    if centred:
+        dx = dx - dx.mean(dim=-1, keepdim=True)
     return w * r * (dx - x * r.square() * (x * dx).mean(dim=-1, keepdim=True))
 
 
-def _norm_vjp(gy: torch.Tensor, x: torch.Tensor, r: torch.Tensor, w: torch.Tensor | float) -> torch.Tensor:
+def _norm_vjp(
+    gy: torch.Tensor,
+    x: torch.Tensor,
+    r: torch.Tensor,
+    w: torch.Tensor | float,
+    centred: bool = False,
+) -> torch.Tensor:
     a = w * gy
-    return r * (a - x * r.square() * (x * a).mean(dim=-1, keepdim=True))
+    g = r * (a - x * r.square() * (x * a).mean(dim=-1, keepdim=True))
+    return g - g.mean(dim=-1, keepdim=True) if centred else g
 
 
 def _linear_w(
@@ -366,7 +374,7 @@ def _qk_normed_spec(
     t: torch.Tensor,
     work: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Apply Q/K norm over ``t`` ``[B, T, H, hd]`` (per-head or whole-projection)."""
+    """Apply Q/K/V norm over ``t`` ``[B, T, H, hd]`` (per-head or whole-projection)."""
     if norm is None:
         return t, None, t
     B, T, H, hd = t.shape
@@ -374,17 +382,35 @@ def _qk_normed_spec(
     if w is not None and w.ndim == 1 and H > 1 and int(w.numel()) == H * hd:
         flat = t.reshape(B, T, H * hd)
         y, r = _normed_spec(norm, flat, work)
-        return y.view(B, T, H, hd), r, flat
+        pre = flat.to(work)
+        if norm.centred:
+            pre = pre - pre.mean(dim=-1, keepdim=True)
+        return y.view(B, T, H, hd), r, pre
     y, r = _normed_spec(norm, t, work)
-    return y, r, t
+    pre = t.to(work)
+    if norm.centred:
+        pre = pre - pre.mean(dim=-1, keepdim=True)
+    return y, r, pre
 
 
-def _qk_jvp(d: torch.Tensor, x: torch.Tensor, r: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    return _norm_jvp(d.flatten(-2), x, r, w).view_as(d) if x.dim() == 2 else _norm_jvp(d, x, r, w)
+def _qk_jvp(
+    d: torch.Tensor,
+    x: torch.Tensor,
+    r: torch.Tensor,
+    w: torch.Tensor | float,
+    centred: bool = False,
+) -> torch.Tensor:
+    return _norm_jvp(d.flatten(-2), x, r, w, centred).view_as(d) if x.dim() == 2 else _norm_jvp(d, x, r, w, centred)
 
 
-def _qk_vjp(g: torch.Tensor, x: torch.Tensor, r: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    return _norm_vjp(g.flatten(-2), x, r, w).view_as(g) if x.dim() == 2 else _norm_vjp(g, x, r, w)
+def _qk_vjp(
+    g: torch.Tensor,
+    x: torch.Tensor,
+    r: torch.Tensor,
+    w: torch.Tensor | float,
+    centred: bool = False,
+) -> torch.Tensor:
+    return _norm_vjp(g.flatten(-2), x, r, w, centred).view_as(g) if x.dim() == 2 else _norm_vjp(g, x, r, w, centred)
 
 
 def _lin(

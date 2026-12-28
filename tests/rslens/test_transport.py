@@ -802,3 +802,207 @@ def test_mps_genuine_zero_model_does_not_raise_async_zero_rows() -> None:
     lenses = fit_rs_lenses(model, ids, first=0, drop_last=True, dim_batch=4, compile_steps=False)
     assert torch.isfinite(lenses.S_mid).all()
     assert torch.isfinite(lenses.R_out).all()
+
+
+def test_transport_h2_m3_m4_l4_p1_p4_p11_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions for H2 (_split_docs), M3 (input_reads_doc weighted source_rows), M4 (Accumulator.merge),
+    L4 (transactional acc_cov), P1 (non-FP8 m_cache), P4 (input_reads_doc max_layer/dim_batch), and P11 (mlp/mix None)."""
+    import rslens.transport as tr
+
+    # H2: _split_docs mixed Tensor / Sequence inputs & embeds + length validation
+    ids_2x4 = torch.arange(8).view(2, 4)
+    emb0 = torch.randn(1, 4, 6)
+    emb1 = torch.randn(1, 4, 6)
+    docs_t_seq = tr._split_docs(ids_2x4, [emb0, emb1], None)
+    assert len(docs_t_seq) == 2
+    assert docs_t_seq[0][1] is emb0 and docs_t_seq[1][1] is emb1
+
+    emb_3d = torch.randn(2, 4, 6)
+    docs_seq_t = tr._split_docs([ids_2x4[0], ids_2x4[1]], emb_3d, None)
+    assert len(docs_seq_t) == 2
+    assert docs_seq_t[0][1] is not None and docs_seq_t[0][1].shape == (1, 4, 6)
+    assert torch.equal(docs_seq_t[0][1], emb_3d[0:1])
+    assert docs_seq_t[1][1] is not None and torch.equal(docs_seq_t[1][1], emb_3d[1:2])
+
+    with pytest.raises(ValueError, match="embeds length"):
+        tr._split_docs(ids_2x4, [emb0], None)
+    with pytest.raises(ValueError, match="embeds batch size"):
+        tr._split_docs([ids_2x4[0], ids_2x4[1]], torch.randn(3, 4, 6), None)
+
+    # M4: Accumulator.merge validates target keys & shapes
+    acc_a = Accumulator({"mid": 2, "out": 2}, 8)
+    acc_sub = Accumulator({"mid": 2}, 8)
+    acc_bad = Accumulator({"mid": 3, "out": 2}, 8)
+    with pytest.raises(ValueError, match="different target keys"):
+        acc_a.merge(acc_sub)
+    with pytest.raises(ValueError, match="mismatched shape"):
+        acc_a.merge(acc_bad)
+
+    # M3 & P4: input_reads_doc preserves float source_rows weights, chunks by dim_batch, passes max_layer to linearize
+    spec = _make_stack("dense", seed=77)
+    d = spec.d_model
+    ids = torch.tensor([1, 4, 2, 7, 5, 3, 8], dtype=torch.long)
+    skip = 1
+    N = len(ids) - 1 - skip
+    src_w = torch.tensor([0.25, 0.5, 2.0, 0.0, 1.0][:N], dtype=DTYPE)
+    covs = _randn((5, d), _gen(78), 1.0)
+    layer_idx = [0, 1, 0, 1, 0]
+
+    acc_sm = Accumulator({"mid": 2}, d, dtype=DTYPE)
+    s_lens_doc(spec, ids, acc_sm, 0, source_rows=src_w, first=skip, drop_last=True, compile_steps=False)
+    s_mid_w = acc_sm.mean("mid")
+    expected_w = torch.stack([covs[i] @ s_mid_w[layer_idx[i]] for i in range(5)], dim=0)
+    got_w = input_reads_doc(spec, ids, covs, layer_idx, dim_batch=2, source_rows=src_w, first=skip, drop_last=True, compile_steps=False)
+    assert torch.allclose(got_w, expected_w, atol=1e-10, rtol=1e-9)
+
+    # P4: Verify max_layer=0 is passed to linearize when all queries are at layer 0
+    seen_max_layer: list[int | None] = []
+    real_lin = tr.linearize
+
+    def _spy_lin(*args: object, **kwargs: object) -> object:
+        seen_max_layer.append(kwargs.get("max_layer"))  # type: ignore[arg-type]
+        return real_lin(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tr, "linearize", _spy_lin)
+    got_l0 = input_reads_doc(spec, ids, covs[:2], [0, 0], first=skip, drop_last=True, compile_steps=False)
+    assert seen_max_layer == [0]
+    assert torch.allclose(got_l0, torch.stack([covs[i] @ fit_rs_lenses(spec, ids, first=skip, drop_last=True).S_mid[0] for i in range(2)]), atol=1e-10)
+    monkeypatch.setattr(tr, "linearize", real_lin)
+
+    # L4: joint_doc does not leave acc_cov mutated if linearize raises mid-document
+    acc_cov = Sums(2, d, dtype=DTYPE)
+    acc_r = Accumulator({"mid": 2, "out": 1}, d, dtype=DTYPE)
+
+    def _fail_mid_linearize(*args: object, **kwargs: object) -> object:
+        cb = kwargs.get("cov_callback")
+        assert callable(cb)
+        cb("in", 0, torch.randn(4, d, dtype=DTYPE), False)
+        cb("mid", 0, torch.randn(4, d, dtype=DTYPE), False)
+        raise RuntimeError("simulated layer-1 OOM inside linearize")
+
+    monkeypatch.setattr(tr, "linearize", _fail_mid_linearize)
+    with pytest.raises(RuntimeError, match="simulated layer-1 OOM"):
+        joint_doc(spec, ids, 0, acc_r=acc_r, acc_cov=acc_cov, first=skip, drop_last=True)
+    assert acc_cov.n_docs == [0, 0]
+    assert float(acc_cov.sums["n"].sum().item()) == 0.0
+    assert float(acc_cov.sums["in"].abs().max().item()) == 0.0
+    assert float(acc_cov.sums["in_xx"].abs().max().item()) == 0.0
+    monkeypatch.setattr(tr, "linearize", real_lin)
+
+    # P11: Hybrid stack with mlp=None on layer 0 and mix=None on layer 1 uses contracted sweep and matches brute force
+    g = _gen(79)
+    for par in (False, True):
+        blocks_hyb = (
+            BlockSpec(
+                layer_idx=0,
+                mixer=_make_attn(d, 2, 2, 4, 16, g),
+                mlp=None,
+                n1=_make_norm(d, g),
+                n2=_make_norm(d, g),
+                parallel=par,
+            ),
+            BlockSpec(
+                layer_idx=1,
+                mixer=None,
+                mlp=_make_dense_mlp(d, 10, g),
+                n1=_make_norm(d, g),
+                n2=_make_norm(d, g),
+                parallel=par,
+            ),
+        )
+        spec_hyb = StackSpec(
+            blocks=blocks_hyb,
+            d_model=d,
+            embed_weight=_randn((32, d), g, 0.5),
+            final_norm=_make_norm(d, g),
+        )
+        s_ref, r_ref = _brute_force_s_r(spec_hyb, ids, skip_first=skip, drop_last=True, rules="relp")
+        acc_sh = Accumulator({"mid": 2, "out": 2}, d, dtype=DTYPE)
+        acc_rh = Accumulator({"out": 1, "mid": 2, "in": 2}, d, dtype=DTYPE)
+        joint_doc(spec_hyb, ids, 0, acc_r=acc_rh, acc_s=acc_sh, first=skip, drop_last=True, compile_steps=False)
+        assert torch.allclose(acc_sh.mean("mid"), s_ref["mid"], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_sh.mean("out"), s_ref["out"], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_rh.mean("mid"), r_ref["mid"], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_rh.mean("in"), r_ref["in"], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_rh.mean("out"), r_ref["out"], atol=1e-10, rtol=1e-9)
+
+
+def test_transport_r2_inject_resid_seq_fp8_validation_compile_cache_and_input_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 M6 + L9 + Perf H1 + Perf M8 regressions."""
+    import rslens.transport as tr
+
+    # 1. M6: _split_docs and fit_rs_lenses slice batched 3D [B, T, d] inject_resid on Sequence[Tensor] inputs
+    spec = _make_stack("dense", seed=91)
+    d = spec.d_model
+    g = _gen(92)
+    ids_batch = torch.tensor([[1, 3, 5, 2, 7, 4, 6], [2, 6, 1, 4, 3, 7, 5]], dtype=torch.long)
+    inj_3d = {(0, "attn"): _randn((2, 6, d), g, 0.2)}
+    lenses_tensor = fit_rs_lenses(spec, ids_batch, inject_resid=inj_3d, first=1, drop_last=True, compile_steps=False)
+    lenses_seq = fit_rs_lenses(
+        spec, [ids_batch[0], ids_batch[1]], inject_resid=inj_3d, first=1, drop_last=True, compile_steps=False
+    )
+    assert torch.allclose(lenses_seq.S_mid, lenses_tensor.S_mid, atol=1e-11)
+    assert torch.allclose(lenses_seq.R_mid, lenses_tensor.R_mid, atol=1e-11)
+
+    # 2. L9: pre-built maps with mismatched fp8 flag raise ValueError in s_lens_doc and r_lens_doc
+    maps_no_fp8 = tr.linearize(spec, ids_batch[0], skip_first=1, drop_last=True, fp8=False)
+    acc_s = Accumulator({"mid": 2, "out": 2}, d, dtype=DTYPE)
+    acc_r = Accumulator({"mid": 2, "out": 1}, d, dtype=DTYPE)
+    with pytest.raises(ValueError, match="fp8"):
+        s_lens_doc(spec, ids_batch[0], acc_s, 0, maps=maps_no_fp8, fp8=True, first=1)
+    with pytest.raises(ValueError, match="fp8"):
+        r_lens_doc(spec, ids_batch[0], acc_r, 0, maps=maps_no_fp8, fp8=True, first=1)
+
+    # 3. Perf H1: _should_compile("auto", mps, d) is False; CUDA is True; compile failures cache persistently
+    assert tr._should_compile("auto", torch.device("mps"), 1024) is False
+    assert tr._should_compile("auto", torch.device("mps"), 64) is False
+    assert tr._should_compile("auto", torch.device("cuda"), 64) is True
+    assert tr._should_compile("auto", torch.device("cpu"), 1024) is False
+
+    compile_calls = [0]
+
+    def _dummy_step(x: torch.Tensor) -> torch.Tensor:
+        return x + 1.0
+
+    def _failing_compiled(_fn: object) -> object:
+        def _boom(*_args: object, **_kwargs: object) -> object:
+            compile_calls[0] += 1
+            raise RuntimeError("simulated Metal Dynamo failure")
+
+        return _boom
+
+    monkeypatch.setattr(tr, "_compiled", _failing_compiled)
+    tr._compiled_with_fallback.cache_clear()
+    tr._COMPILE_FAILED.discard((_dummy_step, "mps"))
+    try:
+        fn1 = tr._maybe_compile(_dummy_step, torch.device("mps"), True)
+        assert torch.equal(fn1(torch.zeros(2)), torch.ones(2))
+        assert compile_calls[0] == 1
+        assert (_dummy_step, "mps") in tr._COMPILE_FAILED
+        # Subsequent lookup returns raw eager function directly without calling compiled again
+        fn2 = tr._maybe_compile(_dummy_step, torch.device("mps"), True)
+        assert fn2 is _dummy_step
+        assert torch.equal(fn2(torch.zeros(2)), torch.ones(2))
+        assert compile_calls[0] == 1
+    finally:
+        tr._COMPILE_FAILED.discard((_dummy_step, "mps"))
+        tr._compiled_with_fallback.cache_clear()
+
+    # 4. Perf M8: input_reads_doc exact parity across sequential, parallel, DeltaNet, and btga + prefetch
+    for kind in ("dense", "parallel", "deltanet", "btga"):
+        sp = _make_stack(kind, seed=95)
+        covs = _randn((6, sp.d_model), _gen(96), 1.0)
+        l_idx = [1, 0, 1, 0, 1, 0]
+        acc_ref = Accumulator({"mid": 2}, sp.d_model, dtype=DTYPE)
+        s_lens_doc(sp, ids_batch[0], acc_ref, 0, first=1, drop_last=True, compile_steps=False)
+        s_mid = acc_ref.mean("mid")
+        expected = torch.stack([covs[i] @ s_mid[l_idx[i]] for i in range(6)], dim=0)
+        got = input_reads_doc(sp, ids_batch[0], covs, l_idx, dim_batch=2, first=1, drop_last=True, compile_steps=False)
+        assert torch.allclose(got, expected, atol=1e-10, rtol=1e-9), f"input_reads_doc mismatch on {kind}"
+
+    prefetched: list[int] = []
+    monkeypatch.setattr(tr, "_res_prefetch", lambda _t, layer: prefetched.append(layer))
+    input_reads_doc(spec, ids_batch[0], _randn((2, d), _gen(97), 1.0), [1, 0], first=1, drop_last=True, compile_steps=False)
+    assert prefetched == [0]

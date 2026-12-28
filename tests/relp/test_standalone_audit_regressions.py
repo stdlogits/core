@@ -383,7 +383,11 @@ def test_freeze_routing_attn_zero_saved_tt_no_qk_grad_and_exact_parity(
     # Only V (or K when k_eq_v) and O projections enter autograd: Q, K (when wv!=None), and w_gate are under no_grad!
     assert node_names.count("_LinearWorkFnBackward") == 2
     tt_saved = [t for t in saved if t.ndim >= 2 and t.shape[-1] == T and t.shape[-2] == T]
-    assert tt_saved == [], f"Found pinned [..., T, T] tensor in freeze_routing graph: {[t.shape for t in tt_saved]}"
+    if capture_internals:
+        # When capture_internals=True, info["A"] is already materialized and reused in backward (zero extra alloc).
+        assert len(tt_saved) == 1 and tt_saved[0].data_ptr() == info["A"].data_ptr()
+    else:
+        assert tt_saved == [], f"Found pinned [..., T, T] tensor in freeze_routing graph: {[t.shape for t in tt_saved]}"
 
     # Verify exact FP64 gradient parity & Euler conservation against naive matmul(probs, v_exp)
     g_out = torch.randn_like(out)
@@ -1301,7 +1305,8 @@ def test_grouped_linear_work_fn_backward_odd_m_no_unaligned_contiguous(monkeypat
 
 
 def test_delta_cfg_vjp_r_respects_shared_memory_optin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_delta_cfg lowers num_stages to 1 for vjp_r 128x128 on <192 KB GPUs (e.g. RTX 4090/A100) and keeps 2 on H100."""
+    """_delta_cfg defaults vjp_r to (64, 64, num_stages=2) so SM80/SM89 stay pipelined, and lowers
+    num_stages to 1 if overridden to 128x128 on <192 KB GPUs (e.g. RTX 4090/A100)."""
     from types import SimpleNamespace
 
     from relp.kernels import cuda as ck
@@ -1312,6 +1317,12 @@ def test_delta_cfg_vjp_r_respects_shared_memory_optin(monkeypatch: pytest.Monkey
         "get_device_properties",
         lambda _d: SimpleNamespace(shared_memory_per_block=49152, shared_memory_per_block_optin=101376),
     )
+    # Default (64, 64) fits comfortably in 2 stages even on 101 KB SMEM (RTX 4090)
+    bk, bv, launch = ck._delta_cfg("vjp_r", 128, 128, fake_cuda)
+    assert (bk, bv, launch["num_stages"]) == (64, 64, 2)
+
+    # If explicitly overridden to (128, 128, 8, 2), smem guard still lowers num_stages to 1 on <192 KB GPUs
+    monkeypatch.setitem(ck.DELTA_CFG, "vjp_r", (128, 128, 8, 2))
     bk, bv, launch = ck._delta_cfg("vjp_r", 128, 128, fake_cuda)
     assert (bk, bv, launch["num_stages"]) == (128, 128, 1)
 

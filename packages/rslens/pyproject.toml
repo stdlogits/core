@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rslens"
-version = "1.1.0"
+version = "1.1.1"
 description = "Dual R/S Jacobian lenses, canonical streaming U-statistic Hessians, full-covariance residual metrics, static unit readouts, batched FastICA basis discovery, hidden-state KL, and safetensors lens bundles."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,7 +30,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "relp-lm>=1.0.1",
+    "relp-lm>=1.0.2",
     "safetensors>=0.7.0",
     "torch>=2.13.0",
 ]

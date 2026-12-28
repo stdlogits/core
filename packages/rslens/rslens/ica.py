@@ -19,6 +19,8 @@ from typing import Any
 import torch
 from relp._device import f64_device, no_tf32
 
+from rslens.hessian import _safe_to
+
 _CHECK_EVERY: int = 10
 
 
@@ -43,18 +45,43 @@ class PCAWhitening:
 def moments(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-column excess kurtosis and skewness of ``y`` ``[N, D]`` in FP64 (CPU output)."""
     work = f64_device(y.device)
-    yd = y.detach().to(work).double()
+    yd = _safe_to(y.detach(), work, torch.float64)
     yc = yd - yd.mean(dim=0, keepdim=True)
-    v = yc.pow(2).mean(dim=0).clamp_min(1e-30)
-    kurt = yc.pow(4).mean(dim=0) / v.pow(2) - 3.0
-    skew = yc.pow(3).mean(dim=0) / v.pow(1.5)
+    yc2 = yc * yc
+    v = yc2.mean(dim=0).clamp_min(1e-30)
+    kurt = (yc2 * yc2).mean(dim=0) / v.square() - 3.0
+    skew = (yc2 * yc).mean(dim=0) / (v * v.sqrt())
     return kurt.cpu(), skew.cpu()
+
+
+def _decorrelate_eigh(W: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sync-free FP64 eigh polar step returning ``(polar, well_conditioned_mask)``."""
+    G = W @ W.mT
+    G = 0.5 * (G + G.mT)
+    ev, U = torch.linalg.eigh(G)
+    cond = ev[..., 0] > 1e-12 * ev[..., -1].clamp_min(1e-30)
+    out = (U * ev.clamp_min(1e-300).rsqrt().unsqueeze(-2)) @ (U.mT @ W)
+    return out, cond
 
 
 def _decorrelate(W: torch.Tensor) -> torch.Tensor:
     """Orthogonal polar factor ``U @ Vh`` in FP64 (supports ``[r, r]`` and ``[B, r, r]``)."""
-    U, _, Vh = torch.linalg.svd(W)
-    return U @ Vh
+    G = W @ W.mT
+    G = 0.5 * (G + G.mT)
+    ev, U = torch.linalg.eigh(G)
+    cond = ev[..., 0] > 1e-12 * ev[..., -1].clamp_min(1e-30)
+    if bool(cond.all().item()):
+        return (U * ev.rsqrt().unsqueeze(-2)) @ (U.mT @ W)
+    if W.ndim == 2:
+        U_s, _, Vh = torch.linalg.svd(W)
+        return U_s @ Vh
+    out = torch.empty_like(W)
+    if bool(cond.any().item()):
+        out[cond] = (U[cond] * ev[cond].rsqrt().unsqueeze(-2)) @ (U[cond].mT @ W[cond])
+    bad = ~cond
+    U_s, _, Vh = torch.linalg.svd(W[bad])
+    out[bad] = U_s @ Vh
+    return out
 
 
 def _random_rotation(r: int, seed: int) -> torch.Tensor:
@@ -94,6 +121,8 @@ def fastica(
     n, r = int(Z.shape[0]), int(Z.shape[1])
     if r == 0:
         return torch.empty(0, 0, dtype=torch.float64), 0
+    if n == 0:
+        return torch.eye(r, dtype=torch.float64), 0
     step_poll = max(1, int(check_every))
     Zf = Z.detach().float()
     zdev = Zf.device
@@ -102,24 +131,74 @@ def fastica(
     done_t = torch.tensor(False, device=f64_dev, dtype=torch.bool)
     it_t = torch.tensor(max_iter, device=f64_dev, dtype=torch.int32)
     it_cur = torch.zeros((), device=f64_dev, dtype=torch.int32)
+    R_snap = R
+    done_snap = done_t
+    it_snap = it_t
+    had_bad = torch.tensor(False, device=f64_dev, dtype=torch.bool)
+    win_start = 1
 
     with no_tf32():
         for it in range(1, max_iter + 1):
             it_cur.add_(1)
             Rf = R.float() if f64_dev == zdev else R.float().to(zdev)
             g = torch.tanh(Zf @ Rf.T)
-            gp = (1.0 - g.square().mean(dim=0)).to(f64_dev).double()
-            gtz = (g.T @ Zf).to(f64_dev).double() / float(n)
-            R_new = _decorrelate(gtz - gp[:, None] * R)
+            gtz_f = g.T @ Zf
+            g.square_()
+            gp_f = 1.0 - g.mean(dim=0)
+            if f64_dev != zdev:
+                packed = torch.cat((gtz_f, gp_f.unsqueeze(-1)), dim=-1).to(f64_dev).double()
+                gtz = packed[:, :-1] / float(n)
+                gp = packed[:, -1]
+            else:
+                gtz = gtz_f.double() / float(n)
+                gp = gp_f.double()
+            R_new, cond = _decorrelate_eigh(gtz - gp[:, None] * R)
+            had_bad = had_bad | ((~done_t) & (~cond))
             delta = (1.0 - (R_new * R).sum(dim=1).abs()).max()
-            now_done = (~done_t) & (delta < tol)
+            now_done = (~done_t) & (~had_bad) & (delta < tol)
             it_t = torch.where(now_done, it_cur, it_t)
-            # Freeze R once previously converged; accept R_new on the iteration convergence occurs.
-            R = torch.where(done_t, R, R_new)
+            # Freeze R once converged or flagged for window replay so NaN/ill-conditioned updates never feed into eigh.
+            R = torch.where(done_t | had_bad, R, R_new)
             done_t = done_t | now_done
             if it % step_poll == 0 or it == max_iter:
-                if bool(done_t.item()):
+                if f64_dev.type != "cpu":
+                    done_flag, bad_flag = torch.stack((done_t, had_bad)).cpu().tolist()
+                else:
+                    done_flag = bool(done_t.item())
+                    bad_flag = bool(had_bad.item())
+                if bad_flag:
+                    R = R_snap
+                    done_t = done_snap
+                    it_t = it_snap
+                    rep_cur = torch.tensor(win_start - 1, device=f64_dev, dtype=torch.int32)
+                    for _ in range(win_start, it + 1):
+                        rep_cur.add_(1)
+                        Rf = R.float() if f64_dev == zdev else R.float().to(zdev)
+                        g = torch.tanh(Zf @ Rf.T)
+                        gtz_f = g.T @ Zf
+                        g.square_()
+                        gp_f = 1.0 - g.mean(dim=0)
+                        if f64_dev != zdev:
+                            packed = torch.cat((gtz_f, gp_f.unsqueeze(-1)), dim=-1).to(f64_dev).double()
+                            gtz = packed[:, :-1] / float(n)
+                            gp = packed[:, -1]
+                        else:
+                            gtz = gtz_f.double() / float(n)
+                            gp = gp_f.double()
+                        R_new = _decorrelate(gtz - gp[:, None] * R)
+                        delta = (1.0 - (R_new * R).sum(dim=1).abs()).max()
+                        now_done = (~done_t) & (delta < tol)
+                        it_t = torch.where(now_done, rep_cur, it_t)
+                        R = torch.where(done_t, R, R_new)
+                        done_t = done_t | now_done
+                    done_flag = bool(done_t.item())
+                if done_flag:
                     return R.cpu(), int(it_t.item())
+                R_snap = R
+                done_snap = done_t
+                it_snap = it_t
+                had_bad = torch.tensor(False, device=f64_dev, dtype=torch.bool)
+                win_start = it + 1
     return R.cpu(), int(it_t.item())
 
 
@@ -146,6 +225,8 @@ def fastica_batched(
     for i, Z in enumerate(Zs):
         if int(Z.shape[1]) == 0:
             out[i] = (torch.empty(0, 0, dtype=torch.float64), 0)
+        elif int(Z.shape[0]) == 0:
+            out[i] = (torch.eye(int(Z.shape[1]), dtype=torch.float64), 0)
         else:
             groups.setdefault((int(Z.shape[0]), int(Z.shape[1]), Z.device), []).append(i)
 
@@ -168,24 +249,77 @@ def fastica_batched(
                 done_mask = torch.zeros(Bh, device=f64_dev, dtype=torch.bool)
                 first_it = torch.full((Bh,), max_iter, device=f64_dev, dtype=torch.int32)
                 it_cur = torch.zeros((), device=f64_dev, dtype=torch.int32)
+                Ra_snap = Ra
+                done_snap = done_mask
+                first_it_snap = first_it
+                had_bad = torch.zeros(Bh, device=f64_dev, dtype=torch.bool)
+                win_start = 1
 
                 for it in range(1, max_iter + 1):
                     it_cur.add_(1)
                     Rf = Ra.float() if f64_dev == zdev else Ra.float().to(zdev)
                     g = torch.tanh(torch.bmm(Za, Rf.mT))
-                    gp = (1.0 - g.square().mean(dim=1)).to(f64_dev).double()
-                    gtz = torch.bmm(g.mT, Za).to(f64_dev).double() / float(n)
-                    R_new = _decorrelate(gtz - gp.unsqueeze(-1) * Ra)
+                    gtz_f = torch.bmm(g.mT, Za)
+                    g.square_()
+                    gp_f = 1.0 - g.mean(dim=1)
+                    if f64_dev != zdev:
+                        packed = torch.cat((gtz_f, gp_f.unsqueeze(-1)), dim=-1).to(f64_dev).double()
+                        gtz = packed[..., :-1] / float(n)
+                        gp = packed[..., -1]
+                    else:
+                        gtz = gtz_f.double() / float(n)
+                        gp = gp_f.double()
+                    R_new, cond = _decorrelate_eigh(gtz - gp.unsqueeze(-1) * Ra)
+                    had_bad = had_bad | ((~done_mask) & (~cond))
                     delta = (1.0 - (R_new * Ra).sum(dim=-1).abs()).amax(dim=-1)
-                    now_done = (~done_mask) & (delta < tol)
+                    now_done = (~done_mask) & (~had_bad) & (delta < tol)
                     first_it = torch.where(now_done, it_cur, first_it)
-                    Ra = torch.where(done_mask[:, None, None], Ra, R_new)
+                    Ra = torch.where((done_mask | had_bad)[:, None, None], Ra, R_new)
                     done_mask = done_mask | now_done
 
                     if it % step_poll == 0 or it == max_iter:
-                        if bool(done_mask.any().item()):
-                            done_list = done_mask.cpu().tolist()
-                            it_list = first_it.cpu().tolist()
+                        poll_cpu = torch.stack(
+                            (done_mask.to(torch.int32), had_bad.to(torch.int32), first_it), dim=0
+                        ).cpu()
+                        done_list = [bool(x) for x in poll_cpu[0].tolist()]
+                        bad_list = [bool(x) for x in poll_cpu[1].tolist()]
+                        it_list = [int(x) for x in poll_cpu[2].tolist()]
+                        if any(bad_list):
+                            bad_pos = [pos for pos, is_bad in enumerate(bad_list) if is_bad]
+                            bp_z = torch.tensor(bad_pos, device=zdev, dtype=torch.long)
+                            bp_f = bp_z if f64_dev == zdev else bp_z.to(f64_dev)
+                            Za_b = Za.index_select(0, bp_z)
+                            Ra_b = Ra_snap.index_select(0, bp_f)
+                            done_b = done_snap.index_select(0, bp_f)
+                            it_b = first_it_snap.index_select(0, bp_f)
+                            rep_cur = torch.tensor(win_start - 1, device=f64_dev, dtype=torch.int32)
+                            for _ in range(win_start, it + 1):
+                                rep_cur.add_(1)
+                                Rf_b = Ra_b.float() if f64_dev == zdev else Ra_b.float().to(zdev)
+                                g_b = torch.tanh(torch.bmm(Za_b, Rf_b.mT))
+                                gtz_fb = torch.bmm(g_b.mT, Za_b)
+                                g_b.square_()
+                                gp_fb = 1.0 - g_b.mean(dim=1)
+                                if f64_dev != zdev:
+                                    packed_b = torch.cat((gtz_fb, gp_fb.unsqueeze(-1)), dim=-1).to(f64_dev).double()
+                                    gtz_b = packed_b[..., :-1] / float(n)
+                                    gp_b = packed_b[..., -1]
+                                else:
+                                    gtz_b = gtz_fb.double() / float(n)
+                                    gp_b = gp_fb.double()
+                                R_new_b = _decorrelate(gtz_b - gp_b.unsqueeze(-1) * Ra_b)
+                                delta_b = (1.0 - (R_new_b * Ra_b).sum(dim=-1).abs()).amax(dim=-1)
+                                now_done_b = (~done_b) & (delta_b < tol)
+                                it_b = torch.where(now_done_b, rep_cur, it_b)
+                                Ra_b = torch.where(done_b[:, None, None], Ra_b, R_new_b)
+                                done_b = done_b | now_done_b
+                            Ra.index_copy_(0, bp_f, Ra_b)
+                            done_mask.index_copy_(0, bp_f, done_b)
+                            first_it.index_copy_(0, bp_f, it_b)
+                            refreshed = torch.stack((done_mask.to(torch.int32), first_it), dim=0).cpu()
+                            done_list = [bool(x) for x in refreshed[0].tolist()]
+                            it_list = [int(x) for x in refreshed[1].tolist()]
+                        if any(done_list):
                             keep_pos: list[int] = []
                             for pos, is_done in enumerate(done_list):
                                 if is_done:
@@ -203,6 +337,11 @@ def fastica_batched(
                             Ra = Ra.index_select(0, kp_f)
                             done_mask = done_mask.index_select(0, kp_f)
                             first_it = first_it.index_select(0, kp_f)
+                        Ra_snap = Ra
+                        done_snap = done_mask
+                        first_it_snap = first_it
+                        had_bad = torch.zeros(len(live), device=f64_dev, dtype=torch.bool)
+                        win_start = it + 1
 
                 for pos, bi in enumerate(live):
                     if R_final[bi] is None:
@@ -224,6 +363,20 @@ def _whiten_heads(
     """Batched exact-inverse PCA whitening across heads of ``X`` ``[N, H, d]``."""
     f64_dev = f64_device(dev)
     N, H, d = int(X.shape[0]), int(X.shape[1]), int(X.shape[2])
+    if N == 0:
+        eye = torch.eye(d, dtype=torch.float64)
+        return [
+            PCAWhitening(
+                mean=torch.zeros(d, dtype=torch.float64),
+                scale=torch.empty(0, dtype=torch.float64),
+                eigvecs=eye.clone(),
+                rank=0,
+                Z=torch.empty(0, 0, dtype=torch.float32, device=dev),
+                W_white=eye.clone(),
+                A_white=eye.clone(),
+            )
+            for _ in range(H)
+        ]
     chunk_h = max(1, (2 * (1 << 30)) // max(1, N * d * 8))
     out: list[PCAWhitening] = []
     for h0 in range(0, H, chunk_h):
@@ -237,9 +390,29 @@ def _whiten_heads(
         e, U = e.flip(-1), U.flip(-1)
         e_c, mu_c, U_c = e.cpu(), mu.cpu(), U.cpu()
         use_dev_proj = f64_dev != dev
-        for g in range(h1 - h0):
+        bh = h1 - h0
+        ranks: list[int] = []
+        for g in range(bh):
             e0 = float(e_c[g, 0].item())
             if e0 <= 1e-24:
+                ranks.append(0)
+            else:
+                ranks.append(max(1, int((e_c[g] > rank_tol * e0).sum().item())))
+
+        Z_batch: torch.Tensor | None = None
+        if bh > 1 and len(set(ranks)) == 1 and ranks[0] > 0:
+            r_common = ranks[0]
+            if use_dev_proj:
+                s_all = e_c[:, :r_common].clamp_min(1e-30).sqrt()
+                proj_all = (U_c[:, :, :r_common] / s_all.unsqueeze(1)).float().to(dev)
+                Z_batch = torch.bmm(Xd.float().to(dev), proj_all)
+            else:
+                s_all = e[:, :r_common].clamp_min(1e-30).sqrt()
+                Z_batch = torch.bmm(Xd, U[:, :, :r_common] / s_all.unsqueeze(1)).float().to(dev)
+
+        for g in range(bh):
+            rank = ranks[g]
+            if rank == 0:
                 eye = torch.eye(d, dtype=torch.float64)
                 out.append(
                     PCAWhitening(
@@ -253,10 +426,11 @@ def _whiten_heads(
                     )
                 )
                 continue
-            rank = max(1, int((e_c[g] > rank_tol * e0).sum().item()))
             s_c = e_c[g, :rank].clamp_min(1e-30).sqrt()
             u_g = U_c[g]
-            if use_dev_proj:
+            if Z_batch is not None:
+                Z = Z_batch[g]
+            elif use_dev_proj:
                 proj_w = (u_g[:, :rank] / s_c[None]).float().to(dev)
                 Z = Xd[g].float().to(dev) @ proj_w
             else:
@@ -275,7 +449,7 @@ def _whiten_heads(
                     A_white=A_white,
                 )
             )
-        del Xd, cov, e, U
+        del Xd, cov, e, U, Z_batch
     return out
 
 
@@ -327,6 +501,8 @@ def finish_basis(
     halves: Sequence[Mapping[str, Any]],
     *,
     device: torch.device | str = "cpu",
+    _proj: torch.Tensor | None = None,
+    _moments: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Orient (positive skew) and order (by split-half stability) a fitted ICA basis."""
     W = whole["filters"].clone()
@@ -346,17 +522,26 @@ def finish_basis(
             "rank": 0,
             "iters": whole["iters"],
         }
-    f64_dev = f64_device(device)
-    proj = (X.detach().to(f64_dev).double() - whole["mean"].to(f64_dev)) @ W[:r].to(f64_dev).T
-    kurt, skew = moments(proj)
+    if _moments is not None:
+        kurt, skew = _moments
+    else:
+        f64_dev = f64_device(device)
+        if _proj is not None:
+            proj = _proj
+        else:
+            proj = (_safe_to(X.detach(), f64_dev, torch.float64) - whole["mean"].to(f64_dev)) @ W[:r].to(f64_dev).T
+        kurt, skew = moments(proj)
     sign = torch.where(skew < 0.0, -1.0, 1.0).double()
     live_halves = [h for h in halves if int(h["rank"]) > 0]
-    stab = (
-        torch.stack([best_cos(A[:, :r], h["patterns"][:, : int(h["rank"])]) for h in live_halves]).mean(dim=0)
-        if live_halves
-        else torch.zeros(r, dtype=torch.float64)
-    )
-    order = torch.cat((stab.argsort(descending=True), torch.arange(r, d)))
+    if len(halves) >= 2 and len(live_halves) < 2:
+        stab = torch.full((r,), float("nan"), dtype=torch.float64)
+        order = torch.arange(d)
+    elif live_halves:
+        stab = torch.stack([best_cos(A[:, :r], h["patterns"][:, : int(h["rank"])]) for h in live_halves]).mean(dim=0)
+        order = torch.cat((stab.argsort(descending=True), torch.arange(r, d)))
+    else:
+        stab = torch.full((r,), float("nan"), dtype=torch.float64)
+        order = torch.arange(d)
     W[:r] *= sign[:, None]
     A[:, :r] *= sign[None, :]
     nan = torch.full((d - r,), float("nan"), dtype=torch.float64)
@@ -397,8 +582,12 @@ def fit_heads(
     """
     eff_device = device if dev is None else dev
     if split_mask is not None:
-        mask = split_mask.detach().bool().cpu()
         hd = int(X.shape[2])
+        if split_mask.ndim != 1 or int(split_mask.numel()) != hd:
+            raise ValueError(
+                f"split_mask must be a 1D tensor of length {hd}, got shape {tuple(split_mask.shape)}"
+            )
+        mask = split_mask.detach().bool().cpu()
         n_a = int(mask.sum().item())
         if 0 < n_a < hd:
             idx_a = mask.nonzero(as_tuple=False).squeeze(1)
@@ -457,17 +646,18 @@ def fit_heads(
             check_every=check_every,
             device=eff_device,
         )
-        if split_name == "rotary":
-            flag = torch.full((hd,), n_a == hd, dtype=torch.bool)
-            for h_dict in out_full:
-                h_dict[split_name] = flag.clone()
+        flag = torch.full((hd,), n_a == hd, dtype=torch.bool)
+        for h_dict in out_full:
+            h_dict[split_name] = flag.clone()
         return out_full
 
     work_dev = torch.device(eff_device)
+    f64_dev = f64_device(work_dev)
     H = int(X.shape[1])
     par = parity.detach().to(X.device)
     splits: list[list[dict[str, Any]]] = []
-    for mask_s, seed in ((None, 0), (par == 0, 1), (par == 1, 2)):
+    whole_moments: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * H
+    for split_idx, (mask_s, seed) in enumerate(((None, 0), (par == 0, 1), (par == 1, 2))):
         Xs = X if mask_s is None else X[mask_s]
         whitened = _whiten_heads(Xs, rank_tol=rank_tol, dev=work_dev)
         ics = fastica_batched(
@@ -478,7 +668,7 @@ def fit_heads(
             check_every=check_every,
         )
         res: list[dict[str, Any]] = []
-        for pca, (R, iters) in zip(whitened, ics, strict=True):
+        for g, (pca, (R, iters)) in enumerate(zip(whitened, ics, strict=True)):
             if pca.rank == 0:
                 eye = torch.eye(int(pca.eigvecs.shape[0]), dtype=torch.float64)
                 W, A = eye, eye.clone()
@@ -487,13 +677,17 @@ def fit_heads(
                 U_dead = pca.eigvecs[:, pca.rank :]
                 W = torch.cat(((R / pca.scale[None, :]) @ U_live.T, U_dead.T), dim=0)
                 A = torch.cat(((U_live * pca.scale[None, :]) @ R.T, U_dead), dim=1)
+                if split_idx == 0:
+                    proj_g = _safe_to(pca.Z, f64_dev, torch.float64) @ R.to(f64_dev).T
+                    whole_moments[g] = moments(proj_g)
+                    del proj_g
             res.append({"filters": W, "patterns": A, "mean": pca.mean, "rank": pca.rank, "iters": iters})
         del whitened, ics
         splits.append(res)
 
     whole, h0, h1 = splits
     return [
-        finish_basis(X[:, g], whole[g], [h0[g], h1[g]], device=work_dev)
+        finish_basis(X[:, g], whole[g], [h0[g], h1[g]], device=work_dev, _moments=whole_moments[g])
         | {"iters": [whole[g]["iters"], h0[g]["iters"], h1[g]["iters"]]}
         for g in range(H)
     ]

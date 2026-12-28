@@ -682,4 +682,250 @@ def test_round2_audit_regressions() -> None:
     assert torch.allclose(P_dust, torch.eye(d_b, dtype=torch.float64), atol=1e-12)
 
 
+@pytest.mark.parametrize("w_dtype", [torch.float32, torch.bfloat16])
+def test_layernorm_centred_readout_gram_and_last_layer_r_read_no_nullspace_blowup(w_dtype: torch.dtype) -> None:
+    """LayerNorm centred=True last-layer r_read (sigma_in=0) on anisotropic W_U must match W_U.double() tightly."""
+    V, d = 2048, 64
+    g = torch.Generator().manual_seed(2026)
+    # Anisotropic W_U with large shared mean vector (GPT-2 / Pythia style)
+    base = torch.randn(1, d, generator=g, dtype=torch.float64) * 15.0 + 5.0
+    noise = torch.randn(V, d, generator=g, dtype=torch.float64) * 0.2
+    W_U_base = (base + noise).to(w_dtype)
+    W_U_64 = W_U_base.double()
+    fnw = (torch.rand(d, generator=g, dtype=torch.float64) + 0.5).to(w_dtype)
+    fnw_64 = fnw.double()
+
+    cov = _rand_spd(d, 2027, dtype=torch.float64)
+    S_32, _, _ = from_cov(cov.float(), None)
+    S_64, _, _ = from_cov(cov, None)
+    eye32 = torch.eye(d, dtype=torch.float32)
+    eye64 = torch.eye(d, dtype=torch.float64)
+    Z32 = torch.zeros(d, d, dtype=torch.float32)
+    Z64 = torch.zeros(d, d, dtype=torch.float64)
+
+    devices: list[str] = ["cpu"]
+    if torch.backends.mps.is_available():
+        devices.append("mps")
+
+    gram_ref = readout_gram(W_U_64, final_norm_weight=fnw_64, centred=True, chunk=512)
+    G_ref = read_metric_matrix(eye64, S_64, gram_ref, Z64)
+    c = torch.randn(8, d, generator=g, dtype=torch.float64)
+    r_ref = ((c @ G_ref.T) - (c @ G_ref.T).mean(dim=-1, keepdim=True)) * fnw_64 @ W_U_64.T
+
+    for dev_name in devices:
+        dev = torch.device(dev_name)
+        gram_got = readout_gram(
+            W_U_base.to(dev), final_norm_weight=fnw.to(dev), centred=True, chunk=512, device=dev
+        )
+        # All-ones vector must lie in the nullspace to FP64 machine precision
+        ones = torch.ones(d, dtype=torch.float64) / (d**0.5)
+        assert float((ones @ gram_got.cpu() @ ones).abs().item()) < 1e-10 * float(gram_got.abs().max().item())
+
+        G_got = read_metric_matrix(eye32, S_32, gram_got.cpu(), Z32)
+        g_rel = float((G_got.double() - G_ref).norm().item() / G_ref.norm().item())
+        assert g_rel < 1e-4
+
+        v_got = c.float() @ G_got.T
+        r_got = ((v_got - v_got.mean(dim=-1, keepdim=True)) * fnw.float()) @ W_U_base.float().T
+        r_rel = float((r_got.double() - r_ref).norm().item() / r_ref.norm().item())
+        assert r_rel < 1e-4
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_sums_mps_batched_staging_matches_cpu() -> None:
+    """P7 regression: Sums.add on MPS -> CPU stages per-doc and flushes identically to CPU."""
+    torch.manual_seed(303)
+    L, d = 3, 16
+    xs_in = [torch.randn(20, d, dtype=torch.float32) for _ in range(L + 1)]
+    xs_mid = [torch.randn(20, d, dtype=torch.float32) for _ in range(L)]
+
+    s_cpu = Sums(L, d, device="cpu", dtype=torch.float32)
+    s_mps = Sums(L, d, device="cpu", dtype=torch.float32)
+    for half in (0, 1):
+        sl = slice(0, 10) if half == 0 else slice(10, 20)
+        for l in range(L + 1):
+            s_cpu.add("in", l, xs_in[l][sl], half)
+            s_mps.add("in", l, xs_in[l][sl].to("mps"), half)
+        for l in range(L):
+            s_cpu.add("mid", l, xs_mid[l][sl], half, centre=True)
+            s_mps.add("mid", l, xs_mid[l][sl].to("mps"), half, centre=True)
+        s_cpu.record_count(half, 10)
+        s_mps.record_count(half, 10)
+    s_mps.flush(accumulate=True)
+    for p in ("in", "mid"):
+        assert torch.allclose(s_mps.cov()[p], s_cpu.cov()[p], atol=1e-5, rtol=1e-5)
+        assert s_mps.split_half(p) == pytest.approx(s_cpu.split_half(p), rel=1e-5, abs=1e-5)
+
+
+def test_sums_staged_isolation_reusable_slab_and_spillover(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 H2 + Perf H2 regression: staged rollback never wipes unstaged sums; reusable slab avoids reallocation; >256 MiB spills to CPU."""
+    import rslens.metric as metric_mod
+
+    torch.manual_seed(404)
+    L, d = 2, 12
+    x0_in = [torch.randn(8, d, dtype=torch.float32) for _ in range(L + 1)]
+    x0_mid = [torch.randn(8, d, dtype=torch.float32) for _ in range(L)]
+    x1_in = [torch.randn(8, d, dtype=torch.float32) for _ in range(L + 1)]
+    x1_mid = [torch.randn(8, d, dtype=torch.float32) for _ in range(L)]
+
+    # 1. CPU reusable slab: same buffer reused across docs, repeat writes within a doc accumulate, rollback leaves prior docs intact.
+    s_ref = Sums(L, d, device="cpu", dtype=torch.float32)
+    s_stg = Sums(L, d, device="cpu", dtype=torch.float32)
+    ptr0: int | None = None
+    for half, (xin, xmid) in enumerate(((x0_in, x0_mid), (x1_in, x1_mid))):
+        for l in range(L + 1):
+            s_ref.add("in", l, xin[l], half, staged=False)
+            s_stg.add("in", l, xin[l][:4], half, staged=True)
+            s_stg.add("in", l, xin[l][4:], half, staged=True)
+        for l in range(L):
+            s_ref.add("mid", l, xmid[l], half, staged=False)
+            s_stg.add("mid", l, xmid[l], half, staged=True)
+        s_ref.record_count(half, 8)
+        s_stg._pending_counts.append((half, 8, 1))
+        slab = s_stg._stage_slab
+        assert slab is not None
+        if ptr0 is None:
+            ptr0 = slab.xx_in.data_ptr()
+        else:
+            assert slab.xx_in.data_ptr() == ptr0
+        s_stg.flush(accumulate=True)
+
+    # Simultaneous two-half staged rollback must leave committed sums untouched
+    s_stg.add("in", 0, x0_in[0] * 10.0, 0, staged=True)
+    s_stg.add("in", 0, x1_in[0] * 10.0, 1, staged=True)
+    s_stg._pending_counts.append((0, 99, 1))
+    s_stg.flush(accumulate=False)
+    assert s_stg.n_docs == [1, 1]
+    for p in ("in", "mid"):
+        assert torch.allclose(s_stg.cov()[p], s_ref.cov()[p], atol=1e-6, rtol=1e-6)
+
+    # 2. MPS unstaged isolation + non-CPU >256 MiB CPU slab spillover
+    if torch.backends.mps.is_available():
+        s_iso = Sums(L, d, device="cpu", dtype=torch.float32)
+        for l in range(L + 1):
+            s_iso.add("in", l, x0_in[l].to("mps"), 0, staged=False)
+        for l in range(L):
+            s_iso.add("mid", l, x0_mid[l].to("mps"), 0, staged=False)
+        s_iso.record_count(0, 8)
+        # Failed staged doc on half 1 must NOT wipe unstaged half 0 data still in _mps_unstaged
+        s_iso.add("in", 0, x1_in[0].to("mps"), 1, staged=True)
+        s_iso._pending_counts.append((1, 8, 1))
+        s_iso.flush(accumulate=False)
+        s_iso.flush(accumulate=True)
+        assert s_iso.n_docs == [1, 0]
+        assert torch.allclose(s_iso.cov(halves=(0,))["in"], s_ref.cov(halves=(0,))["in"], atol=1e-5, rtol=1e-5)
+
+        # Force >256 MiB spillover path on MPS-backed Sums -> stages in CPU slab, never mutates GPU sums on rollback
+        monkeypatch.setattr(metric_mod, "_GPU_STAGE_MAX_BYTES", 1)
+        s_gpu = Sums(L, d, device="mps", dtype=torch.float32)
+        s_gpu.add("in", 0, x0_in[0].to("mps"), 0, staged=True)
+        assert s_gpu._stage_slab is not None and s_gpu._stage_slab.device.type == "cpu"
+        assert float(s_gpu.sums["in"].abs().max().item()) == 0.0
+        s_gpu.flush(accumulate=False)
+        assert float(s_gpu.sums["in"].abs().max().item()) == 0.0
+        s_gpu.add("in", 0, x0_in[0].to("mps"), 0, staged=True)
+        s_gpu._pending_counts.append((0, 8, 1))
+        s_gpu.flush(accumulate=True)
+        assert torch.allclose(s_gpu.sums["in"][0, 0].cpu(), s_ref.sums["in"][0, 0], atol=1e-5, rtol=1e-5)
+
+
+def test_rslenses_fp16_work_dtype_and_batch_device_pair_cache() -> None:
+    """R2 M5 + Perf M7 regression: fp16 RSLenses contracts in FP32 without overflow; 32<=K<256 caches device pair and promotes."""
+    g = torch.Generator().manual_seed(505)
+    L, d, V = 1, 36, 48
+    S_mid = torch.randn(L, d, d, generator=g, dtype=torch.float32) * 0.5
+    S_out = torch.randn(L, d, d, generator=g, dtype=torch.float32) * 0.5
+    R_mid = torch.randn(L, d, d, generator=g, dtype=torch.float32) * 0.5
+    R_out = torch.randn(L, d, d, generator=g, dtype=torch.float32) * 0.5
+    cov_in = torch.stack([_rand_spd(d, 510 + i, dtype=torch.float32) for i in range(L + 1)], dim=0)
+    cov_mid = torch.stack([_rand_spd(d, 520 + i, dtype=torch.float32) for i in range(L)], dim=0)
+    Z = torch.zeros(L, d, d, dtype=torch.float32)
+
+    lenses_f32 = RSLenses(
+        S_mid=S_mid, S_out=S_out, R_mid=R_mid, R_out=R_out,
+        cov_in=cov_in, cov_mid=cov_mid,
+        HR_mid_out=Z, HR_mid_in=Z, HR_out_out=Z, HR_out_in=Z,
+        HS_mid_out=Z, HS_mid_in=Z, HS_out_out=Z, HS_out_in=Z,
+    )
+    lenses_f16 = RSLenses(
+        S_mid=S_mid.half(), S_out=S_out.half(), R_mid=R_mid.half(), R_out=R_out.half(),
+        cov_in=cov_in.half(), cov_mid=cov_mid.half(),
+        HR_mid_out=Z.half(), HR_mid_in=Z.half(), HR_out_out=Z.half(), HR_out_in=Z.half(),
+        HS_mid_out=Z.half(), HS_mid_in=Z.half(), HS_out_out=Z.half(), HS_out_in=Z.half(),
+    )
+    W_E = torch.randn(V, d, generator=g, dtype=torch.float32)
+    W_U = torch.randn(V, d, generator=g, dtype=torch.float32)
+    # Magnitude ~5e4 overflows fp16 (65504) during [K, d] @ [d, d] if downcast to fp16
+    W_big = torch.randn(4, d, generator=g, dtype=torch.float32) * 5e4
+
+    for fn_name, W_v in (("s_write", W_E), ("r_read", W_U), ("s_read", W_E), ("r_write", W_U)):
+        out16 = getattr(lenses_f16, fn_name)(0, "mlp", W_big, W_v)
+        out32 = getattr(lenses_f32, fn_name)(0, "mlp", W_big, W_v)
+        assert torch.isfinite(out16).all(), f"{fn_name} overflowed on fp16 RSLenses"
+        rel = float((out16 - out32).norm().item() / out32.norm().clamp_min(1e-12).item())
+        assert rel < 1e-2, f"{fn_name} fp16 vs fp32 rel diff {rel}"
+
+    # Perf M7: CPU RSLenses with MPS W_E/W_U caches device-resident (P_r, S_r) / (G_r, R_r) for 32 <= K < d,
+    # then promotes to fused M_r once cumulative rows > d.
+    if torch.backends.mps.is_available():
+        W_E_m = W_E.to("mps")
+        W_U_m = W_U.to("mps")
+        W_b = torch.randn(32, d, generator=g, dtype=torch.float32).to("mps")
+        lenses_f32.clear_caches()
+        out_sw1 = lenses_f32.s_write_batch(0, "mlp", W_b, W_E_m)
+        assert lenses_f32._last_sw is not None
+        assert lenses_f32._last_sw[3] is None and lenses_f32._last_sw[4] is not None
+        assert lenses_f32._last_sw[4][0].device.type == "mps"
+        out_sw2 = lenses_f32.s_write_batch(0, "mlp", W_b, W_E_m)  # cum_rows = 64 > d = 36 -> promotes to M_r
+        assert lenses_f32._last_sw is not None and lenses_f32._last_sw[3] is not None and lenses_f32._last_sw[4] is None
+        out_sw3 = lenses_f32.s_write_batch(0, "mlp", W_b, W_E_m)
+        assert torch.allclose(out_sw1, out_sw2, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(out_sw2, out_sw3, atol=1e-4, rtol=1e-4)
+
+        out_rr1 = lenses_f32.r_read_batch(0, "mlp", W_b, W_U_m)
+        assert lenses_f32._last_rr is not None
+        assert lenses_f32._last_rr[3] is None and lenses_f32._last_rr[4] is not None
+        assert lenses_f32._last_rr[4][0].device.type == "mps"
+        out_rr2 = lenses_f32.r_read_batch(0, "mlp", W_b, W_U_m)  # cum_rows = 64 > d = 36 -> promotes to M_r
+        assert lenses_f32._last_rr is not None and lenses_f32._last_rr[3] is not None and lenses_f32._last_rr[4] is None
+        assert torch.allclose(out_rr1, out_rr2, atol=1e-4, rtol=1e-4)
+
+
+def test_unpack_metric_bf16_fp16_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 regression: unpack_metric hits _metric_pack cache on bfloat16 and float16 metric tensors."""
+    d = 12
+    S_base = _rand_spd(d, seed=911).float()
+    orig_eigh = torch.linalg.eigh
+
+    for dt in (torch.bfloat16, torch.float16):
+        S_low = S_base.to(dt)
+        calls = {"n": 0}
+
+        def _counting_eigh(
+            a: torch.Tensor,
+            *args: object,
+            _calls: dict[str, int] = calls,
+            **kwargs: object,
+        ) -> object:
+            _calls["n"] += 1
+            return orig_eigh(a, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(torch.linalg, "eigh", _counting_eigh)
+        L1, Li1 = unpack_metric(S_low)
+        assert calls["n"] == 1
+        assert L1.dtype == torch.float32 and Li1.dtype == torch.float32
+
+        L2, Li2 = unpack_metric(S_low)
+        assert L2 is L1 and Li2 is Li1
+        assert calls["n"] == 1
+
+        # Downstream metric helpers also hit the cached pack without re-running eigh
+        v = torch.randn(3, d, dtype=torch.float32)
+        _ = covector(v, S_low)
+        _ = whiten_cov(v, S_low)
+        _ = whiten_vec(v, S_low)
+        assert calls["n"] == 1
+
+
+
 

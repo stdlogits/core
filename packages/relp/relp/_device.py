@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 from collections.abc import Iterator
 
 import torch
+
+
+@functools.cache
+def _cuda_sm_major(device_index: int) -> int:
+    return int(torch.cuda.get_device_capability(device_index)[0])
 
 
 def f64_device(dev: torch.device | str) -> torch.device:

@@ -11,17 +11,28 @@ from relp.layers.norms import (
     _lin,
     _lin8,
     _linear_w,
-    _norm_jvp,
-    _norm_vjp,
-    _normed_spec,
     _qk_jvp,
     _qk_normed_spec,
     _qk_vjp,
     _rope,
     cuda_kernels,
+    mps_kernels,
 )
 from relp.rules import act_derivative
 from relp.spec import AttentionSpec, NormSpec
+
+_ATTN_WORK_BUDGET_BYTES: int = 128 * 1024 * 1024
+
+
+def _attn_tile_steps(BHk: int, k_dir: int, gn: int, tp: int, work: torch.dtype) -> tuple[int, int]:
+    elem = 8 if work == torch.float64 else 4
+    slice_bytes = max(1, gn * tp * elem)
+    max_hk = max(1, _ATTN_WORK_BUDGET_BYTES // slice_bytes)
+    if BHk * k_dir <= max_hk:
+        return BHk, k_dir
+    k_step = min(k_dir, max(1, max_hk))
+    h_step = min(BHk, max(1, max_hk // k_step))
+    return h_step, k_step
 
 
 def _attention_primal(
@@ -32,6 +43,8 @@ def _attention_primal(
     mask: torch.Tensor,
     S: int,
     exact: bool,
+    *,
+    save_scores_u: bool = False,
 ) -> tuple[torch.Tensor, Attention]:
     """Primal softmax attention on ``x`` ``[B, T, d]`` in ``work`` precision; returns ``(out [B, T, d], map)``.
 
@@ -46,28 +59,75 @@ def _attention_primal(
     g = spec.group_size
     gated = spec.is_gated
     gate: torch.Tensor | None = None
+    qu_pre: torch.Tensor | None = None
+    ku_pre: torch.Tensor | None = None
+    gu_pre: torch.Tensor | None = None
 
     if spec.wqkv is not None:
-        qkv = _linear_w(x, spec.wqkv, spec.bqkv, work)
+        if save_scores_u and spec.bqkv is not None:
+            qkv_nb = F.linear(x.to(work), spec.wqkv.to(work))
+            qkv = qkv_nb + spec.bqkv.to(work)
+        else:
+            qkv = _linear_w(x, spec.wqkv, spec.bqkv, work)
+            qkv_nb = qkv
         if spec.wqkv_layout == "chunked":
             q_all, k_all, v_all = qkv.chunk(3, dim=-1)
             q = q_all.view(B, T, Hq, hd)
             k = k_all.view(B, T, Hk, hd)
             v = v_all.view(B, T, Hk, hd)
+            if save_scores_u:
+                qn_all, kn_all, _ = qkv_nb[:, S:].chunk(3, dim=-1)
+                if spec.q_norm is None:
+                    qu_pre = qn_all.reshape(B * N, Hq, hd)
+                if spec.k_norm is None:
+                    ku_pre = kn_all.reshape(B * N, Hk, hd)
         else:
             q, k, v = qkv.view(B, T, Hk, 3, hd).unbind(dim=3)
+            if save_scores_u:
+                qn_v, kn_v, _ = qkv_nb[:, S:].reshape(B * N, Hk, 3, hd).unbind(dim=2)
+                if spec.q_norm is None:
+                    qu_pre = qn_v
+                if spec.k_norm is None:
+                    ku_pre = kn_v
     else:
         assert spec.wq is not None and spec.wk is not None
-        qp = _linear_w(x, spec.wq, spec.bq, work)
+        if save_scores_u and spec.bq is not None and (spec.q_norm is None or spec.gate_in_q):
+            qp_nb = F.linear(x.to(work), spec.wq.to(work))
+            qp = qp_nb + spec.bq.to(work)
+        else:
+            qp = _linear_w(x, spec.wq, spec.bq, work)
+            qp_nb = qp
         if spec.gate_in_q:
             qp = qp.view(B, T, Hq, 2 * hd)
             q = qp[..., :hd]
             gate = qp[..., hd:].reshape(B, T, Hq * hd)
+            if save_scores_u:
+                qpn_v = qp_nb[:, S:].reshape(B * N, Hq, 2 * hd)
+                if spec.q_norm is None:
+                    qu_pre = qpn_v[..., :hd]
+                if gated:
+                    gu_pre = qpn_v[..., hd:].reshape(B * N, Hq * hd)
         else:
             q = qp.view(B, T, Hq, hd)
+            if save_scores_u and spec.q_norm is None:
+                qu_pre = qp_nb[:, S:].reshape(B * N, Hq, hd)
             if spec.w_gate is not None:
-                gate = _linear_w(x, spec.w_gate, spec.b_gate, work)
-        k = _linear_w(x, spec.wk, spec.bk, work).view(B, T, Hk, hd)
+                if save_scores_u and spec.b_gate is not None:
+                    g_nb = F.linear(x.to(work), spec.w_gate.to(work))
+                    gate = g_nb + spec.b_gate.to(work)
+                    gu_pre = g_nb[:, S:].reshape(B * N, -1)
+                else:
+                    gate = _linear_w(x, spec.w_gate, spec.b_gate, work)
+                    if save_scores_u:
+                        gu_pre = gate[:, S:].reshape(B * N, -1)
+        if save_scores_u and spec.bk is not None and spec.k_norm is None:
+            k_nb = F.linear(x.to(work), spec.wk.to(work))
+            k = (k_nb + spec.bk.to(work)).view(B, T, Hk, hd)
+            ku_pre = k_nb[:, S:].reshape(B * N, Hk, hd)
+        else:
+            k = _linear_w(x, spec.wk, spec.bk, work).view(B, T, Hk, hd)
+            if save_scores_u and spec.k_norm is None:
+                ku_pre = k[:, S:].reshape(B * N, Hk, hd)
         v = k if spec.wv is None else _linear_w(x, spec.wv, spec.bv, work).view(B, T, Hk, hd)
 
     ks = spec.key_shift_dims
@@ -90,7 +150,7 @@ def _attention_primal(
 
     qn, rq, q_pre = _qk_normed_spec(spec.q_norm, q, work)
     kn, rk, k_pre = _qk_normed_spec(spec.k_norm, k, work)
-    vn, rv = (v, None) if spec.v_norm is None else _normed_spec(spec.v_norm, v, work)
+    vn, rv, v_pre = _qk_normed_spec(spec.v_norm, v, work)
 
     B_f = None if spec.B is None else spec.B.to(work)
     if B_f is not None:
@@ -126,10 +186,11 @@ def _attention_primal(
 
     if spec.pos_bias is not None:
         pb = spec.pos_bias.to(work)
-        if pb.ndim == 4:
-            pb = pb[0]
-        pb_pad = F.pad(pb[:, :T, :T].reshape(Hk, g, T, T), (0, pad_t))
-        scores = scores + pb_pad.repeat(B, 1, 1, 1)
+        if pb.ndim == 3:
+            pb = pb.unsqueeze(0)
+        pb_pad = F.pad(pb[:, :, :T, :T], (0, pad_t))  # [B_pb, H_pb, T, Tp]
+        pb_5d = pb_pad.unsqueeze(2) if pb_pad.shape[1] == 1 else pb_pad.view(pb_pad.shape[0], Hk, g, T, tp)
+        scores = (scores.view(B, Hk, g, T, tp) + pb_5d).view(BHk, g, T, tp)
 
     if mask.shape[0] == 1:
         scores = scores + mask
@@ -181,13 +242,11 @@ def _attention_primal(
         k=None if rk is None else _flat_valid(k_pre),
         rk=_flat_valid(rk),
         wkn=_norm_w(spec.k_norm),
-        v=None if rv is None else _flat_valid(v),
+        v=None if rv is None else _flat_valid(v_pre),
         rv=_flat_valid(rv),
         cos=cos_w[S:].contiguous(),
         sin=sin_w[S:].contiguous(),
         qr=qr_g[:, :, S:].reshape(BHk, g * N, hd).to(dt).contiguous(),
-        kr=kt_pad.to(dt).contiguous(),
-        vn=vt_pad.to(dt).contiguous(),
         kc=kc.to(dt).contiguous(),
         vc=vc.to(dt).contiguous(),
         p=p[:, :, S:].reshape(BHk, g * N, tp).to(dt).contiguous(),
@@ -200,6 +259,9 @@ def _attention_primal(
         w_gate=spec.w_gate,
         gate_in_q=spec.gate_in_q,
         wqkv_layout=spec.wqkv_layout,
+        qu=qu_pre,
+        ku=ku_pre,
+        gu=gu_pre,
         key_shift=ks,
         p_valid=None,
         q_silu_d=q_silu_d,
@@ -207,6 +269,9 @@ def _attention_primal(
         B=B_f,
         v_norm_w=v_norm_w,
         batch_size=B,
+        q_centred=bool(spec.q_norm is not None and spec.q_norm.centred),
+        k_centred=bool(spec.k_norm is not None and spec.k_norm.centred),
+        v_centred=bool(spec.v_norm is not None and spec.v_norm.centred),
     )
     return out, m
 
@@ -218,15 +283,19 @@ def _scores_norm(
     r: torch.Tensor,
     S: int,
     work: torch.dtype,
+    *,
+    reuse_pre_u: bool = False,
 ) -> Attention:
     """Attach the radial scores-norm correction for un-normed Q/K and/or gated attention's gate."""
     x = h[:, S:].reshape(-1, h.shape[-1]).to(work)
     if norm.centred:
         x = x - x.mean(dim=-1, keepdim=True)
     rr = r[:, S:].reshape(-1, 1).to(work)
+    rx = x * rr.square()
+    if reuse_pre_u and norm.bias is None:
+        return m._replace(rx=rx)
     nw = norm.effective_weight(work)
     u = x * rr if nw is None else nw * x * rr
-    rx = x * rr.square()
     N_tot = int(x.shape[0])
     BHk, _, hd = m.qr.shape
     Hk = BHk // m.batch_size
@@ -354,40 +423,77 @@ def _attn_jvp(
     if m.q_silu_d is not None:
         dq = dq * m.q_silu_d
     if m.wqn is not None and m.q is not None and m.rq is not None:
-        dq = _qk_jvp(dq, m.q, m.rq, m.wqn)
+        dq = _qk_jvp(dq, m.q, m.rq, m.wqn, m.q_centred)
     if m.B is not None:
         dq = torch.einsum("bnhk,hke->bnhe", dq, m.B)
 
     dq_r = _rope(dq.reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, m.sin).to(dt)
-    dq_m = dq_r.reshape(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir * gn, hd)
+    dq_4d = dq_r.reshape(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir, gn, hd)
 
     if m.k_silu_d is not None:
         dk = dk * m.k_silu_d
     if m.wkn is not None and m.k is not None and m.rk is not None:
-        dk = _qk_jvp(dk, m.k, m.rk, m.wkn)
+        dk = _qk_jvp(dk, m.k, m.rk, m.wkn, m.k_centred)
     dk_r = _rope(dk.reshape(k_dir * B_doc, N_doc, Hk, hd), m.cos, m.sin).to(dt)
-    dk_t = dk_r.reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 4, 0, 2).reshape(BHk, hd, k_dir * N_doc)
+    dk_4d = dk_r.reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 4, 0, 2).reshape(BHk, hd, k_dir, N_doc)
 
     if m.rv is not None and m.v is not None:
         vw: torch.Tensor | float = 1.0 if m.v_norm_w is None else m.v_norm_w
-        dv = _norm_jvp(dv, m.v, m.rv, vw)
-    dv_t = dv.to(dt).reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 2, 0, 4).reshape(BHk, N_doc, k_dir * hd)
+        dv = _qk_jvp(dv, m.v, m.rv, vw, m.v_centred)
+    dv_4d = dv.to(dt).reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 2, 0, 4).reshape(BHk, N_doc, k_dir, hd)
 
     keys = slice(m.s0, m.s0 + N_doc)
-    tp = int(m.kr.shape[1])
+    tp = int(m.kc.shape[1])
     pv = m.p[..., keys] if m.p_valid is None else m.p_valid
-    ds = torch.bmm(dq_m, m.kc.mT).view(BHk, k_dir, gn, tp).to(work)
-    ds[..., keys] += torch.bmm(m.qr, dk_t).view(BHk, gn, k_dir, N_doc).transpose(1, 2).to(work)
-
-    sf = m.score_factor[:, None] if isinstance(m.score_factor, torch.Tensor) else float(m.score_factor)
-    ds = ds * sf
-    p = m.p[:, None]
-    p_ds = p * ds
-    dp = (p_ds - p * p_ds.sum(dim=-1, keepdim=True)).to(dt)
-    do_h = (
-        torch.bmm(dp.reshape(BHk, k_dir * gn, tp), m.vc).view(BHk, k_dir, gn, hd)
-        + torch.bmm(pv, dv_t).view(BHk, gn, k_dir, hd).transpose(1, 2)
+    sf_is_tensor = isinstance(m.score_factor, torch.Tensor)
+    sf_scalar = 1.0 if sf_is_tensor else float(m.score_factor)
+    use_cuda_sm = cuda_kernels.available() and dq_4d.is_cuda and dt in (torch.bfloat16, torch.float16, torch.float32)
+    use_mps_sm = (
+        not use_cuda_sm
+        and dq_4d.is_mps
+        and mps_kernels.available()
+        and dt in (torch.bfloat16, torch.float16, torch.float32)
     )
+    use_fused_sm = use_cuda_sm or use_mps_sm
+    if not use_fused_sm and not sf_is_tensor and sf_scalar != 1.0:
+        dq_4d = (dq_4d.to(work) * sf_scalar).to(dt)
+        dk_4d = (dk_4d.to(work) * sf_scalar).to(dt)
+    h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
+    do_h = dq_r.new_empty((BHk, k_dir, gn, hd))
+    for h0 in range(0, BHk, h_step):
+        h1 = min(h0 + h_step, BHk)
+        hc = h1 - h0
+        kc_h = m.kc[h0:h1]
+        vc_h = m.vc[h0:h1]
+        qr_h = m.qr[h0:h1]
+        p_h3 = m.p[h0:h1]
+        p_h = p_h3[:, None]
+        pv_h = pv[h0:h1]
+        sf_t = m.score_factor[h0:h1] if isinstance(m.score_factor, torch.Tensor) else None
+        for k0 in range(0, k_dir, k_step):
+            k1 = min(k0 + k_step, k_dir)
+            kc_ = k1 - k0
+            dq_t = dq_4d[h0:h1, k0:k1].reshape(hc, kc_ * gn, hd)
+            dk_t = dk_4d[h0:h1, :, k0:k1].reshape(hc, hd, kc_ * N_doc)
+            dv_t = dv_4d[h0:h1, :, k0:k1].reshape(hc, N_doc, kc_ * hd)
+            ds1 = torch.bmm(dq_t, kc_h.mT).view(hc, kc_, gn, tp)
+            ds2 = torch.bmm(qr_h, dk_t).view(hc, gn, kc_, N_doc)
+            if use_fused_sm:
+                sm_fn = cuda_kernels.attn_softmax_jvp if use_cuda_sm else mps_kernels.attn_softmax_jvp
+                dp = sm_fn(ds1, ds2, p_h3, sf_t, sf_scalar, m.s0)
+            else:
+                ds = ds1.to(work)
+                ds[..., keys].add_(ds2.transpose(1, 2))
+                if sf_t is not None:
+                    ds.mul_(sf_t[:, None])
+                ds.mul_(p_h)
+                ds.addcmul_(p_h, ds.sum(dim=-1, keepdim=True), value=-1.0)
+                dp = ds.to(dt)
+                del ds
+            do_tile = torch.bmm(dp.reshape(hc, kc_ * gn, tp), vc_h).view(hc, kc_, gn, hd)
+            do_tile.add_(torch.bmm(pv_h, dv_t).view(hc, gn, kc_, hd).transpose(1, 2))
+            do_h[h0:h1, k0:k1] = do_tile
+
     do = do_h.view(B_doc, Hk, k_dir, g, N_doc, hd).permute(2, 0, 4, 1, 3, 5).reshape(k_dir, N_tot, Hq * hd)
     if m.sg is not None and m.o is not None and m.dsg is not None and dgate is not None:
         do = do.to(work) * m.sg + m.o * m.dsg * dgate
@@ -421,50 +527,77 @@ def _attn_vjp(
         gy_w = gy.to(work)
         ggate = gy_w * m.o * m.dsg
         gy = gy_w * m.sg
-    go = gy.to(dt).view(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir * gn, hd)
+    go_4d = gy.to(dt).view(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir, gn, hd)
 
     keys = slice(m.s0, m.s0 + N_doc)
-    tp = int(m.kr.shape[1])
+    tp = int(m.kc.shape[1])
     pv = m.p[..., keys] if m.p_valid is None else m.p_valid
-    gp = torch.bmm(go, m.vc.mT).view(BHk, k_dir, gn, tp).to(work)
-    p = m.p[:, None]
-    sf = m.score_factor[:, None] if isinstance(m.score_factor, torch.Tensor) else float(m.score_factor)
-    p_gp = p * gp
-    gs = ((p_gp - p * p_gp.sum(dim=-1, keepdim=True)) * sf).to(dt)
+    sf_is_tensor = isinstance(m.score_factor, torch.Tensor)
+    sf_scalar = 1.0 if sf_is_tensor else float(m.score_factor)
+    use_cuda_sm = cuda_kernels.available() and go_4d.is_cuda and dt in (torch.bfloat16, torch.float16, torch.float32)
+    use_mps_sm = (
+        not use_cuda_sm
+        and go_4d.is_mps
+        and mps_kernels.available()
+        and dt in (torch.bfloat16, torch.float16, torch.float32)
+    )
+    use_fused_sm = use_cuda_sm or use_mps_sm
+    h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
+    gq_h = go_4d.new_empty((BHk, k_dir, gn, hd))
+    gk_h = go_4d.new_empty((BHk, k_dir, N_doc, hd))
+    for h0 in range(0, BHk, h_step):
+        h1 = min(h0 + h_step, BHk)
+        hc = h1 - h0
+        kc_h = m.kc[h0:h1]
+        vc_h = m.vc[h0:h1]
+        qr_h = m.qr[h0:h1]
+        p_h3 = m.p[h0:h1]
+        p_h = p_h3[:, None]
+        sf_t = m.score_factor[h0:h1] if isinstance(m.score_factor, torch.Tensor) else None
+        for k0 in range(0, k_dir, k_step):
+            k1 = min(k0 + k_step, k_dir)
+            kc_ = k1 - k0
+            go_t = go_4d[h0:h1, k0:k1].reshape(hc, kc_ * gn, hd)
+            gp_in = torch.bmm(go_t, vc_h.mT).view(hc, kc_, gn, tp)
+            if use_fused_sm:
+                sm_fn = cuda_kernels.attn_softmax_vjp if use_cuda_sm else mps_kernels.attn_softmax_vjp
+                gs = sm_fn(gp_in, p_h3, sf_t, sf_scalar)
+            else:
+                gp = gp_in.to(work)
+                gp.mul_(p_h)
+                gp.addcmul_(p_h, gp.sum(dim=-1, keepdim=True), value=-1.0)
+                if sf_t is not None:
+                    gp.mul_(sf_t[:, None])
+                gs = gp.to(dt)
+                del gp
+            gq_h[h0:h1, k0:k1] = torch.bmm(gs.reshape(hc, kc_ * gn, tp), kc_h).view(hc, kc_, gn, hd)
+            gk_h[h0:h1, k0:k1] = torch.matmul(gs[..., keys].mT, qr_h[:, None])
 
-    gq = (
-        torch.bmm(gs.reshape(BHk, k_dir * gn, tp), m.kc)
-        .view(B_doc, Hk, k_dir, g, N_doc, hd)
-        .permute(2, 0, 4, 1, 3, 5)
-        .reshape(k_dir, N_tot, Hq, hd)
-    )
-    gs_k = gs[..., keys].transpose(2, 3).reshape(BHk, k_dir * N_doc, gn)
-    gk = (
-        torch.bmm(gs_k, m.qr)
-        .view(B_doc, Hk, k_dir, N_doc, hd)
-        .permute(2, 0, 3, 1, 4)
-        .reshape(k_dir, N_tot, Hk, hd)
-    )
-    go_t = go.view(BHk, k_dir, gn, hd).transpose(1, 2).reshape(BHk, gn, k_dir * hd)
+    gq = gq_h.view(B_doc, Hk, k_dir, g, N_doc, hd).permute(2, 0, 4, 1, 3, 5).reshape(k_dir, N_tot, Hq, hd).to(work)
+    gk = gk_h.view(B_doc, Hk, k_dir, N_doc, hd).permute(2, 0, 3, 1, 4).reshape(k_dir, N_tot, Hk, hd).to(work)
+    if not use_fused_sm and not sf_is_tensor and sf_scalar != 1.0:
+        gq.mul_(sf_scalar)
+        gk.mul_(sf_scalar)
+    go_t_all = go_4d.transpose(1, 2).reshape(BHk, gn, k_dir * hd)
     gv = (
-        torch.bmm(pv.mT, go_t)
+        torch.bmm(pv.mT, go_t_all)
         .view(B_doc, Hk, N_doc, k_dir, hd)
         .permute(3, 0, 2, 1, 4)
         .reshape(k_dir, N_tot, Hk, hd)
         .to(work)
     )
 
-    gq = _rope(gq.to(work).reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, -m.sin).reshape(k_dir, N_tot, Hq, hd)
+    gq = _rope(gq.reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, -m.sin).reshape(k_dir, N_tot, Hq, hd)
     if m.B is not None:
         gq = torch.einsum("bnhe,hke->bnhk", gq, m.B)
     if m.wqn is not None and m.q is not None and m.rq is not None:
-        gq = _qk_vjp(gq, m.q, m.rq, m.wqn)
+        gq = _qk_vjp(gq, m.q, m.rq, m.wqn, m.q_centred)
     if m.q_silu_d is not None:
         gq = gq * m.q_silu_d
 
-    gk = _rope(gk.to(work).reshape(k_dir * B_doc, N_doc, Hk, hd), m.cos, -m.sin).reshape(k_dir, N_tot, Hk, hd)
+    gk = _rope(gk.reshape(k_dir * B_doc, N_doc, Hk, hd), m.cos, -m.sin).reshape(k_dir, N_tot, Hk, hd)
     if m.wkn is not None and m.k is not None and m.rk is not None:
-        gk = _qk_vjp(gk, m.k, m.rk, m.wkn)
+        gk = _qk_vjp(gk, m.k, m.rk, m.wkn, m.k_centred)
     if m.k_silu_d is not None:
         gk = gk * m.k_silu_d
     if m.key_shift > 0:
@@ -476,7 +609,7 @@ def _attn_vjp(
 
     if m.rv is not None and m.v is not None:
         vw: torch.Tensor | float = 1.0 if m.v_norm_w is None else m.v_norm_w
-        gv = _norm_vjp(gv, m.v, m.rv, vw)
+        gv = _qk_vjp(gv, m.v, m.rv, vw, m.v_centred)
 
     e: torch.Tensor | None = None
     if m.rx is not None:

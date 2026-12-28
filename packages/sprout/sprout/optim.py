@@ -31,7 +31,7 @@ from .blocks import BGDNMixer, BlockRouter, BTGAAttention, HeadRMSNorm, RMSNorm,
 
 NS_COEFFS = (3.4445, -4.7750, 2.0315)
 SPECTRAL_POWER_STEPS = 3
-_NORMUONH_MAX_BUCKET_ELEMENTS = 16 * 1024 * 1024  # 16M elements (~64 MiB FP32)
+_NORMUONH_MAX_BUCKET_ELEMENTS = 48 * 1024 * 1024  # 48M elements (~192 MiB FP32)
 _NADAM_CHUNK_NUMEL = 16 * 1024 * 1024  # 16M elements (~64 MiB FP32)
 
 DEFAULT_LR = 5e-4
@@ -188,37 +188,20 @@ def _spectral_norm_batched(
 ) -> tuple[Tensor, Tensor]:
     """Estimate spectral norms of batched 2D matrices ``[N, R, C]`` via power iteration.
 
-    Uses ``@`` batched matvecs on CUDA (in BF16 when ``bf16_matvec=True`` for L2 throughput)
-    and elementwise mul+sum on MPS/CPU to avoid batched-matvec stalls on MPS.
+    Uses non-transposed ``torch.bmm`` across CPU, CUDA, and MPS (``matrix.mT @ left`` is
+    computed as ``(left^T @ matrix)^T = bmm(left.unsqueeze(1), matrix).squeeze(1)`` so
+    ``matrix`` is never transposed; uses BF16 matvecs on CUDA when ``bf16_matvec=True``).
     """
     row = matrix.square().sum(dim=-1).argmax(dim=-1)
     idx = row[:, None, None].expand(-1, 1, matrix.shape[-1])
     restart = matrix.gather(1, idx).squeeze(1)
     restart = restart / restart.norm(dim=-1, keepdim=True).clamp_min(eps)
 
-    if matrix.device.type == "cuda":
-        if bf16_matvec:
-            mat_w = matrix.bfloat16()
-            mat_wt = mat_w.mT
-            warm_image = (mat_w @ vector.bfloat16().unsqueeze(-1)).squeeze(-1).float()
-            restart_image = (mat_w @ restart.bfloat16().unsqueeze(-1)).squeeze(-1).float()
-            use_warm = warm_image.square().sum(dim=-1, keepdim=True) > restart_image.square().sum(
-                dim=-1, keepdim=True
-            )
-            image = torch.where(use_warm, warm_image, restart_image)
-            cur_vec = vector
-            for iteration in range(steps):
-                if iteration:
-                    image = (mat_w @ cur_vec.bfloat16().unsqueeze(-1)).squeeze(-1).float()
-                left = image / image.norm(dim=-1, keepdim=True).clamp_min(eps)
-                cur_vec = (mat_wt @ left.bfloat16().unsqueeze(-1)).squeeze(-1).float()
-                cur_vec = cur_vec / cur_vec.norm(dim=-1, keepdim=True).clamp_min(eps)
-            image = (mat_w @ cur_vec.bfloat16().unsqueeze(-1)).squeeze(-1).float()
-            return image.norm(dim=-1, keepdim=True).unsqueeze(-1), cur_vec
-
-        mat_t = matrix.mT
-        warm_image = (matrix @ vector.unsqueeze(-1)).squeeze(-1)
-        restart_image = (matrix @ restart.unsqueeze(-1)).squeeze(-1)
+    init_vecs = torch.stack((vector, restart), dim=-1)  # [N, S, 2]
+    if bf16_matvec and matrix.device.type == "cuda":
+        mat_w = matrix.bfloat16()
+        init_imgs = torch.bmm(mat_w, init_vecs.bfloat16()).float()
+        warm_image, restart_image = init_imgs.unbind(dim=-1)
         use_warm = warm_image.square().sum(dim=-1, keepdim=True) > restart_image.square().sum(
             dim=-1, keepdim=True
         )
@@ -226,15 +209,15 @@ def _spectral_norm_batched(
         cur_vec = vector
         for iteration in range(steps):
             if iteration:
-                image = (matrix @ cur_vec.unsqueeze(-1)).squeeze(-1)
+                image = torch.bmm(mat_w, cur_vec.bfloat16().unsqueeze(-1)).squeeze(-1).float()
             left = image / image.norm(dim=-1, keepdim=True).clamp_min(eps)
-            cur_vec = (mat_t @ left.unsqueeze(-1)).squeeze(-1)
+            cur_vec = torch.bmm(left.bfloat16().unsqueeze(1), mat_w).squeeze(1).float()
             cur_vec = cur_vec / cur_vec.norm(dim=-1, keepdim=True).clamp_min(eps)
-        image = (matrix @ cur_vec.unsqueeze(-1)).squeeze(-1)
+        image = torch.bmm(mat_w, cur_vec.bfloat16().unsqueeze(-1)).squeeze(-1).float()
         return image.norm(dim=-1, keepdim=True).unsqueeze(-1), cur_vec
 
-    warm_image = (matrix * vector.unsqueeze(-2)).sum(dim=-1)
-    restart_image = (matrix * restart.unsqueeze(-2)).sum(dim=-1)
+    init_imgs = torch.bmm(matrix, init_vecs)
+    warm_image, restart_image = init_imgs.unbind(dim=-1)
     use_warm = warm_image.square().sum(dim=-1, keepdim=True) > restart_image.square().sum(
         dim=-1, keepdim=True
     )
@@ -242,11 +225,11 @@ def _spectral_norm_batched(
     cur_vec = vector
     for iteration in range(steps):
         if iteration:
-            image = (matrix * cur_vec.unsqueeze(-2)).sum(dim=-1)
+            image = torch.bmm(matrix, cur_vec.unsqueeze(-1)).squeeze(-1)
         left = image / image.norm(dim=-1, keepdim=True).clamp_min(eps)
-        cur_vec = (matrix * left.unsqueeze(-1)).sum(dim=-2)
+        cur_vec = torch.bmm(left.unsqueeze(1), matrix).squeeze(1)
         cur_vec = cur_vec / cur_vec.norm(dim=-1, keepdim=True).clamp_min(eps)
-    image = (matrix * cur_vec.unsqueeze(-2)).sum(dim=-1)
+    image = torch.bmm(matrix, cur_vec.unsqueeze(-1)).squeeze(-1)
     return image.norm(dim=-1, keepdim=True).unsqueeze(-1), cur_vec
 
 
@@ -262,11 +245,13 @@ def _newton_schulz_batched(
         x_ns = x.bfloat16()
         for _ in range(ns_steps):
             gram = torch.bmm(x_ns, x_ns.mT)
-            x_ns = a * x_ns + torch.bmm(b * gram + c * torch.bmm(gram, gram), x_ns)
+            poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            x_ns = torch.baddbmm(x_ns, poly, x_ns, beta=a, alpha=1.0)
         return x_ns.float().mT
     for _ in range(ns_steps):
         gram = torch.bmm(x, x.mT)
-        x = a * x + torch.bmm(b * gram + c * torch.bmm(gram, gram), x)
+        poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.baddbmm(x, poly, x, beta=a, alpha=1.0)
     return x.mT
 
 
@@ -284,6 +269,8 @@ def _normuonh_step_inplace(
     eps: float,
     ns_steps: int,
     bf16_ns: bool = False,
+    has_hyperball: bool = True,
+    all_hyperball: bool = False,
 ) -> None:
     """In-place branchless NorMuonH update for exact-shape canonical ``[N, L, S]`` buckets."""
     grad_f = grad if grad.dtype == torch.float32 else grad.float()
@@ -303,22 +290,46 @@ def _normuonh_step_inplace(
     tiny = 32.0 * torch.finfo(master.dtype).eps
     u_norm = adapted.norm(dim=(-2, -1), keepdim=True)
     u = adapted.div_(u_norm.clamp_min(eps))
+    bf16_mv = bf16_ns and master.device.type == "cuda"
 
-    weight_sq = master.square().sum(dim=(-2, -1), keepdim=True)
-    radial = (master * u).sum(dim=(-2, -1), keepdim=True).div_(weight_sq.clamp_min(eps))
+    if not has_hyperball:
+        moving = (u_norm > tiny) & (step_scale > 0.0)
+        sigma, cand_vec = _spectral_norm_batched(u, vec, eps, bf16_matvec=bf16_mv)
+        u.mul_(-(step_scale / sigma.clamp_min(eps))).add_(master)
+        torch.where(moving, u, master, out=master)
+        torch.where(moving.squeeze(-1), cand_vec, vec, out=vec)
+        return
+
+    n_slots = master.shape[0]
+    weight_sq = master.norm(dim=(-2, -1), keepdim=True).square()
+    radial = torch.bmm(master.reshape(n_slots, 1, -1), u.reshape(n_slots, -1, 1)).div_(
+        weight_sq.clamp_min(eps)
+    )
+    if all_hyperball:
+        u.addcmul_(radial, master, value=-1.0)
+        t_norm = u.norm(dim=(-2, -1), keepdim=True)
+        moving = (u_norm > tiny) & (t_norm > tiny) & (step_scale > 0.0)
+        u.div_(t_norm.clamp_min(eps))
+        sigma, cand_vec = _spectral_norm_batched(u, vec, eps, bf16_matvec=bf16_mv)
+        u.mul_(-(step_scale / sigma.clamp_min(eps))).add_(master)
+        u.mul_(radius / u.norm(dim=(-2, -1), keepdim=True).clamp_min(eps))
+        torch.where(moving, u, master, out=master)
+        torch.where(moving.squeeze(-1), cand_vec, vec, out=vec)
+        return
+
     tangent = u - radial * master
     t_norm = tangent.norm(dim=(-2, -1), keepdim=True)
 
     d_norm = torch.where(hyperball_mask, t_norm, u_norm)
-    moving = (d_norm > tiny) & (step_scale > 0.0)
+    moving = (u_norm > tiny) & (d_norm > tiny) & (step_scale > 0.0)
     d_unit = torch.where(hyperball_mask, tangent.div_(t_norm.clamp_min(eps)), u)
 
-    sigma, cand_vec = _spectral_norm_batched(d_unit, vec, eps, bf16_matvec=bf16_ns)
+    sigma, cand_vec = _spectral_norm_batched(d_unit, vec, eps, bf16_matvec=bf16_mv)
     trial = master - (step_scale / sigma.clamp_min(eps)) * d_unit
     projected = radius * trial / trial.norm(dim=(-2, -1), keepdim=True).clamp_min(eps)
     cand = torch.where(hyperball_mask, projected, trial)
-    master.copy_(torch.where(moving, cand, master))
-    vec.copy_(torch.where(moving.squeeze(-1), cand_vec, vec))
+    torch.where(moving, cand, master, out=master)
+    torch.where(moving.squeeze(-1), cand_vec, vec, out=vec)
 
 
 def _normuonh_moments_only_inplace(
@@ -349,6 +360,7 @@ class _ShapeBucket:
     shapes: list[tuple[int, ...]]
     # (slot_start, slot_end, p_start, p_end, transposed, is_3d)
     shape_runs: list[tuple[int, int, int, int, bool, bool]]
+    slot_offsets: list[tuple[int, int]]
     group_indices: list[int]
     unpadded_views: list[Tensor]
     master: Tensor
@@ -358,6 +370,8 @@ class _ShapeBucket:
     spectral_vector: Tensor
     aspect_factors: Tensor
     hyperball_mask: Tensor
+    has_hyperball: bool
+    all_hyperball: bool
     base_step_scale: Tensor
     device: torch.device
     canonical_shape: tuple[int, int]
@@ -367,6 +381,9 @@ class _ShapeBucket:
     ns_steps: int
     uniform_untransposed_2d: bool
     base_lrs: tuple[float, ...] | None = None
+    _grad_views_ptr: int = 0
+    _grad_views_dtype: torch.dtype | None = None
+    _grad_views: list[Tensor] | None = None
 
 
 def _partition_normuonh_entries(
@@ -409,7 +426,7 @@ class NorMuonH(torch.optim.Optimizer):
     Packs 2D ``(R, C)`` and stacked 3D ``(H, R, C)`` matrices with identical canonical shape
     ``(max(R, C), min(R, C))`` across parameter groups into exact-shape tall-or-square batches
     ``[N, L, S]`` (storing wide ``R < C`` matrices transposed) with zero wasted padding, bounded
-    to ``max_bucket_elements`` elements per bucket (default 16M) to cap transient step VRAM.
+    to ``max_bucket_elements`` elements per bucket (default 48M) to cap transient step VRAM.
     Call :meth:`materialize` while weights are FP32 before casting working parameters to
     BF16/FP16 to preserve exact FP32 masters and initial Hyperball radii.
     """
@@ -450,7 +467,9 @@ class NorMuonH(torch.optim.Optimizer):
                     )
         self._bucket_cache: dict[tuple[Any, ...], _ShapeBucket] = {}
         self._grad_scratch: dict[tuple[torch.device, torch.dtype], Tensor] = {}
-        self._fast_plan: tuple[list[Tensor], list[_ShapeBucket]] | None = None
+        self._fast_plan: (
+            tuple[list[Tensor], list[_ShapeBucket], tuple[tuple[Any, ...], ...]] | None
+        ) = None
         self._bf16_ns = bool(bf16_ns)
         self._momentum_dtype = torch.float32 if momentum_dtype is None else momentum_dtype
         self._max_bucket_elements = max_bucket_elements
@@ -465,6 +484,28 @@ class NorMuonH(torch.optim.Optimizer):
             if self._compiled
             else _normuonh_step_inplace
         )
+
+    def _group_specs(self) -> tuple[tuple[Any, ...], ...]:
+        return tuple(
+            (
+                float(g["momentum"]),
+                float(g["beta2"]),
+                float(g["eps"]),
+                int(g["ns_steps"]),
+                bool(g["hyperball"]),
+                len(g["params"]),
+            )
+            for g in self.param_groups
+        )
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        super().add_param_group(param_group)
+        for p in self.param_groups[-1]["params"]:
+            if p.ndim not in (2, 3):
+                raise ValueError(
+                    f"NorMuonH requires 2D or 3D parameters, got shape {tuple(p.shape)}"
+                )
+        self._fast_plan = None
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         _load_state_dict_preserving_dtype(self, state_dict)
@@ -638,6 +679,7 @@ class NorMuonH(torch.optim.Optimizer):
             params=params,
             shapes=shapes,
             shape_runs=shape_runs,
+            slot_offsets=slot_offsets,
             group_indices=group_indices,
             unpadded_views=unpadded_views,
             master=master,
@@ -647,6 +689,8 @@ class NorMuonH(torch.optim.Optimizer):
             spectral_vector=vec,
             aspect_factors=aspect_factors,
             hyperball_mask=hyperball_mask,
+            has_hyperball=any(hyperballs_flat),
+            all_hyperball=all(hyperballs_flat),
             base_step_scale=torch.zeros((n_slots, 1, 1), dtype=torch.float32, device=dev),
             device=dev,
             canonical_shape=canonical_shape,
@@ -660,6 +704,28 @@ class NorMuonH(torch.optim.Optimizer):
         )
         self._bucket_cache[cache_key] = bucket
         return bucket
+
+    @staticmethod
+    def _get_bucket_grad_views(bucket: _ShapeBucket, grad: Tensor) -> list[Tensor]:
+        ptr = grad.data_ptr()
+        if (
+            bucket._grad_views is not None
+            and bucket._grad_views_ptr == ptr
+            and bucket._grad_views_dtype == grad.dtype
+        ):
+            return bucket._grad_views
+        views: list[Tensor] = []
+        for p, (s_start, s_end) in zip(bucket.params, bucket.slot_offsets):
+            r, c = p.shape[-2], p.shape[-1]
+            transposed = r < c
+            if p.ndim == 3:
+                views.append(grad[s_start:s_end].mT if transposed else grad[s_start:s_end])
+            else:
+                views.append(grad[s_start].T if transposed else grad[s_start])
+        bucket._grad_views = views
+        bucket._grad_views_ptr = ptr
+        bucket._grad_views_dtype = grad.dtype
+        return views
 
     @torch.no_grad()
     def materialize(self) -> None:
@@ -688,7 +754,7 @@ class NorMuonH(torch.optim.Optimizer):
                     beta2,
                     eps,
                     ns_steps,
-                    tuple(id(e[0]) for e in chunk),
+                    tuple((id(e[0]), e[1], e[2]) for e in chunk),
                 )
                 built.append(
                     self._get_or_build_bucket(
@@ -696,42 +762,45 @@ class NorMuonH(torch.optim.Optimizer):
                     )
                 )
         if built:
-            self._fast_plan = (all_params, built)
+            self._fast_plan = (all_params, built, self._group_specs())
 
     def _step_bucket(self, bucket: _ShapeBucket, group_lrs: list[float]) -> None:
         n_slots = bucket.master.shape[0]
         long_d, short_d = bucket.canonical_shape
-        g0_dt = cast(Tensor, bucket.params[0].grad).dtype
-        use_native_grad = self._compiled and all(
-            cast(Tensor, p.grad).dtype == g0_dt for p in bucket.params
-        )
+        raw_grads = [cast(Tensor, p.grad).detach() for p in bucket.params]
+        g0_dt = raw_grads[0].dtype
+        same_grad_dt = all(g.dtype == g0_dt for g in raw_grads)
+        use_native_grad = self._compiled and same_grad_dt
         grad_dt = g0_dt if use_native_grad else torch.float32
-        grad = self._get_grad_scratch(bucket.device, grad_dt, (n_slots, long_d, short_d))
-
-        def _g(p: Tensor) -> Tensor:
-            raw = cast(Tensor, p.grad).detach()
-            return raw if raw.dtype == grad_dt else raw.to(grad_dt)
-
-        if bucket.uniform_untransposed_2d:
-            torch.stack([_g(p) for p in bucket.params], out=grad)
+        if (
+            len(raw_grads) == 1
+            and bucket.params[0].shape[-2] >= bucket.params[0].shape[-1]
+            and raw_grads[0].is_contiguous()
+            and raw_grads[0].dtype == grad_dt
+        ):
+            grad = raw_grads[0].view(n_slots, long_d, short_d)
         else:
-            for s_start, s_end, p_start, p_end, transposed, is_3d in bucket.shape_runs:
-                if p_end - p_start == 1:
-                    g_val = _g(bucket.params[p_start])
-                    if is_3d:
-                        grad[s_start:s_end].copy_(g_val.mT if transposed else g_val)
-                    else:
-                        grad[s_start].copy_(g_val.T if transposed else g_val)
-                elif is_3d:
-                    grads = [
-                        _g(p).mT if transposed else _g(p) for p in bucket.params[p_start:p_end]
-                    ]
-                    torch.cat(grads, dim=0, out=grad[s_start:s_end])
-                else:
-                    grads = [_g(p).T if transposed else _g(p) for p in bucket.params[p_start:p_end]]
-                    torch.stack(grads, out=grad[s_start:s_end])
+            grad = self._get_grad_scratch(bucket.device, grad_dt, (n_slots, long_d, short_d))
+            grad_views = self._get_bucket_grad_views(bucket, grad)
 
-        use_bf16_ns = self._bf16_ns and bucket.device.type == "cuda"
+            if len(raw_grads) == 1:
+                grad_views[0].copy_(raw_grads[0])
+            elif same_grad_dt:
+                getattr(torch, "_foreach_copy_")(grad_views, raw_grads)
+            else:
+                by_gdt: dict[torch.dtype, tuple[list[Tensor], list[Tensor]]] = {}
+                for dst, src in zip(grad_views, raw_grads):
+                    pair = by_gdt.get(src.dtype)
+                    if pair is None:
+                        by_gdt[src.dtype] = ([dst], [src])
+                    else:
+                        pair[0].append(dst)
+                        pair[1].append(src)
+                foreach_copy = getattr(torch, "_foreach_copy_")
+                for dsts, srcs in by_gdt.values():
+                    foreach_copy(dsts, srcs)
+
+        use_bf16_ns = self._bf16_ns and bucket.device.type in ("cuda", "mps")
 
         lrs_tuple = tuple(group_lrs[gi] for gi in bucket.group_indices)
         if all(lr == 0.0 for lr in lrs_tuple):
@@ -794,6 +863,8 @@ class NorMuonH(torch.optim.Optimizer):
             bucket.eps,
             bucket.ns_steps,
             use_bf16_ns,
+            bucket.has_hyperball,
+            bucket.all_hyperball,
         )
 
         first_dt = bucket.params[0].dtype
@@ -814,7 +885,11 @@ class NorMuonH(torch.optim.Optimizer):
     def _fast_plan_valid(self) -> bool:
         if self._fast_plan is None:
             return False
-        tracked, buckets = self._fast_plan
+        tracked, buckets, saved_specs = self._fast_plan
+        if self._group_specs() != saved_specs:
+            return False
+        if len(tracked) != sum(len(g["params"]) for g in self.param_groups):
+            return False
         for b in buckets:
             first_p = b.params[0]
             first_st = self.state.get(first_p)
@@ -829,7 +904,10 @@ class NorMuonH(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        loss = None if closure is None else closure()
+        loss: float | None = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         group_lrs = [float(group["lr"]) for group in self.param_groups]
 
         if self._fast_plan_valid():
@@ -867,7 +945,7 @@ class NorMuonH(torch.optim.Optimizer):
                     beta2,
                     eps,
                     ns_steps,
-                    tuple(id(e[0]) for e in chunk),
+                    tuple((id(e[0]), e[1], e[2]) for e in chunk),
                 )
                 bucket = self._get_or_build_bucket(
                     cache_key, chunk, dev, cshape, mu, beta2, eps, ns_steps
@@ -876,7 +954,7 @@ class NorMuonH(torch.optim.Optimizer):
                 self._step_bucket(bucket, group_lrs)
 
         if all_have_grad and built_buckets:
-            self._fast_plan = (all_params, built_buckets)
+            self._fast_plan = (all_params, built_buckets, self._group_specs())
         return loss
 
 
@@ -929,6 +1007,7 @@ def _partition_nadam_params(
 class _NAdamFlatBucket:
     params: list[Tensor]
     states: list[dict[str, Any]]
+    param_offsets: list[tuple[int, int]]
     group_idx: int
     master: Tensor
     master_views: list[Tensor]
@@ -942,6 +1021,9 @@ class _NAdamFlatBucket:
     eps: float
     min_val: float | None
     step: int
+    _grad_views_ptr: int = 0
+    _grad_views_dtype: torch.dtype | None = None
+    _grad_views: list[Tensor] | None = None
 
 
 class NAdam(torch.optim.Optimizer):
@@ -975,18 +1057,69 @@ class NAdam(torch.optim.Optimizer):
         }
         super().__init__(params, defaults)
         self._bucket_cache: dict[tuple[Any, ...], _NAdamFlatBucket] = {}
-        self._fast_plan: tuple[list[Tensor], list[_NAdamFlatBucket]] | None = None
+        self._grad_scratch: dict[tuple[torch.device, torch.dtype], Tensor] = {}
+        self._fast_plan: (
+            tuple[list[Tensor], list[_NAdamFlatBucket], tuple[tuple[Any, ...], ...]] | None
+        ) = None
         self._compiled = bool(compile)
+        if self._compiled:
+            dynamo = getattr(torch, "_dynamo", None)
+            dynamo_cfg = getattr(dynamo, "config", None)
+            if dynamo_cfg is not None and hasattr(dynamo_cfg, "cache_size_limit"):
+                dynamo_cfg.cache_size_limit = max(int(dynamo_cfg.cache_size_limit), 32)
         self._step_fn: Any = (
-            torch.compile(_nadam_step_inplace, mode=compile_mode)
+            torch.compile(_nadam_step_inplace, mode=compile_mode, dynamic=True)
             if compile
             else _nadam_step_inplace
         )
+
+    def _group_specs(self) -> tuple[tuple[Any, ...], ...]:
+        return tuple(
+            (
+                float(g["momentum"]),
+                float(g["beta2"]),
+                float(g["eps"]),
+                g.get("min_val"),
+                len(g["params"]),
+            )
+            for g in self.param_groups
+        )
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        super().add_param_group(param_group)
+        self._fast_plan = None
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         _load_state_dict_preserving_dtype(self, state_dict)
         self._fast_plan = None
         self._bucket_cache.clear()
+        self._grad_scratch.clear()
+
+    def _get_grad_scratch(self, dev: torch.device, dtype: torch.dtype, needed: int) -> Tensor:
+        key = (dev, dtype)
+        buf = self._grad_scratch.get(key)
+        if buf is None or buf.numel() < needed:
+            buf = torch.empty(needed, dtype=dtype, device=dev)
+            self._grad_scratch[key] = buf
+        return buf[:needed]
+
+    @staticmethod
+    def _get_bucket_grad_views(bucket: _NAdamFlatBucket, flat_g: Tensor) -> list[Tensor]:
+        ptr = flat_g.data_ptr()
+        if (
+            bucket._grad_views is not None
+            and bucket._grad_views_ptr == ptr
+            and bucket._grad_views_dtype == flat_g.dtype
+        ):
+            return bucket._grad_views
+        views = [
+            flat_g[start:end].view(p.shape)
+            for p, (start, end) in zip(bucket.params, bucket.param_offsets)
+        ]
+        bucket._grad_views = views
+        bucket._grad_views_ptr = ptr
+        bucket._grad_views_dtype = flat_g.dtype
+        return views
 
     def _evict_stale_buckets(self, cache_key: tuple[Any, ...], params: list[Tensor]) -> None:
         param_ids = {id(p) for p in params}
@@ -997,6 +1130,10 @@ class NAdam(torch.optim.Optimizer):
         ]
         for k in stale_keys:
             del self._bucket_cache[k]
+        if stale_keys and self._grad_scratch:
+            live_devs = {b.device for b in self._bucket_cache.values()} | {p.device for p in params}
+            for s_key in [k for k in self._grad_scratch if k[0] not in live_devs]:
+                del self._grad_scratch[s_key]
 
     def _get_or_build_bucket(
         self,
@@ -1033,6 +1170,7 @@ class NAdam(torch.optim.Optimizer):
 
         states: list[dict[str, Any]] = []
         master_views: list[Tensor] = []
+        param_offsets: list[tuple[int, int]] = []
         off = 0
         for p, n in zip(params, numels):
             st = self.state[p]
@@ -1058,6 +1196,7 @@ class NAdam(torch.optim.Optimizer):
             st["exp_avg_sq"] = exp_avg_sq[off : off + n].view(p.shape)
             master_views.append(m_view)
             states.append(st)
+            param_offsets.append((off, off + n))
             off += n
 
         step_coeffs = torch.zeros(3, dtype=torch.float32, device=dev)
@@ -1070,6 +1209,7 @@ class NAdam(torch.optim.Optimizer):
         bucket = _NAdamFlatBucket(
             params=params,
             states=states,
+            param_offsets=param_offsets,
             group_idx=group_idx,
             master=master,
             master_views=master_views,
@@ -1122,7 +1262,7 @@ class NAdam(torch.optim.Optimizer):
                     )
                 )
         if built:
-            self._fast_plan = (all_params, built)
+            self._fast_plan = (all_params, built, self._group_specs())
 
     @torch.no_grad()
     def _step_bucket(self, bucket: _NAdamFlatBucket, group_lrs: list[float]) -> None:
@@ -1180,8 +1320,8 @@ class NAdam(torch.optim.Optimizer):
                             ea_c.lerp_(g_f, 1.0 - mu)
                             eas_c.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
                             denom = (eas_c * bc2_inv).sqrt_().add_(eps)
-                            delta = (g_coeff * g_f + m_coeff * ea_c).div_(denom)
-                            m_c.add_(delta)
+                            delta = g_f.mul(g_coeff).add_(ea_c, alpha=m_coeff)
+                            m_c.addcdiv_(delta, denom)
                             if bucket.min_val is not None:
                                 m_c.clamp_min_(bucket.min_val)
                         p_flat[start:end].copy_(m_c)
@@ -1197,13 +1337,26 @@ class NAdam(torch.optim.Optimizer):
                 else g0.float().reshape(-1)
             )
         else:
-            g0_dt = cast(Tensor, bucket.params[0].grad).dtype
-            if self._compiled and all(cast(Tensor, p.grad).dtype == g0_dt for p in bucket.params):
-                flat_g = torch.cat(
-                    [cast(Tensor, p.grad).detach().reshape(-1) for p in bucket.params]
-                )
+            raw_grads = [cast(Tensor, p.grad).detach() for p in bucket.params]
+            g0_dt = raw_grads[0].dtype
+            same_grad_dt = all(g.dtype == g0_dt for g in raw_grads)
+            grad_dt = g0_dt if (self._compiled and same_grad_dt) else torch.float32
+            flat_g = self._get_grad_scratch(bucket.device, grad_dt, total)
+            grad_views = self._get_bucket_grad_views(bucket, flat_g)
+            if same_grad_dt:
+                getattr(torch, "_foreach_copy_")(grad_views, raw_grads)
             else:
-                flat_g = torch.cat([_grad_f32(p).reshape(-1) for p in bucket.params])
+                by_gdt: dict[torch.dtype, tuple[list[Tensor], list[Tensor]]] = {}
+                for dst, src in zip(grad_views, raw_grads):
+                    pair = by_gdt.get(src.dtype)
+                    if pair is None:
+                        by_gdt[src.dtype] = ([dst], [src])
+                    else:
+                        pair[0].append(dst)
+                        pair[1].append(src)
+                foreach_copy = getattr(torch, "_foreach_copy_")
+                for dsts, srcs in by_gdt.values():
+                    foreach_copy(dsts, srcs)
 
         if lr == 0.0:
             g_f = flat_g if flat_g.dtype == torch.float32 else flat_g.float()
@@ -1231,8 +1384,8 @@ class NAdam(torch.optim.Optimizer):
                 bucket.exp_avg.lerp_(g_f, 1.0 - mu)
                 bucket.exp_avg_sq.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
                 denom = (bucket.exp_avg_sq * bc2_inv).sqrt_().add_(eps)
-                delta = (g_coeff * g_f + m_coeff * bucket.exp_avg).div_(denom)
-                bucket.master.add_(delta)
+                delta = g_f.mul(g_coeff).add_(bucket.exp_avg, alpha=m_coeff)
+                bucket.master.addcdiv_(delta, denom)
                 if bucket.min_val is not None:
                     bucket.master.clamp_min_(bucket.min_val)
 
@@ -1247,7 +1400,11 @@ class NAdam(torch.optim.Optimizer):
     def _fast_plan_valid(self) -> bool:
         if self._fast_plan is None:
             return False
-        tracked, buckets = self._fast_plan
+        tracked, buckets, saved_specs = self._fast_plan
+        if self._group_specs() != saved_specs:
+            return False
+        if len(tracked) != sum(len(g["params"]) for g in self.param_groups):
+            return False
         for b in buckets:
             first_p = b.params[0]
             first_st = self.state.get(first_p)
@@ -1265,7 +1422,10 @@ class NAdam(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        loss = None if closure is None else closure()
+        loss: float | None = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         group_lrs = [float(group["lr"]) for group in self.param_groups]
 
         if self._fast_plan_valid():
@@ -1303,7 +1463,7 @@ class NAdam(torch.optim.Optimizer):
                 self._step_bucket(bucket, group_lrs)
 
         if all_have_grad and built_buckets:
-            self._fast_plan = (all_params, built_buckets)
+            self._fast_plan = (all_params, built_buckets, self._group_specs())
         return loss
 
 

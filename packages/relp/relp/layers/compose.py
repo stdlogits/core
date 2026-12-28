@@ -132,7 +132,8 @@ def _resolve_rope_tables(
     work: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if at.rope_tables is not None:
-        c, s = at.rope_tables[0][:T].to(device=h_ref.device, dtype=work), at.rope_tables[1][:T].to(device=h_ref.device, dtype=work)
+        c = at.rope_tables[0].to(device=h_ref.device, dtype=work)
+        s = at.rope_tables[1].to(device=h_ref.device, dtype=work)
     elif at.rotary_fn is not None:
         pos = torch.arange(T, device=h_ref.device).unsqueeze(0)
         c_raw, s_raw = at.rotary_fn(h_ref[:1], pos)
@@ -142,9 +143,15 @@ def _resolve_rope_tables(
         return empty, empty
 
     if c.ndim == 2:
-        return c.unsqueeze(1), s.unsqueeze(1)
-    if c.ndim == 3 and c.shape[0] == 1 and c.shape[1] == T:
-        return c[0].unsqueeze(1), s[0].unsqueeze(1)
+        return c[:T].unsqueeze(1), s[:T].unsqueeze(1)
+    if c.ndim == 3:
+        if c.shape[1] == 1 and c.shape[0] >= T:
+            return c[:T], s[:T]
+        if c.shape[0] == 1 and c.shape[1] >= T:
+            return c[0, :T].unsqueeze(1), s[0, :T].unsqueeze(1)
+        return c[:T], s[:T]
+    if c.ndim == 4 and c.shape[0] == 1:
+        return c[0, :T], s[0, :T]
     return c[:T], s[:T]
 
 
@@ -257,6 +264,11 @@ def _run(
             raise ValueError(f"bidirectional block starts before first valid position {S}")
         both = F.pad(blk_t[:, :, None] & blk_t[:, None, :], (0, tp - T))  # [B, T, Tp]
 
+    if S > 0 and not has_offload:
+        for blk_check in spec.blocks[:n_run]:
+            if isinstance(blk_check.mixer, AttentionSpec) and not blk_check.mixer.causal:
+                raise ValueError(f"bidirectional attention (causal=False) requires first/skip_first=0, got {S}")
+
     is_bar = spec.readout_router is not None or spec.routing_block_size > 0 or any(
         b.attn_router is not None or b.mlp_router is not None for b in spec.blocks
     )
@@ -309,9 +321,10 @@ def _run(
         rp1: torch.Tensor | None = None
         if blk_spec.mixer is not None:
             if isinstance(blk_spec.mixer, DeltaNetSpec):
-                a_raw, mix_d = _delta_primal(blk_spec.mixer, x1, S, exact)
+                reuse_u = blk_spec.n1 is not None and r1 is not None and blk_spec.n1.bias is None and not exact
+                a_raw, mix_d = _delta_primal(blk_spec.mixer, x1, S, exact, save_scores_u=reuse_u)
                 if blk_spec.n1 is not None and r1 is not None and not exact:
-                    mix_d = _delta_scores_norm(mix_d, blk_spec.n1, h_a, r1, S, work)
+                    mix_d = _delta_scores_norm(mix_d, blk_spec.n1, h_a, r1, S, work, reuse_pre_u=reuse_u)
                 if (
                     has_offload
                     and offload_state is not None
@@ -329,6 +342,8 @@ def _run(
                 mix_map = mix_d
             else:
                 at = blk_spec.mixer
+                if S > 0 and not at.causal:
+                    raise ValueError(f"bidirectional attention (causal=False) requires first/skip_first=0, got {S}")
                 if at.rope_tables is not None:
                     rope_key: Any = ("tables", id(at.rope_tables[0]), id(at.rope_tables[1]))
                 elif at.rotary_fn is not None:
@@ -346,17 +361,23 @@ def _run(
                     if bidir_mask is None:
                         bidir_mask = torch.zeros((T, tp), device=dev, dtype=work).masked_fill(s_idx >= T, float("-inf"))
                     base_m = bidir_mask
-                if at.sliding_window is not None:
-                    if both is not None:
-                        mask = base_m.unsqueeze(0).expand(B, T, tp).masked_fill(both, 0.0)
-                    else:
-                        mask = base_m.unsqueeze(0)
-                    mask = mask.masked_fill(s_idx <= t_idx - at.sliding_window, float("-inf")).unsqueeze(1)
+                if both is not None:
+                    mask = base_m.unsqueeze(0).expand(B, T, tp).masked_fill(both, 0.0)
                 else:
-                    mask = base_m.unsqueeze(0).unsqueeze(0)
-                a_raw, mix_a = _attention_primal(at, x1, cos_t, sin_t, mask, S, exact)
-                if (mix_a.wqn is None or mix_a.wkn is None or mix_a.sg is not None) and blk_spec.n1 is not None and r1 is not None and not exact:
-                    mix_a = _scores_norm(mix_a, blk_spec.n1, h_a, r1, S, work)
+                    mask = base_m.unsqueeze(0)
+                if at.sliding_window is not None:
+                    mask = mask.masked_fill(s_idx <= t_idx - at.sliding_window, float("-inf"))
+                mask = mask.unsqueeze(1)
+                need_sn = (
+                    (at.q_norm is None or at.k_norm is None or at.is_gated)
+                    and blk_spec.n1 is not None
+                    and r1 is not None
+                    and not exact
+                )
+                reuse_u = need_sn and blk_spec.n1 is not None and blk_spec.n1.bias is None
+                a_raw, mix_a = _attention_primal(at, x1, cos_t, sin_t, mask, S, exact, save_scores_u=reuse_u)
+                if need_sn and blk_spec.n1 is not None and r1 is not None:
+                    mix_a = _scores_norm(mix_a, blk_spec.n1, h_a, r1, S, work, reuse_pre_u=reuse_u)
                 mix_map = mix_a
             a_in = a_raw.to(work)
             if blk_spec.post1 is not None:
@@ -390,9 +411,10 @@ def _run(
         rp2: torch.Tensor | None = None
         if blk_spec.mlp is not None:
             if isinstance(blk_spec.mlp, MoESpec):
-                z_raw, mlp_m = _moe_primal(blk_spec.mlp, x2, S, exact)
+                reuse_u2 = blk_spec.n2 is not None and r2 is not None and blk_spec.n2.bias is None and not exact
+                z_raw, mlp_m = _moe_primal(blk_spec.mlp, x2, S, exact, save_scores_u=reuse_u2)
                 if blk_spec.n2 is not None and r2 is not None and not exact:
-                    mlp_m = _moe_scores_norm(mlp_m, blk_spec.n2, h_mid, r2, S, work)
+                    mlp_m = _moe_scores_norm(mlp_m, blk_spec.n2, h_mid, r2, S, work, reuse_pre_u=reuse_u2)
                 mlp_map = mlp_m
             else:
                 z_raw, mlp_d = _dense_primal(blk_spec.mlp, x2, S, exact)
@@ -712,10 +734,17 @@ def moe_jvp_layer(m: Layer, X: torch.Tensor) -> torch.Tensor:
     dt = _dtype(m)
     work = promote_work_dtype(dt)
     rescale = dt == torch.float16
-    xm = _nj(m.n2, X.to(work))
-    if m.mlp.rx is not None:
-        xm = torch.cat((xm, (m.mlp.rx * X.to(work)).mean(dim=-1, keepdim=True)), dim=-1)
-    z = _scaled(lambda x: _moe_jvp(m.mlp, x), xm, dt, rescale=rescale)  # type: ignore[arg-type]
+    Xw = X if X.dtype == work else X.to(work)
+    xm = _nj(m.n2, Xw)
+    c = (m.mlp.rx * Xw).mean(dim=-1, keepdim=True) if m.mlp.rx is not None else None
+    if rescale:
+        sc = xm.abs().amax(dim=(1, 2), keepdim=True)
+        if c is not None:
+            sc = torch.maximum(sc, c.abs().amax(dim=(1, 2), keepdim=True))
+        sc = sc.clamp_min(1e-30)
+        z = _moe_jvp(m.mlp, (xm / sc).to(dt), c=None if c is None else c / sc) * sc
+    else:
+        z = _moe_jvp(m.mlp, xm if xm.dtype == dt else xm.to(dt), c=c)
     return z if m.post2 is None else _nj(m.post2, z)
 
 
@@ -726,11 +755,19 @@ def moe_vjp_layer(m: Layer, G: torch.Tensor) -> torch.Tensor:
     dt = _dtype(m)
     work = promote_work_dtype(dt)
     rescale = dt == torch.float16
-    gz = G.to(work) if m.post2 is None else _nt(m.post2, G.to(work))
-    gm = _scaled(lambda x: _moe_vjp(m.mlp, x), gz, rescale=rescale)  # type: ignore[arg-type]
-    if m.mlp.rx is not None:
-        return _nt(m.n2, gm[..., :-1]) + gm[..., -1:] * m.mlp.rx / m.mlp.rx.shape[-1]
-    return _nt(m.n2, gm)
+    Gw = G if G.dtype == work else G.to(work)
+    gz = Gw if m.post2 is None else _nt(m.post2, Gw)
+    if rescale:
+        sc = gz.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-30)
+        gm, e = cast(tuple[torch.Tensor, torch.Tensor | None], _moe_vjp(m.mlp, gz / sc, split_rx=True))
+        gm = gm * sc
+        if e is not None:
+            e = e * sc
+    else:
+        gm, e = cast(tuple[torch.Tensor, torch.Tensor | None], _moe_vjp(m.mlp, gz, split_rx=True))
+    if e is None or m.mlp.rx is None:
+        return _nt(m.n2, gm)
+    return _nt(m.n2, gm) + e * m.mlp.rx / m.mlp.rx.shape[-1]
 
 
 def _mlp_layer_jvp(m: Layer, mid: torch.Tensor) -> torch.Tensor:
@@ -877,7 +914,7 @@ def stack_vjp(maps: Sequence[Layer], G: torch.Tensor) -> torch.Tensor:
         if g_partial is None:
             g_partial = torch.zeros_like(cur)
         g_dz = g_partial
-        g_p1 = g_partial.clone()
+        g_p1 = g_partial
         g_mid = _mlp_layer_vjp(m, _apply_gain(g_dz, m.mlp_gain))
         mlp_dsts = [*g_bank, g_p1]
         router_vjp(m.r_mlp, g_mid, mlp_dsts)
@@ -890,7 +927,7 @@ def stack_vjp(maps: Sequence[Layer], G: torch.Tensor) -> torch.Tensor:
             router_vjp(m.r_attn, g_a, g_bank)
             g_partial = None
         else:
-            attn_dsts = [*g_bank, g_p1.clone()]
+            attn_dsts = [*g_bank, g_p1]
             router_vjp(m.r_attn, g_a, attn_dsts)
             g_bank = attn_dsts[:-1]
             g_partial = attn_dsts[-1]

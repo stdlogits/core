@@ -576,3 +576,315 @@ def test_fla_gdn_recurrence_state_param_guards(monkeypatch: pytest.MonkeyPatch) 
     assert st_got is not None and st_ref is not None
     assert torch.allclose(out_got, out_ref, atol=1e-5, rtol=1e-5)
     assert torch.allclose(st_got, st_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_causal_depthwise_conv_zero_tap_gradients_and_compile() -> None:
+    import torch.nn.functional as F
+
+    torch.manual_seed(101)
+    B, T, C, K = 2, 10, 6, 4
+    for x_req in (False, True):
+        x = torch.randn((B, T, C), dtype=torch.float64, requires_grad=x_req)
+        w = torch.zeros((C, K), dtype=torch.float64, requires_grad=True)
+        with torch.no_grad():
+            w[:, -1] = 1.0
+
+        x_ref = x.detach().clone().requires_grad_(x_req)
+        w_ref = w.detach().clone().requires_grad_(True)
+
+        y = causal_depthwise_conv(x, w)
+        y_ref = F.conv1d(x_ref.transpose(1, 2), w_ref.unsqueeze(1), padding=K - 1, groups=C)[
+            :, :, :T
+        ].transpose(1, 2)
+        g_out = torch.randn_like(y)
+        y.backward(g_out)
+        y_ref.backward(g_out)
+
+        assert torch.allclose(y, y_ref, atol=1e-12)
+        assert w.grad is not None and w_ref.grad is not None
+        assert w.grad[:, :-1].abs().max().item() > 0.1
+        assert torch.allclose(w.grad, w_ref.grad, atol=1e-12)
+        if x_req:
+            assert x.grad is not None and x_ref.grad is not None
+            assert torch.allclose(x.grad, x_ref.grad, atol=1e-12)
+
+    # CPU causal_depthwise_conv must trace with 0 Dynamo graph breaks.
+    x_c = torch.randn((2, 8, 6), dtype=torch.float32)
+    w_c = torch.randn((6, 4), dtype=torch.float32)
+    exp = torch._dynamo.explain(causal_depthwise_conv)(x_c, w_c)
+    assert exp.graph_break_count == 0
+
+
+@pytest.mark.parametrize("dtype,atol", [(torch.float64, 1e-12), (torch.float32, 1e-6), (torch.bfloat16, 1e-2)])
+@pytest.mark.parametrize("T", [1, 7])
+@pytest.mark.parametrize("K", [1, 4])
+def test_causal_depthwise_conv_stateful_cpu_fast_paths_match_conv1d(
+    dtype: torch.dtype, atol: float, T: int, K: int
+) -> None:
+    import torch.nn.functional as F
+
+    gen = torch.Generator().manual_seed(202 + T * 10 + K)
+    B, C = 2, 12
+    x = torch.randn((B, T, C), generator=gen, dtype=torch.float64).to(dtype)
+    w = torch.randn((C, K), generator=gen, dtype=torch.float64).to(dtype)
+    st0 = torch.randn((B, C, K), generator=gen, dtype=torch.float64).to(dtype)
+
+    for prev in (None, st0):
+        x_req = x.detach().clone().requires_grad_(dtype != torch.bfloat16)
+        w_req = w.detach().clone().requires_grad_(dtype != torch.bfloat16)
+        out, new_st = causal_depthwise_conv_stateful(x_req, w_req, conv_state=prev, update_state=True)
+        out_ng, new_st_ng = causal_depthwise_conv_stateful(x, w, conv_state=prev, update_state=True)
+
+        # Reference via F.conv1d.
+        xt = x.transpose(1, 2)
+        if K > 1:
+            comb = torch.cat((prev[:, :, -(K - 1) :], xt), dim=-1) if prev is not None else F.pad(xt, (K - 1, 0))
+        else:
+            comb = xt
+        ref_out = F.conv1d(comb.float() if dtype == torch.bfloat16 else comb, (w.float() if dtype == torch.bfloat16 else w).unsqueeze(1), groups=C).transpose(1, 2).to(dtype)
+        ref_st = comb[:, :, -K:] if comb.shape[-1] >= K else F.pad(comb, (K - comb.shape[-1], 0))
+
+        assert out.is_contiguous() and out_ng.is_contiguous()
+        assert torch.allclose(out.float(), ref_out.float(), atol=atol, rtol=atol)
+        assert torch.allclose(out_ng.float(), ref_out.float(), atol=atol, rtol=atol)
+        assert new_st is not None and new_st_ng is not None
+        assert torch.equal(new_st, ref_st)
+        assert torch.equal(new_st_ng, ref_st)
+        if dtype != torch.bfloat16:
+            out.sum().backward()
+            assert x_req.grad is not None and w_req.grad is not None
+            assert torch.isfinite(x_req.grad).all() and torch.isfinite(w_req.grad).all()
+
+
+def test_gdn_recurrence_t1_fast_path_scale_and_initial_state_contiguity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sprout.gdn_ops as gdn_mod
+
+    # 1. T==1 fast path (rep=1 and GVA rep=2, with/without initial_state, grad & no_grad).
+    for H_k, H_v in ((2, 2), (2, 4)):
+        gen = torch.Generator().manual_seed(303 + H_v)
+        B, D_k, D_v = 2, 6, 8
+        q = torch.randn((B, H_k, 1, D_k), generator=gen, dtype=torch.float64)
+        k = torch.randn((B, H_k, 1, D_k), generator=gen, dtype=torch.float64)
+        v = torch.randn((B, H_v, 1, D_v), generator=gen, dtype=torch.float64)
+        alpha = torch.rand((B, H_v, 1), generator=gen, dtype=torch.float64) * 0.5 + 0.4
+        beta = torch.rand((B, H_v, 1), generator=gen, dtype=torch.float64) * 1.5
+        s0 = torch.randn((B, H_v, D_k, D_v), generator=gen, dtype=torch.float64)
+        scale = D_k**-0.5
+
+        for init in (None, s0):
+            # Reference via manual 1-step delta rule.
+            rep = H_v // H_k
+            k_exp = k.repeat_interleave(rep, dim=1)
+            q_exp = q.repeat_interleave(rep, dim=1) * scale
+            st_ref = torch.zeros((B, H_v, D_k, D_v), dtype=torch.float64) if init is None else init.clone()
+            st_ref = st_ref * alpha.unsqueeze(-1)
+            res = v[:, :, 0, :] - torch.einsum("bhd,bhde->bhe", k_exp[:, :, 0, :], st_ref)
+            st_ref = st_ref + torch.einsum("bhd,bhe->bhde", beta[:, :, 0:1] * k_exp[:, :, 0, :], res)
+            out_ref = torch.einsum("bhd,bhde->bhe", q_exp[:, :, 0, :], st_ref).unsqueeze(1)
+
+            with torch.no_grad():
+                out_ng, st_ng = gdn_recurrence_sequential(
+                    q, k, v, alpha, beta, scale=scale, initial_state=init, output_final_state=True
+                )
+            assert st_ng is not None
+            assert torch.allclose(out_ng, out_ref, atol=1e-12)
+            assert torch.allclose(st_ng, st_ref, atol=1e-12)
+            # initial_state must not be mutated in-place.
+            if init is not None:
+                assert torch.equal(init, s0)
+
+            q_g = q.clone().requires_grad_(True)
+            out_g, st_g = gdn_recurrence_sequential(
+                q_g, k, v, alpha, beta, scale=scale, initial_state=init, output_final_state=True
+            )
+            assert st_g is not None
+            assert torch.allclose(out_g, out_ref, atol=1e-12)
+            (out_g.sum() + st_g.sum()).backward()
+            assert q_g.grad is not None and torch.isfinite(q_g.grad).all()
+
+    # 2. gdn_recurrence scale= matches pre-scaled q_h on WY and forwards scale + contiguous initial_state to FLA.
+    q2, k2, v2, decay2, beta2 = _sample_gdn_inputs(B=2, H=2, T=70, D_k=8, D_v=6, dtype=torch.float64, seed=404)
+    sc = 8**-0.5
+    o_pre, s_pre = gdn_recurrence(q2 * sc, k2, v2, None, beta2, decay_h=decay2, output_final_state=True, allow_fla=False)
+    o_sc, s_sc = gdn_recurrence(q2, k2, v2, None, beta2, scale=sc, decay_h=decay2, output_final_state=True, allow_fla=False)
+    assert s_pre is not None and s_sc is not None
+    assert torch.allclose(o_sc, o_pre, atol=1e-12)
+    assert torch.allclose(s_sc, s_pre, atol=1e-12)
+
+    seen_fla: dict[str, object] = {}
+
+    def fake_chunk(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        seen_fla["scale"] = scale
+        seen_fla["init_contig"] = None if initial_state is None else initial_state.is_contiguous()
+        return v, initial_state
+
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", fake_chunk)
+    monkeypatch.setattr(gdn_mod, "_fla_rec_gdn", None)
+    monkeypatch.setattr(gdn_mod, "should_use_fla_gdn", lambda _dev, _t, _d: True)
+    non_contig_init = torch.randn((2, 2, 6, 8), dtype=torch.float32).transpose(-1, -2)
+    assert not non_contig_init.is_contiguous()
+    gdn_mod.gdn_recurrence(
+        q2.float(),
+        k2.float(),
+        v2.float(),
+        None,
+        beta2.float(),
+        scale=sc,
+        decay_h=decay2.float(),
+        initial_state=non_contig_init,
+        output_final_state=True,
+        allow_fla=True,
+    )
+    assert seen_fla["scale"] == sc
+    assert seen_fla["init_contig"] is True
+
+
+@pytest.mark.parametrize("H_k,H_v", [(2, 2), (2, 4)])
+def test_gdn_recurrence_sequential_t1_noncontiguous_and_inplace_state(H_k: int, H_v: int) -> None:
+    torch.manual_seed(81)
+    B, T, D_k, D_v = 2, 1, 6, 10
+    q = torch.randn((B, H_k, T, D_k), dtype=torch.float32)
+    k = l2norm(torch.randn((B, H_k, T, D_k), dtype=torch.float32))
+    v = torch.randn((B, H_v, T, D_v), dtype=torch.float32)
+    alpha = torch.rand((B, H_v, T), dtype=torch.float32) * 0.5 + 0.4
+    beta = torch.rand((B, H_v, T), dtype=torch.float32) * 1.5
+
+    # Non-contiguous initial_state (transpose(0, 1)) must not crash for T == 1 GVA under no_grad.
+    init_nc = torch.randn((H_v, B, D_k, D_v), dtype=torch.float32).transpose(0, 1)
+    assert not init_nc.is_contiguous()
+    init_c = init_nc.contiguous().clone()
+
+    with torch.no_grad():
+        o_ref, s_ref = gdn_recurrence_sequential(
+            q, k, v, alpha, beta, scale=D_k**-0.5, initial_state=init_c, output_final_state=True
+        )
+        o_nc, s_nc = gdn_recurrence_sequential(
+            q, k, v, alpha, beta, scale=D_k**-0.5, initial_state=init_nc, output_final_state=True
+        )
+        assert s_ref is not None and s_nc is not None
+        assert torch.allclose(o_nc, o_ref, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(s_nc, s_ref, atol=1e-6, rtol=1e-6)
+
+        # inplace_state=True updates contiguous initial_state in-place with exact parity.
+        init_ip = init_c.clone()
+        orig_ptr = init_ip.data_ptr()
+        o_ip, s_ip = gdn_recurrence(
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            scale=D_k**-0.5,
+            initial_state=init_ip,
+            output_final_state=True,
+            allow_fla=False,
+            inplace_state=True,
+        )
+        assert s_ip is not None
+        assert s_ip.data_ptr() == orig_ptr
+        assert torch.allclose(o_ip, o_ref, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(init_ip, s_ref, atol=1e-6, rtol=1e-6)
+
+        # inplace_state=True with non-contiguous initial_state falls back cleanly without crashing.
+        o_nc_ip, s_nc_ip = gdn_recurrence_sequential(
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            scale=D_k**-0.5,
+            initial_state=init_nc,
+            output_final_state=True,
+            inplace_state=True,
+        )
+        assert s_nc_ip is not None
+        assert torch.allclose(o_nc_ip, o_ref, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(s_nc_ip, s_ref, atol=1e-6, rtol=1e-6)
+
+    # inference_mode initial_state continued under no_grad with inplace_state=True falls back cleanly.
+    with torch.inference_mode():
+        init_inf = init_c.clone()
+    assert init_inf.is_inference()
+    with torch.no_grad():
+        o_inf_ng, s_inf_ng = gdn_recurrence_sequential(
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            scale=D_k**-0.5,
+            initial_state=init_inf,
+            output_final_state=True,
+            inplace_state=True,
+        )
+        assert s_inf_ng is not None
+        assert not s_inf_ng.is_inference()
+        assert s_inf_ng.data_ptr() != init_inf.data_ptr()
+        assert torch.equal(init_inf, init_c)
+        assert torch.allclose(o_inf_ng, o_ref, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(s_inf_ng, s_ref, atol=1e-6, rtol=1e-6)
+
+    # Staying inside inference_mode still updates inference initial_state in-place.
+    with torch.inference_mode():
+        init_inf2 = init_c.clone()
+        inf2_ptr = init_inf2.data_ptr()
+        o_inf_in, s_inf_in = gdn_recurrence_sequential(
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            scale=D_k**-0.5,
+            initial_state=init_inf2,
+            output_final_state=True,
+            inplace_state=True,
+        )
+        assert s_inf_in is not None
+        assert s_inf_in.data_ptr() == inf2_ptr
+        assert torch.allclose(o_inf_in, o_ref, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(init_inf2, s_ref, atol=1e-6, rtol=1e-6)
+
+
+def test_causal_depthwise_conv_stateful_noncontiguous_and_gdn_decay_compile_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sprout.gdn_ops as gdn_mod
+
+    torch.manual_seed(82)
+    x = torch.randn((2, 7, 12), dtype=torch.bfloat16)
+    w = torch.randn((12, 1, 4), dtype=torch.bfloat16)
+    st = torch.randn((2, 12, 4), dtype=torch.bfloat16)
+    y_c, s_c = causal_depthwise_conv_stateful(x, w, st, update_state=True, contiguous=True)
+    y_nc, s_nc = causal_depthwise_conv_stateful(x, w, st, update_state=True, contiguous=False)
+    assert s_c is not None and s_nc is not None
+    assert torch.equal(y_c, y_nc)
+    assert torch.equal(s_c, s_nc)
+
+    # gdn_decay must skip _fla_gate_call when torch.compiler.is_compiling() is True.
+    fla_called = False
+
+    def spy_fla_gate(*_args: object, **_kwargs: object) -> torch.Tensor:
+        nonlocal fla_called
+        fla_called = True
+        raise AssertionError("_fla_gate_call must not run while compiling")
+
+    monkeypatch.setattr(gdn_mod, "_fla_fused_gdn_gate", spy_fla_gate)
+    monkeypatch.setattr(gdn_mod, "_FLA_LOADED", True)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    raw_a = torch.randn((2, 4, 3), dtype=torch.float32)
+    a_log = torch.randn((3,), dtype=torch.float32)
+    dt_bias = torch.randn((3,), dtype=torch.float32)
+    out = gdn_decay(raw_a, a_log, dt_bias)
+    assert not fla_called
+    assert out.shape == (2, 4, 3) and (out <= 0.0).all()

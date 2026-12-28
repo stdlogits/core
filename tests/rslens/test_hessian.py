@@ -785,5 +785,430 @@ def test_round1_audit_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
         assert torch.isfinite(acc_c64.cov()["in"]).all()
 
 
+def test_hessian_merge_validation_and_batched_3d_condition_and_1buf_parity() -> None:
+    """M4 & P15 regressions: HessianAccumulator.merge key validation, 3D batched condition_trace_floor, 1-buffer doc_hessian."""
+    # M4: mismatched target keys or shapes raise ValueError
+    a = HessianAccumulator({"mid": 2, "out": 2}, 8)
+    b_sub = HessianAccumulator({"mid": 2}, 8)
+    b_shape = HessianAccumulator({"mid": 3, "out": 2}, 8)
+    with pytest.raises(ValueError, match="different target keys"):
+        a.merge(b_sub)
+    with pytest.raises(ValueError, match="mismatched shape"):
+        a.merge(b_shape)
+
+    # P15: 3D condition_trace_floor matches layer-by-layer 2D (including zero-J and zero-Sigma layers)
+    g = _gen(1201)
+    L, d = 4, 16
+    J3 = _randn((L, d, d), g, 1.0)
+    J3[1].zero_()
+    So3 = torch.stack([_randn((d, d), g, 0.5) for _ in range(L)])
+    So3 = So3 @ So3.mT
+    So3[2].zero_()
+    Si3 = torch.stack([_randn((d, d), g, 0.5) for _ in range(L)])
+    Si3 = Si3 @ Si3.mT
+    Si3[3].zero_()
+
+    J3_orig = J3.clone()
+    for sides in ("both", "out", "in"):
+        got3 = condition_trace_floor(J3, So3, Si3, sides=sides)
+        assert torch.equal(J3, J3_orig)
+        for l in range(L):
+            ref2 = condition_trace_floor(J3[l], So3[l], Si3[l], sides=sides)
+            assert torch.allclose(got3[l], ref2, atol=1e-12, rtol=1e-12)
+
+    # P15: 1-buffer reverse-loop doc_hessian matches naive fast path on rectangular + subsampled tensors
+    d_o, N, d_i = 20, 12, 14
+    G = _randn((d_o, N, d_i), g, 0.5)
+    Jd = G.mean(dim=1)
+    W = doc_kernel(_randn((N, 10), g, 1.0))
+    assert W is not None
+    idx = torch.tensor([0, 2, 4, 5, 7, 9, 11], dtype=torch.long)
+    So_ref, Si_ref = doc_hessian(G, Jd, W, idx=idx)
+    # Choose avail_bytes to force the 1-buffer path (reject sub_bytes=2*d_o*M*d_i*8, accept one_buf_bytes)
+    M = int(idx.numel())
+    one_buf_b = (d_o * M * d_i + 8 * M * d_i) * 8
+    avail_1buf = int(one_buf_b / 0.60)
+    assert 2 * d_o * M * d_i * 8 > int(avail_1buf * 0.65)
+    So_1b, Si_1b = doc_hessian(G, Jd, W, idx=idx, avail_bytes=avail_1buf, chunk=8)
+    assert torch.allclose(So_1b, So_ref, atol=1e-10, rtol=1e-10)
+    assert torch.allclose(Si_1b, Si_ref, atol=1e-10, rtol=1e-10)
+
+
+def test_hessian_r2_nan_2d_3d_parity_and_kernel_bank_n_gt_d() -> None:
+    """R2 L8 + Perf M6 + Perf L9 regression: NaN 2D/3D parity; KernelBank N>d dual Gram & non-mutating put_gram; 3D native-dtype nz check."""
+    from rslens.hessian import KernelBank, _raw_gram, doc_kernel
+
+    # 1. L8: 2D and 3D condition_trace_floor both handle NaN J + NaN sigma cleanly without LinAlgError
+    nan2 = torch.full((4, 4), float("nan"), dtype=torch.float32)
+    out2 = condition_trace_floor(nan2, nan2, nan2, sides="both")
+    assert torch.isnan(out2).all()
+    nan3 = nan2.unsqueeze(0)
+    out3 = condition_trace_floor(nan3, nan3, nan3, sides="both")
+    assert torch.isnan(out3).all()
+
+    # 2. Perf M6: N > d dual Gram (xs.T @ xs) matches naive eigvalsh(K / N)[-1] to FP32 precision
+    g = _gen(1301)
+    xs_tall = torch.randn(48, 8, generator=g, dtype=torch.float32)  # N=48 > d=8
+    xs_wide = torch.randn(10, 24, generator=g, dtype=torch.float32)  # N=10 < d=24
+    for xs in (xs_tall, xs_wide):
+        K_raw = _raw_gram(xs)
+        assert K_raw is not None
+        K_orig = K_raw.clone()
+        N = int(K_raw.shape[0])
+        lam1_naive = torch.linalg.eigvalsh(K_raw / float(N))[-1]
+        W_naive = K_raw / (lam1_naive * float(N * (N - 1)))
+        W_naive.fill_diagonal_(0.0)
+
+        W_doc = doc_kernel(xs)
+        assert W_doc is not None
+        assert torch.allclose(W_doc, W_naive, atol=1e-6, rtol=1e-5)
+
+        bank_states = KernelBank()
+        bank_states.put_states(("in", 0), xs)
+        bank_states.put_states(("mid", 0), xs * 2.0 + 3.0)
+        W_bs = bank_states[("in", 0)]
+        assert W_bs is not None
+        assert torch.allclose(W_bs, W_naive, atol=1e-6, rtol=1e-5)
+
+        # External put_gram must not mutate caller-owned K_raw
+        bank_ext = KernelBank()
+        bank_ext.put_gram(("in", 0), K_raw)
+        W_ext = bank_ext[("in", 0)]
+        assert W_ext is not None
+        assert torch.equal(K_raw, K_orig)
+        assert torch.allclose(W_ext, W_naive, atol=1e-6, rtol=1e-5)
+
+    # 3. Perf L9: 3D condition_trace_floor with mixed zero/nonzero sigmas matches 2D layer-by-layer (including MPS J + CPU sigmas)
+    J3 = torch.randn(4, 6, 6, generator=g, dtype=torch.float32)
+    J3[1].zero_()
+    so3 = torch.zeros(4, 6, 6, dtype=torch.float32)
+    si3 = torch.zeros(4, 6, 6, dtype=torch.float32)
+    for l in (0, 2):
+        a = torch.randn(6, 6, generator=g)
+        so3[l] = a @ a.T
+    for l in (2, 3):
+        b = torch.randn(6, 6, generator=g)
+        si3[l] = b @ b.T
+    ref3 = torch.stack([condition_trace_floor(J3[l], so3[l], si3[l], sides="both") for l in range(4)], dim=0)
+    got3 = condition_trace_floor(J3, so3, si3, sides="both")
+    assert torch.allclose(got3, ref3, atol=1e-6)
+    if torch.backends.mps.is_available():
+        got3_mps = condition_trace_floor(J3.to("mps"), so3, si3, sides="both")
+        assert torch.allclose(got3_mps.cpu(), ref3, atol=1e-5)
+
+
+def test_lanczos_lam1_accuracy_edge_cases_and_subsampled_kernel_bank() -> None:
+    """R3 regressions: Lanczos lam1 parity across spectra, compact subsampled KernelBank, and fp16 doc_hessian."""
+    from rslens.hessian import KernelBank, _lanczos_top_eig, _standardize_rows, doc_kernel
+
+    g = _gen(1401)
+
+    def _exact_lam1(xs: torch.Tensor) -> float:
+        N, d = int(xs.shape[0]), int(xs.shape[1])
+        G = (xs.T @ xs) if N > d else (xs @ xs.T)
+        G = 0.5 * (G + G.T)
+        return float(torch.linalg.eigvalsh(G)[-1].clamp_min(0.0).item()) / float(N)
+
+    # 1. Lanczos vs exact eigvalsh across rank-1, rank-5, clustered, power-law, isotropic (N>d & N<d), zero, adversarial
+    n_sq = 300
+    Q1, _ = torch.linalg.qr(torch.randn(n_sq, n_sq, generator=g, dtype=torch.float64))
+    Q2, _ = torch.linalg.qr(torch.randn(n_sq, n_sq, generator=g, dtype=torch.float64))
+    ev_clust = torch.cat(
+        [
+            torch.tensor([1.0, 0.995, 0.99, 0.985, 0.98], dtype=torch.float64),
+            torch.linspace(0.5, 0.05, n_sq - 5, dtype=torch.float64),
+        ]
+    )
+    ev_pow = torch.arange(1, n_sq + 1, dtype=torch.float64).pow(-0.7)
+
+    # Adversarial rank-1 strictly orthogonal to primary deterministic trig vector r
+    idx_r = torch.arange(1, n_sq + 1, dtype=torch.float64)
+    r_det = torch.cos(idx_r * 1.618033988749895) + 0.5 * torch.sin(idx_r * 2.718281828459045)
+    v_adv = torch.randn(n_sq, generator=g, dtype=torch.float64)
+    v_adv = v_adv - (torch.dot(v_adv, r_det) / torch.dot(r_det, r_det)) * r_det
+    u_adv = torch.randn(n_sq, generator=g, dtype=torch.float64)
+    u_adv = u_adv - u_adv.mean()
+    xs_adv = torch.outer(u_adv, v_adv)
+
+    cases: list[tuple[str, torch.Tensor, bool]] = [
+        ("rank1", torch.randn(n_sq, 1, generator=g, dtype=torch.float32) @ torch.randn(1, n_sq, generator=g, dtype=torch.float32), True),
+        ("rank5", torch.randn(n_sq, 5, generator=g, dtype=torch.float32) @ torch.randn(5, n_sq, generator=g, dtype=torch.float32), True),
+        ("clustered", ((Q1 * ev_clust) @ Q2.T).float(), True),
+        ("powerlaw", ((Q1 * ev_pow) @ Q2.T).float(), True),
+        ("iso_n_gt_d", torch.randn(520, 280, generator=g, dtype=torch.float32), True),
+        ("iso_n_lt_d", torch.randn(280, 520, generator=g, dtype=torch.float32), True),
+        ("adv_orth_r", xs_adv, False),
+    ]
+    for name, raw, do_std in cases:
+        xs = _standardize_rows(raw) if do_std else raw
+        assert xs is not None
+        exact = _exact_lam1(xs)
+        est = float(_lanczos_top_eig(xs).item())
+        rel = abs(est - exact) / max(exact, 1e-30)
+        assert rel < 1e-5, f"Lanczos {name}: est={est}, exact={exact}, rel={rel}"
+        # Also test FP32 explicitly (matching CUDA/MPS working dtype)
+        xs32 = xs.float()
+        est32 = float(_lanczos_top_eig(xs32).item())
+        exact32 = _exact_lam1(xs32)
+        rel32 = abs(est32 - exact32) / max(exact32, 1e-30)
+        assert rel32 < 1e-5, f"Lanczos fp32 {name}: est={est32}, exact={exact32}, rel={rel32}"
+
+    # Zero & constant hidden states above Lanczos threshold -> exact zero kernel
+    for x_zero in (torch.zeros(280, 280, dtype=torch.float32), torch.full((280, 280), 0.25, dtype=torch.float32)):
+        xs_z = _standardize_rows(x_zero)
+        assert xs_z is not None
+        assert float(_lanczos_top_eig(xs_z).item()) == 0.0
+        W_z = doc_kernel(x_zero)
+        assert W_z is not None and float(W_z.abs().max().item()) == 0.0
+
+    # Direct subsampled KernelBank in Lanczos regime (min(N, d) > 256): retains only [|U|, |U|] & matches full doc_kernel
+    x_big = ((Q1 * ev_pow) @ Q2.T).float()
+    W_full_big = doc_kernel(x_big)
+    assert W_full_big is not None
+    u_sel = torch.tensor([3, 17, 42, 99, 150, 201, 255, 299], dtype=torch.long)
+    bank_sub_big = KernelBank(sampled_indices=lambda _key, _n: u_sel)
+    bank_sub_big.put_states(("in", 0), x_big)
+    W_sub_big = bank_sub_big[("in", 0)]
+    pos_big = bank_sub_big.positions(("in", 0))
+    assert W_sub_big is not None and pos_big is not None
+    assert W_sub_big.shape == (int(u_sel.numel()), int(u_sel.numel()))
+    assert torch.equal(pos_big, u_sel)
+    assert torch.allclose(W_sub_big, W_full_big.index_select(0, u_sel).index_select(1, u_sel), atol=1e-6, rtol=1e-5)
+
+    # Safety checks on doc_hessian with compact sub-kernel
+    G_chk = torch.randn(6, n_sq, 6, generator=g, dtype=torch.float32) * 0.1
+    Jd_chk = G_chk.mean(dim=1)
+    idx_chk = torch.tensor([3, 42, 150, 299], dtype=torch.long)
+    So_ref, Si_ref = doc_hessian(G_chk, Jd_chk, W_full_big, idx=idx_chk)
+    So_sub, Si_sub = doc_hessian(G_chk, Jd_chk, W_sub_big, idx=idx_chk, w_positions=pos_big)
+    assert torch.allclose(So_sub, So_ref, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(Si_sub, Si_ref, atol=1e-6, rtol=1e-5)
+    with pytest.raises(ValueError, match="missing w_positions"):
+        doc_hessian(G_chk, Jd_chk, W_sub_big, idx=idx_chk)
+    with pytest.raises(ValueError, match="requires explicit idx"):
+        doc_hessian(G_chk, Jd_chk, W_sub_big, w_positions=pos_big)
+    with pytest.raises(ValueError, match="does not cover"):
+        doc_hessian(G_chk, Jd_chk, W_sub_big, idx=torch.tensor([0, 3, 42], dtype=torch.long), w_positions=pos_big)
+
+    # 2. doc_hessian with float16 G does not underflow W (matches fp32 reference on correlated states)
+    N_fp16, d_fp16 = 256, 8
+    x_corr = torch.randn(N_fp16, 4, generator=g, dtype=torch.float32) @ torch.randn(4, 32, generator=g, dtype=torch.float32)
+    W_fp16 = doc_kernel(x_corr)
+    assert W_fp16 is not None
+    G_fp16 = (torch.randn(d_fp16, N_fp16, d_fp16, generator=g, dtype=torch.float32) * 0.5).half()
+    Jd_fp16 = G_fp16.float().mean(dim=1)
+    So_h, Si_h = doc_hessian(G_fp16, Jd_fp16, W_fp16)
+    So_f, Si_f = doc_hessian(G_fp16.float(), Jd_fp16, W_fp16)
+    assert So_h.dtype == torch.float32 and Si_h.dtype == torch.float32
+    assert torch.allclose(So_h, So_f, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(Si_h, Si_f, atol=1e-5, rtol=1e-5)
+    if torch.backends.mps.is_available():
+        So_hm, Si_hm = doc_hessian(G_fp16.to("mps"), Jd_fp16.to("mps"), W_fp16.to("mps"))
+        assert So_hm.dtype == torch.float32 and torch.isfinite(So_hm).all()
+        assert torch.allclose(So_hm.cpu(), So_f, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(Si_hm.cpu(), Si_f, atol=1e-4, rtol=1e-4)
+
+
+def test_subsampled_kernel_bank_end_to_end_parity() -> None:
+    """R3 regression: subsampled compact KernelBank matches full [N, N] KernelBank in r_lens_doc, s_lens_doc, joint_doc, tiled, non-contracted, and BAR."""
+    from relp.layers import Layer, linearize
+    from rslens.hessian import KernelBank
+
+    def _full_bank(spec_or_mod: object, ids: torch.Tensor, *, skip_first: int = 2) -> tuple[list[Layer], KernelBank]:
+        bank = KernelBank()
+
+        def _cb(pt: str, layer: int, x: torch.Tensor, _centre: bool) -> None:
+            if x.numel() > 0:
+                bank.put_states((pt, layer), x)
+
+        maps = linearize(spec_or_mod, ids, skip_first=skip_first, cov_callback=_cb)  # type: ignore[arg-type]
+        return maps, bank
+
+    ids = (torch.arange(43, dtype=torch.long) * 7 + 3) % 32  # skip_first=2, drop_last=True -> N = 40
+    M = 6
+
+    # 1. Sequential & parallel stacks: r_lens_doc, s_lens_doc, tiled, and joint_doc (symmetric + asymmetric + mixed None)
+    for parallel in (False, True):
+        spec = _make_stack(L=2, d=12, parallel=parallel, seed=1501 + int(parallel))
+        maps_full, bank_full = _full_bank(spec, ids)
+        # Verify kernel_callback actually produces compact [|U|, |U|] sub-kernels with |U| < N=40
+        acc_probe = HessianAccumulator({"out": 2, "mid": 2, "in": 2}, 12, dtype=DTYPE, max_positions=M)
+        cb_p, bank_p = acc_probe.kernel_callback()
+        linearize(spec, ids, skip_first=2, cov_callback=cb_p)
+        bank_p.prepare()
+        for key in bank_p:
+            W_p = bank_p[key]
+            pos_p = bank_p.positions(key)
+            assert W_p is not None and pos_p is not None
+            assert W_p.shape == (int(pos_p.numel()), int(pos_p.numel()))
+            assert int(pos_p.numel()) < 40
+
+        # r_lens_doc parity (normal + tiled)
+        acc_r_ref = Accumulator({"out": 1, "mid": 2, "in": 2}, 12, dtype=DTYPE)
+        acc_hr_ref = HessianAccumulator({"out": 1, "mid": 2, "in": 2}, 12, dtype=DTYPE, max_positions=M)
+        r_lens_doc(
+            spec, ids, acc_r_ref, 0, maps=list(maps_full), consume=False,
+            skip_first=2, compile_steps=False, acc_hess=acc_hr_ref, kernels=bank_full,
+        )
+
+        for max_outer in (None, 4):
+            acc_r_sub = Accumulator({"out": 1, "mid": 2, "in": 2}, 12, dtype=DTYPE)
+            acc_hr_sub = HessianAccumulator({"out": 1, "mid": 2, "in": 2}, 12, dtype=DTYPE, max_positions=M)
+            r_lens_doc(
+                spec, ids, acc_r_sub, 0, skip_first=2, compile_steps=False,
+                _max_outer_dirs=max_outer, acc_hess=acc_hr_sub,
+            )
+            for tgt in ("out", "mid", "in"):
+                for side in ("out", "in"):
+                    assert torch.allclose(acc_hr_sub.mean(tgt, side), acc_hr_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+
+        # s_lens_doc parity (normal + tiled)
+        acc_s_ref = Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE)
+        acc_hs_ref = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=M)
+        s_lens_doc(
+            spec, ids, acc_s_ref, 0, maps=list(maps_full), consume=False,
+            skip_first=2, compile_steps=False, acc_hess=acc_hs_ref, kernels=bank_full,
+        )
+
+        for max_outer in (None, 4):
+            acc_s_sub = Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE)
+            acc_hs_sub = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=M)
+            s_lens_doc(
+                spec, ids, acc_s_sub, 0, skip_first=2, compile_steps=False,
+                _max_outer_dirs=max_outer, acc_hess=acc_hs_sub,
+            )
+            for tgt in ("mid", "out"):
+                for side in ("out", "in"):
+                    assert torch.allclose(acc_hs_sub.mean(tgt, side), acc_hs_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+
+        # joint_doc parity (symmetric)
+        acc_jr = Accumulator({"out": 1, "mid": 2, "in": 2}, 12, dtype=DTYPE)
+        acc_js = Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE)
+        acc_jhr = HessianAccumulator({"out": 1, "mid": 2, "in": 2}, 12, dtype=DTYPE, max_positions=M)
+        acc_jhs = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=M)
+        joint_doc(
+            spec, ids, 0, acc_r=acc_jr, acc_s=acc_js,
+            acc_r_hess=acc_jhr, acc_s_hess=acc_jhs, skip_first=2, compile_steps=False,
+        )
+        for tgt in ("out", "mid", "in"):
+            for side in ("out", "in"):
+                assert torch.allclose(acc_jhr.mean(tgt, side), acc_hr_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+        for tgt in ("mid", "out"):
+            for side in ("out", "in"):
+                assert torch.allclose(acc_jhs.mean(tgt, side), acc_hs_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+
+    # 2. joint_doc with asymmetric max_positions & different doc_id, and with mixed max_positions=None
+    spec_a = _make_stack(L=2, d=12, parallel=False, seed=1510)
+    maps_a, bank_a = _full_bank(spec_a, ids)
+    acc_hr_a_ref = HessianAccumulator({"out": 1, "mid": 2}, 12, dtype=DTYPE, max_positions=5)
+    acc_hr_a_ref.n_docs = [1, 0]  # different doc_id from acc_s
+    acc_hs_a_ref = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=8)
+    r_lens_doc(
+        spec_a, ids, Accumulator({"out": 1, "mid": 2}, 12, dtype=DTYPE), 0,
+        maps=list(maps_a), consume=False, skip_first=2, compile_steps=False,
+        acc_hess=acc_hr_a_ref, kernels=bank_a,
+    )
+    s_lens_doc(
+        spec_a, ids, Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE), 0,
+        maps=list(maps_a), consume=False, skip_first=2, compile_steps=False,
+        acc_hess=acc_hs_a_ref, kernels=bank_a,
+    )
+    acc_hr_a = HessianAccumulator({"out": 1, "mid": 2}, 12, dtype=DTYPE, max_positions=5)
+    acc_hr_a.n_docs = [1, 0]
+    acc_hs_a = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=8)
+    joint_doc(
+        spec_a, ids, 0,
+        acc_r=Accumulator({"out": 1, "mid": 2}, 12, dtype=DTYPE),
+        acc_s=Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE),
+        acc_r_hess=acc_hr_a, acc_s_hess=acc_hs_a, skip_first=2, compile_steps=False,
+    )
+    for tgt in ("out", "mid"):
+        for side in ("out", "in"):
+            assert torch.allclose(acc_hr_a.mean(tgt, side), acc_hr_a_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+    for tgt in ("mid", "out"):
+        for side in ("out", "in"):
+            assert torch.allclose(acc_hs_a.mean(tgt, side), acc_hs_a_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+
+    # Mixed max_positions=None on R and max_positions=6 on S falls back cleanly to full [N, N]
+    acc_hr_mix = HessianAccumulator({"out": 1, "mid": 2}, 12, dtype=DTYPE, max_positions=None)
+    acc_hs_mix = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=6)
+    joint_doc(
+        spec_a, ids, 0,
+        acc_r=Accumulator({"out": 1, "mid": 2}, 12, dtype=DTYPE),
+        acc_s=Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE),
+        acc_r_hess=acc_hr_mix, acc_s_hess=acc_hs_mix, skip_first=2, compile_steps=False,
+    )
+    assert torch.isfinite(acc_hr_mix.mean("mid", "out")).all()
+    assert torch.isfinite(acc_hs_mix.mean("out", "out")).all()
+
+    # 3. Non-contracted path (small MLP / small N relative to d) with compact sub-kernel
+    spec_nc = _make_stack(L=2, d=24, d_ff=12, parallel=False, seed=1520)
+    ids_nc = (torch.arange(23, dtype=torch.long) * 5 + 1) % 32  # N = 20
+    maps_nc, bank_nc = _full_bank(spec_nc, ids_nc)
+    acc_hnc_r_ref = HessianAccumulator({"out": 1, "mid": 2, "in": 2}, 24, dtype=DTYPE, max_positions=5)
+    acc_hnc_s_ref = HessianAccumulator({"mid": 2, "out": 2}, 24, dtype=DTYPE, max_positions=5)
+    r_lens_doc(
+        spec_nc, ids_nc, Accumulator({"out": 1, "mid": 2, "in": 2}, 24, dtype=DTYPE), 0,
+        maps=list(maps_nc), consume=False, skip_first=2, compile_steps=False,
+        acc_hess=acc_hnc_r_ref, kernels=bank_nc,
+    )
+    s_lens_doc(
+        spec_nc, ids_nc, Accumulator({"mid": 2, "out": 2}, 24, dtype=DTYPE), 0,
+        maps=list(maps_nc), consume=False, skip_first=2, compile_steps=False,
+        acc_hess=acc_hnc_s_ref, kernels=bank_nc,
+    )
+    acc_hnc_r = HessianAccumulator({"out": 1, "mid": 2, "in": 2}, 24, dtype=DTYPE, max_positions=5)
+    acc_hnc_s = HessianAccumulator({"mid": 2, "out": 2}, 24, dtype=DTYPE, max_positions=5)
+    joint_doc(
+        spec_nc, ids_nc, 0,
+        acc_r=Accumulator({"out": 1, "mid": 2, "in": 2}, 24, dtype=DTYPE),
+        acc_s=Accumulator({"mid": 2, "out": 2}, 24, dtype=DTYPE),
+        acc_r_hess=acc_hnc_r, acc_s_hess=acc_hnc_s, skip_first=2, compile_steps=False,
+    )
+    for tgt in ("out", "mid", "in"):
+        for side in ("out", "in"):
+            assert torch.allclose(acc_hnc_r.mean(tgt, side), acc_hnc_r_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+    for tgt in ("mid", "out"):
+        for side in ("out", "in"):
+            assert torch.allclose(acc_hnc_s.mean(tgt, side), acc_hnc_s_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+
+    # 4. BAR R-lens + S-lens joint_doc with N > max_positions (including attn target)
+    from sprout.models import BTGATransformer, OrganismConfig
+
+    cfg_bar = OrganismConfig(
+        arch="btga", d_model=12, n_layers=2, n_heads=3, mlp_dim=20,
+        vocab_size=32, output_size=32, seq_len=48, causal=True, use_bar=True,
+    )
+    bar_mod = BTGATransformer(cfg_bar).double().eval()
+    maps_bar, bank_bar = _full_bank(bar_mod, ids)
+    acc_hbar_r_ref = HessianAccumulator({"out": 2, "mid": 2, "in": 2, "attn": 2}, 12, dtype=DTYPE, max_positions=M)
+    acc_hbar_s_ref = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=M)
+    r_lens_doc(
+        bar_mod, ids, Accumulator({"out": 2, "mid": 2, "in": 2, "attn": 2}, 12, dtype=DTYPE), 0,
+        maps=list(maps_bar), consume=False, skip_first=2, compile_steps=False,
+        acc_hess=acc_hbar_r_ref, kernels=bank_bar,
+    )
+    s_lens_doc(
+        bar_mod, ids, Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE), 0,
+        maps=list(maps_bar), consume=False, skip_first=2, compile_steps=False,
+        acc_hess=acc_hbar_s_ref, kernels=bank_bar,
+    )
+    acc_hbar_r = HessianAccumulator({"out": 2, "mid": 2, "in": 2, "attn": 2}, 12, dtype=DTYPE, max_positions=M)
+    acc_hbar_s = HessianAccumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE, max_positions=M)
+    joint_doc(
+        bar_mod, ids, 0,
+        acc_r=Accumulator({"out": 2, "mid": 2, "in": 2, "attn": 2}, 12, dtype=DTYPE),
+        acc_s=Accumulator({"mid": 2, "out": 2}, 12, dtype=DTYPE),
+        acc_r_hess=acc_hbar_r, acc_s_hess=acc_hbar_s, skip_first=2, compile_steps=False,
+    )
+    for tgt in ("out", "mid", "in", "attn"):
+        for side in ("out", "in"):
+            assert torch.allclose(acc_hbar_r.mean(tgt, side), acc_hbar_r_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+    for tgt in ("mid", "out"):
+        for side in ("out", "in"):
+            assert torch.allclose(acc_hbar_s.mean(tgt, side), acc_hbar_s_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
+
+
+
 
 

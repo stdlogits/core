@@ -31,14 +31,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-from relp._device import f64_device, no_tf32
+from relp._device import f64_device, no_tf32, promote_work_dtype
 from relp.layers import CovCallback
 
-from rslens.hessian import _safe_to, condition_trace_floor, psd_trace_mean
+from rslens.hessian import _safe_to, condition_trace_floor
 
 TINY: float = 1e-12
 COV_FLOOR: float = 1e-4
 _W_CACHE_MAX: int = 4
+_GPU_STAGE_MAX_BYTES: int = 256 << 20
 
 
 def _eigh_device(ref_device: torch.device, device: torch.device | str | None = None) -> torch.device:
@@ -62,7 +63,9 @@ class _SumsAsyncRing:
         self.dtype = dtype
         self.stream = torch.cuda.Stream(device=dev)
         self.slots: list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, torch.cuda.Event]] = []
-        self.pending: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = []
+        self.pending: list[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool, bool] | None
+        ] = []
         for _ in range(2):
             pv = torch.empty(d, dtype=dtype, device="cpu", pin_memory=True)
             pxx = torch.empty(d, d, dtype=dtype, device="cpu", pin_memory=True)
@@ -74,17 +77,22 @@ class _SumsAsyncRing:
         pend = self.pending[slot]
         if pend is None:
             return
-        dst_v, dst_xx, _keep_v, _keep_xx = pend
+        dst_v, dst_xx, _keep_v, _keep_xx, is_staged, overwrite = pend
         pv, pxx, _ready_ev, done_ev = self.slots[slot]
         done_ev.synchronize()
         self.pending[slot] = None
-        if accumulate:
-            dst_v.add_(pv)
-            dst_xx.add_(pxx)
+        if accumulate or not is_staged:
+            if overwrite:
+                dst_v.copy_(pv)
+                dst_xx.copy_(pxx)
+            else:
+                dst_v.add_(pv)
+                dst_xx.add_(pxx)
 
     def flush(self, *, accumulate: bool = True) -> None:
-        for slot in range(len(self.pending)):
-            self.drain_slot(slot, accumulate=accumulate)
+        n_slots = len(self.pending)
+        for offset in range(n_slots):
+            self.drain_slot((self.next_slot + offset) % n_slots, accumulate=accumulate)
 
     def enqueue(
         self,
@@ -92,6 +100,9 @@ class _SumsAsyncRing:
         xx: torch.Tensor,
         dst_v: torch.Tensor,
         dst_xx: torch.Tensor,
+        *,
+        staged: bool = False,
+        overwrite: bool = False,
     ) -> None:
         slot = self.next_slot
         self.next_slot = (slot + 1) % len(self.slots)
@@ -107,7 +118,32 @@ class _SumsAsyncRing:
             pv.copy_(sv, non_blocking=True)
             pxx.copy_(sxx, non_blocking=True)
             done_ev.record(self.stream)
-        self.pending[slot] = (dst_v, dst_xx, sv, sxx)
+        self.pending[slot] = (dst_v, dst_xx, sv, sxx, staged, overwrite)
+
+
+class _DocStageSlab:
+    """Persistent reusable per-document staging slab avoiding repeated allocation and zero-page faults."""
+
+    def __init__(self, n_layers: int, d: int, device: torch.device, dtype: torch.dtype) -> None:
+        self.device = device
+        self.dtype = dtype
+        self.v_in = torch.empty(n_layers + 1, d, device=device, dtype=dtype)
+        self.xx_in = torch.empty(n_layers + 1, d, d, device=device, dtype=dtype)
+        self.v_mid = torch.empty(n_layers, d, device=device, dtype=dtype)
+        self.xx_mid = torch.empty(n_layers, d, d, device=device, dtype=dtype)
+        self.active_half: int | None = None
+        self.touched: set[tuple[str, int]] = set()
+
+    def slot(self, point: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if point == "in":
+            return self.v_in[layer], self.xx_in[layer]
+        if point == "mid":
+            return self.v_mid[layer], self.xx_mid[layer]
+        raise KeyError(f"Unknown Sums point {point!r}")
+
+    def reset(self) -> None:
+        self.touched.clear()
+        self.active_half = None
 
 
 class Sums:
@@ -139,12 +175,120 @@ class Sums:
         }
         self.n_docs: list[int] = [0, 0]
         self._async_ring: _SumsAsyncRing | None = None
+        self._mps_unstaged: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._mps_staged_doc: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._stage_slab: _DocStageSlab | None = None
+        self._doc_staged_overflow: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._pending_counts: list[tuple[int, int, int]] = []
+
+    def _get_stage_slab(self) -> _DocStageSlab:
+        slab = getattr(self, "_stage_slab", None)
+        if slab is not None:
+            return slab
+        dst = self.sums["in"]
+        dev = dst.device
+        dt = dst.dtype
+        est_doc_bytes = (2 * self.n_layers + 1) * self.d * self.d * dst.element_size()
+        slab_dev = dev if (dev.type == "cpu" or est_doc_bytes <= _GPU_STAGE_MAX_BYTES) else torch.device("cpu")
+        slab = _DocStageSlab(self.n_layers, self.d, slab_dev, dt)
+        self._stage_slab = slab
+        return slab
+
+    def _stage_write(
+        self,
+        point: str,
+        half: int,
+        layer: int,
+        v_sum: torch.Tensor,
+        xx: torch.Tensor,
+    ) -> None:
+        slab = self._get_stage_slab()
+        v_t = _safe_to(v_sum, slab.device, slab.dtype)
+        xx_t = _safe_to(xx, slab.device, slab.dtype)
+        if slab.active_half is None or slab.active_half == half:
+            slab.active_half = half
+            slot_key = (point, layer)
+            dst_v, dst_xx = slab.slot(point, layer)
+            if slot_key not in slab.touched:
+                dst_v.copy_(v_t)
+                dst_xx.copy_(xx_t)
+                slab.touched.add(slot_key)
+            else:
+                dst_v.add_(v_t)
+                dst_xx.add_(xx_t)
+            return
+        overflow = getattr(self, "_doc_staged_overflow", None)
+        if overflow is None:
+            overflow = {}
+            self._doc_staged_overflow = overflow
+        key = (point, half, layer)
+        prev = overflow.get(key)
+        if prev is None:
+            overflow[key] = (v_t.clone(), xx_t.clone())
+        else:
+            prev[0].add_(v_t)
+            prev[1].add_(xx_t)
+
+    def _flush_mps_bucket(
+        self,
+        bucket: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] | None,
+        *,
+        accumulate: bool,
+        into_stage: bool,
+    ) -> None:
+        if not bucket:
+            return
+        if accumulate:
+            keys = list(bucket.keys())
+            vs_cpu = torch.stack([bucket[k][0] for k in keys], dim=0).to("cpu")
+            xxs_cpu = torch.stack([bucket[k][1] for k in keys], dim=0).to("cpu")
+            for i, key in enumerate(keys):
+                point, half, layer = key
+                dst_v = self.sums[point]
+                dst_xx = self.sums[point + "_xx"]
+                v_c = vs_cpu[i].to(dtype=dst_v.dtype)
+                xx_c = xxs_cpu[i].to(dtype=dst_xx.dtype)
+                if into_stage:
+                    self._stage_write(point, half, layer, v_c, xx_c)
+                else:
+                    dst_v[half, layer].add_(v_c)
+                    dst_xx[half, layer].add_(xx_c)
+        bucket.clear()
 
     def flush(self, *, accumulate: bool = True) -> None:
-        """Drain any pending async GPU->CPU transfers."""
+        """Drain any pending async GPU->CPU, MPS-batched, or transactional per-doc transfers."""
         ring = getattr(self, "_async_ring", None)
         if ring is not None:
             ring.flush(accumulate=accumulate)
+        if accumulate:
+            self._flush_mps_bucket(getattr(self, "_mps_unstaged", None), accumulate=True, into_stage=False)
+        self._flush_mps_bucket(getattr(self, "_mps_staged_doc", None), accumulate=accumulate, into_stage=False)
+        slab = getattr(self, "_stage_slab", None)
+        if slab is not None and slab.touched:
+            if accumulate and slab.active_half is not None:
+                half = slab.active_half
+                for point, layer in slab.touched:
+                    dst_v = self.sums[point]
+                    dst_xx = self.sums[point + "_xx"]
+                    v_s, xx_s = slab.slot(point, layer)
+                    dst_v[half, layer].add_(_safe_to(v_s, dst_v.device, dst_v.dtype))
+                    dst_xx[half, layer].add_(_safe_to(xx_s, dst_xx.device, dst_xx.dtype))
+            slab.reset()
+        overflow = getattr(self, "_doc_staged_overflow", None)
+        if overflow:
+            if accumulate:
+                for (point, half, layer), (v_c, xx_c) in overflow.items():
+                    dst_v = self.sums[point]
+                    dst_xx = self.sums[point + "_xx"]
+                    dst_v[half, layer].add_(_safe_to(v_c, dst_v.device, dst_v.dtype))
+                    dst_xx[half, layer].add_(_safe_to(xx_c, dst_xx.device, dst_xx.dtype))
+            overflow.clear()
+        pending_counts = getattr(self, "_pending_counts", None)
+        if pending_counts:
+            if accumulate:
+                for half, n_positions, n_docs in pending_counts:
+                    self.record_count(half, n_positions, n_docs=n_docs)
+            pending_counts.clear()
 
     def state(
         self,
@@ -192,6 +336,11 @@ class Sums:
         self.n_layers = int(self.sums["mid"].shape[1])
         self.d = int(self.sums["mid"].shape[2])
         self._async_ring = None
+        self._mps_unstaged = {}
+        self._mps_staged_doc = {}
+        self._stage_slab = None
+        self._doc_staged_overflow = {}
+        self._pending_counts = []
         return self
 
     def merge(self, other: Sums) -> Sums:
@@ -210,7 +359,16 @@ class Sums:
         self.sums["n"][half] += float(n_positions)
         self.n_docs[half] += int(n_docs)
 
-    def add(self, point: str, layer: int, x: torch.Tensor, half: int, centre: bool = False) -> None:
+    def add(
+        self,
+        point: str,
+        layer: int,
+        x: torch.Tensor,
+        half: int,
+        centre: bool = False,
+        *,
+        staged: bool = False,
+    ) -> None:
         """Accumulate normalized residual rows ``x`` ``[..., d]`` at ``(point, layer)`` into ``half``."""
         dst = self.sums[point]
         dev = dst.device
@@ -224,30 +382,104 @@ class Sums:
         v = v * torch.rsqrt(v.pow(2).mean(dim=-1, keepdim=True).clamp_min(TINY))
         v_sum = v.sum(dim=0)
         xx = v.T @ v
+        key = (point, int(half), int(layer))
+        if x.device.type == "mps" and dev.type == "cpu":
+            attr = "_mps_staged_doc" if staged else "_mps_unstaged"
+            bucket = getattr(self, attr, None)
+            if bucket is None:
+                bucket = {}
+                setattr(self, attr, bucket)
+            prev = bucket.get(key)
+            if prev is None:
+                bucket[key] = (v_sum, xx)
+            else:
+                prev[0].add_(v_sum)
+                prev[1].add_(xx)
+            # Bound MPS staging memory (~512 MiB); flush batched chunk if large.
+            if len(bucket) * self.d * self.d * 4 >= (512 << 20):
+                self._flush_mps_bucket(bucket, accumulate=True, into_stage=staged)
+            return
+        if staged:
+            slab = self._get_stage_slab()
+            if x.device.type == "cuda" and slab.device.type == "cpu":
+                r_key = (x.device, self.d, dt)
+                ring = getattr(self, "_async_ring", None)
+                if ring is None or ring.key != r_key:
+                    if ring is not None:
+                        ring.flush(accumulate=True)
+                    ring = _SumsAsyncRing(x.device, self.d, dt)
+                    self._async_ring = ring
+                ihalf = int(half)
+                ilayer = int(layer)
+                if slab.active_half is None or slab.active_half == ihalf:
+                    slab.active_half = ihalf
+                    slot_key = (point, ilayer)
+                    dst_v, dst_xx = slab.slot(point, ilayer)
+                    overwrite = slot_key not in slab.touched
+                    slab.touched.add(slot_key)
+                    ring.enqueue(v_sum, xx, dst_v, dst_xx, staged=True, overwrite=overwrite)
+                    return
+                overflow = getattr(self, "_doc_staged_overflow", None)
+                if overflow is None:
+                    overflow = {}
+                    self._doc_staged_overflow = overflow
+                pair = overflow.get(key)
+                if pair is None:
+                    pair = (
+                        torch.empty(self.d, device=slab.device, dtype=dt),
+                        torch.empty(self.d, self.d, device=slab.device, dtype=dt),
+                    )
+                    overflow[key] = pair
+                    overwrite = True
+                else:
+                    overwrite = False
+                ring.enqueue(v_sum, xx, pair[0], pair[1], staged=True, overwrite=overwrite)
+                return
+            self._stage_write(point, int(half), int(layer), v_sum, xx)
+            return
         if x.device.type == "cuda" and dev.type == "cpu":
-            key = (x.device, self.d, dt)
+            r_key = (x.device, self.d, dt)
             ring = getattr(self, "_async_ring", None)
-            if ring is None or ring.key != key:
+            if ring is None or ring.key != r_key:
                 if ring is not None:
                     ring.flush(accumulate=True)
                 ring = _SumsAsyncRing(x.device, self.d, dt)
                 self._async_ring = ring
-            ring.enqueue(v_sum, xx, self.sums[point][half, layer], self.sums[point + "_xx"][half, layer])
+            ring.enqueue(
+                v_sum,
+                xx,
+                self.sums[point][half, layer],
+                self.sums[point + "_xx"][half, layer],
+                staged=False,
+                overwrite=False,
+            )
             return
         self.sums[point][half, layer].add_(_safe_to(v_sum, dev, dt))
         self.sums[point + "_xx"][half, layer].add_(_safe_to(xx, dev, dt))
 
-    def cov_callback(self, half: int) -> CovCallback:
-        """Create a :data:`relp.layers.CovCallback` fused into ``relp.linearize`` for one document."""
+    def cov_callback(self, half: int, *, staged: bool = False) -> CovCallback:
+        """Create a :data:`relp.layers.CovCallback` fused into ``relp.linearize`` for one document.
+
+        When ``staged=True``, sums and document/position counts are staged and only committed on
+        :meth:`flush(accumulate=True)` (discarded on :meth:`flush(accumulate=False)`).
+        """
         counted = False
 
         def _cb(point: str, layer: int, x: torch.Tensor, centre: bool) -> None:
             nonlocal counted
             if x.numel() == 0:
                 return
-            self.add(point, layer, x, half, centre=centre)
+            self.add(point, layer, x, half, centre=centre, staged=staged)
             if not counted:
-                self.record_count(half, int(x.reshape(-1, self.d).shape[0]), n_docs=1)
+                n_pos = int(x.reshape(-1, self.d).shape[0])
+                if staged:
+                    pending = getattr(self, "_pending_counts", None)
+                    if pending is None:
+                        pending = []
+                        self._pending_counts = pending
+                    pending.append((half, n_pos, 1))
+                else:
+                    self.record_count(half, n_pos, n_docs=1)
                 counted = True
 
         return _cb
@@ -294,16 +526,18 @@ class Sums:
         src_m = self.sums[point]
         src_xx = self.sums[f"{point}_xx"]
         L = int(src_m.shape[1])
+        if L == 0:
+            return []
         if not (n0 > 0.0 and n1 > 0.0):
             return [float("nan")] * L
         work = f64_device(src_m.device)
         n = n0 + n1
-        out: list[float] = []
+        ratios: list[torch.Tensor] = []
         for l in range(L):
-            s_m0 = src_m[0, l].to(work).double()
-            s_m1 = src_m[1, l].to(work).double()
-            s_xx0 = src_xx[0, l].to(work).double()
-            s_xx1 = src_xx[1, l].to(work).double()
+            s_m0 = _safe_to(src_m[0, l], work, torch.float64)
+            s_m1 = _safe_to(src_m[1, l], work, torch.float64)
+            s_xx0 = _safe_to(src_xx[0, l], work, torch.float64)
+            s_xx1 = _safe_to(src_xx[1, l], work, torch.float64)
             m0 = s_m0 / n0
             m1 = s_m1 / n1
             mm = (s_m0 + s_m1) / n
@@ -313,8 +547,8 @@ class Sums:
             c0 = 0.5 * (c0 + c0.T)
             c1 = 0.5 * (c1 + c1.T)
             cm = 0.5 * (cm + cm.T)
-            out.append(float(((c0 - c1).norm() / cm.norm().clamp_min(TINY)).item()))
-        return out
+            ratios.append((c0 - c1).norm() / cm.norm().clamp_min(TINY))
+        return [float(x) for x in torch.stack(ratios).cpu().tolist()]
 
 
 @torch.no_grad()
@@ -324,6 +558,7 @@ def from_cov(
     *,
     floor_frac: float = COV_FLOOR,
     device: torch.device | str | None = None,
+    out_device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build ``(S, L, L_inv)`` from full residual covariance ``cov`` ``[d, d]`` and optional norm weight ``gamma`` ``[d]``.
 
@@ -332,11 +567,11 @@ def from_cov(
     (``L @ L.T == S``) and ``L_inv`` (``L_inv @ L == I``, ``L_inv.T @ L_inv == S^{-1}``).
     Eigendecomposition runs in FP64 in the unit-free norm frame.
     """
-    ref_dev = cov.device
+    ref_dev = cov.device if out_device is None else torch.device(out_device)
     out_dt = _out_dtype(cov.dtype, ref_dev)
     d = int(cov.shape[0])
-    work = _eigh_device(ref_dev, device)
-    cov_d = cov.detach().to(work).double()
+    work = _eigh_device(cov.device, device)
+    cov_d = _safe_to(cov.detach(), work, torch.float64)
     cov_d = 0.5 * (cov_d + cov_d.T)
 
     if gamma is None:
@@ -344,7 +579,7 @@ def from_cov(
         inv_g = gd
         sig_y = cov_d
     else:
-        g_abs = gamma.detach().to(work).double().abs()
+        g_abs = _safe_to(gamma.detach(), work, torch.float64).abs()
         floor_g = (1e-6 * g_abs.median()).clamp_min(TINY)
         gd = g_abs.clamp_min(floor_g)
         inv_g = 1.0 / gd
@@ -355,22 +590,22 @@ def from_cov(
     lam, U = torch.linalg.eigh(sig_y)
     del sig_y
     lam = lam.clamp_min(0.0)
-    fl = max(float(floor_frac) * float(lam.mean().item()), TINY)
+    fl = (lam.mean() * float(floor_frac)).clamp_min(TINY)
     lam_f = lam + fl
 
     S = (U * lam_f.sqrt()) @ U.T
     S.mul_(inv_g[:, None]).mul_(inv_g[None, :])
     S = 0.5 * (S + S.T)
-    S_out = S.to(dtype=out_dt).to(device=ref_dev)
+    S_out = _safe_to(S, ref_dev, out_dt)
     del S
 
     L = inv_g[:, None] * (U * lam_f.pow(0.25))
-    L_out = L.to(dtype=out_dt).to(device=ref_dev)
+    L_out = _safe_to(L, ref_dev, out_dt)
     del L
 
     L_inv = (lam_f.pow(-0.25)[:, None] * U.T) * gd[None, :]
     del U, lam, lam_f
-    L_inv_out = L_inv.to(dtype=out_dt).to(device=ref_dev)
+    L_inv_out = _safe_to(L_inv, ref_dev, out_dt)
     del L_inv
     setattr(S_out, "_metric_pack", (L_out, L_inv_out))
     return S_out, L_out, L_inv_out
@@ -383,11 +618,11 @@ def unpack_metric(
     device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(L, L_inv)`` satisfying ``L @ L.T == s2`` and ``L_inv @ L == I``."""
-    pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(s2, "_metric_pack", None)
-    if pack is not None and pack[0].device == s2.device and pack[0].dtype == s2.dtype:
-        return pack
     dev = s2.device
     out_dt = _out_dtype(s2.dtype, dev)
+    pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(s2, "_metric_pack", None)
+    if pack is not None and pack[0].device == dev and pack[0].dtype == out_dt:
+        return pack
     work = _eigh_device(dev, device)
     sd = s2.detach().to(work).double()
     sd = 0.5 * (sd + sd.T)
@@ -462,6 +697,7 @@ def polar_matrix(
     sigma_out: torch.Tensor,
     *,
     device: torch.device | str | None = None,
+    out_device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """``[d, d]`` zero-tuning embedding-Gram polar whitener ``(K Gamma_E K^T + nu_bar_S * I)^{-1/2}``.
 
@@ -469,44 +705,50 @@ def polar_matrix(
     normalized to unit mean diagonal. Strictly orthogonal-frame equivariant
     (``K -> Q K, sigma_out -> Q sigma_out Q^T`` maps ``P -> Q P Q^T``).
     """
-    ref_dev = K.device
+    ref_dev = K.device if out_device is None else torch.device(out_device)
     out_dt = _out_dtype(K.dtype, ref_dev)
-    work = _eigh_device(ref_dev, device)
+    work = _eigh_device(K.device, device)
 
-    kd = K.detach().to(work).double()
-    gE = gram.detach().to(work).double()
+    kd = _safe_to(K.detach(), work, torch.float64)
+    gE = _safe_to(gram.detach(), work, torch.float64)
     P = (kd @ gE) @ kd.T
     del gE
     P = 0.5 * (P + P.T)
 
-    tr_kk = float(kd.pow(2).sum().item())
+    tr_kk_t = kd.pow(2).sum()
     del kd
-    tr_p = float(P.diagonal().sum().item())
-    if tr_kk > 0.0 and tr_p > 0.0 and bool((sigma_out != 0).any().item()):
-        alpha_e = tr_p / tr_kk
-        nu_bar = alpha_e * psd_trace_mean(sigma_out, device=work)
+    tr_p_t = P.diagonal().sum()
+    sig_d = _safe_to(sigma_out.detach(), work, torch.float64)
+    has_sig_t = (sig_d != 0).any().to(dtype=torch.float64)
+    if work.type != "cpu":
+        tr_kk, tr_p, has_sig = torch.stack((tr_kk_t, tr_p_t, has_sig_t)).cpu().tolist()
     else:
-        nu_bar = 0.0
+        tr_kk = float(tr_kk_t.item())
+        tr_p = float(tr_p_t.item())
+        has_sig = float(has_sig_t.item())
+    if tr_kk > 0.0 and tr_p > 0.0 and has_sig > 0.0:
+        alpha_e = tr_p / tr_kk
+        nu_bar_t = torch.linalg.eigvalsh(0.5 * (sig_d + sig_d.T)).clamp_min(0.0).mean() * alpha_e
+    else:
+        nu_bar_t = torch.zeros((), device=work, dtype=torch.float64)
+    del sig_d
 
     kap, U = torch.linalg.eigh(P)
     del P
     kap = kap.clamp_min(0.0)
-    max_k = float(kap[-1].item()) if kap.numel() > 0 else 0.0
-    eps = max(1e-30, max_k * TINY)
-    if nu_bar > 0.0:
-        inv_sqrt = (kap + nu_bar).clamp_min(eps).rsqrt()
-    elif max_k > 1e-30:
-        # Moore-Penrose pseudoinverse square root: zero exact nullspace modes rather than 10^6x blowup.
-        inv_sqrt = torch.where(kap > eps, kap.clamp_min(eps).rsqrt(), torch.zeros_like(kap))
-    else:
-        inv_sqrt = torch.ones_like(kap)
+    max_k = kap[-1] if kap.numel() > 0 else torch.zeros((), device=work, dtype=torch.float64)
+    eps = (max_k * TINY).clamp_min(1e-30)
+    inv_nu = (kap + nu_bar_t).clamp_min(eps).rsqrt()
+    inv_mp = torch.where(kap > eps, kap.clamp_min(eps).rsqrt(), torch.zeros_like(kap))
+    inv_zero = torch.where(max_k > 1e-30, inv_mp, torch.ones_like(kap))
+    inv_sqrt = torch.where(nu_bar_t > 0.0, inv_nu, inv_zero)
 
     M = (U * inv_sqrt.unsqueeze(0)) @ U.T
     del U, kap, inv_sqrt
     M = 0.5 * (M + M.T)
     md = M.diagonal().mean().clamp_min(1e-30)
     M.div_(md)
-    return M.to(dtype=out_dt).to(device=ref_dev)
+    return _safe_to(M, ref_dev, out_dt)
 
 
 @torch.no_grad()
@@ -557,24 +799,44 @@ def readout_gram(
     if final_norm_weight is not None:
         g_w = _safe_to(final_norm_weight.detach(), mm_dev, mm_dt)
 
+    # Chan's parallel chunk-mean centering avoids catastrophic FP32 cancellation when W_U / W_E
+    # has a non-zero shared mean, while keeping single-pass O(d^2) memory in FP64.
     gram = torch.zeros(d, d, dtype=torch.float64, device=acc_dev)
-    total = torch.zeros(d, dtype=torch.float64, device=acc_dev)
+    mean_acc = torch.zeros(d, dtype=torch.float64, device=acc_dev)
+    n_acc = 0
     with no_tf32():
         for s in range(0, n_rows, step):
             e = min(n_rows, s + step)
+            n_c = e - s
             block = W_U[s:e] if row_idx is None else W_U.index_select(0, row_idx[s:e])
-            u = block.detach().to(device=mm_dev, dtype=mm_dt)
+            u = _safe_to(block.detach(), mm_dev, mm_dt)
             if g_w is not None:
                 u = u * g_w
             if centred:
                 u = u - u.mean(dim=-1, keepdim=True)
-            g_c = u.T @ u
-            t_c = u.sum(dim=0)
-            gram.add_(g_c.to(acc_dev).double())
-            total.add_(t_c.to(acc_dev).double())
+            mu_c = u.mean(dim=0)
+            uc = u - mu_c
+            g_c = uc.T @ uc
+            g_c64 = _safe_to(g_c, acc_dev, torch.float64)
+            mu_c64 = _safe_to(mu_c, acc_dev, torch.float64)
+            if n_acc == 0:
+                gram.copy_(g_c64)
+                mean_acc.copy_(mu_c64)
+                n_acc = n_c
+            else:
+                n_new = n_acc + n_c
+                delta = mu_c64 - mean_acc
+                gram.add_(g_c64)
+                gram.add_(torch.outer(delta, delta), alpha=float(n_acc * n_c) / float(n_new))
+                mean_acc.add_(delta, alpha=float(n_c) / float(n_new))
+                n_acc = n_new
 
-    mean = total / float(n_rows)
-    out = gram - float(n_rows) * torch.outer(mean, mean)
+    out = gram
+    if centred:
+        # Explicitly zero the exact LayerNorm all-ones nullspace mode in FP64 so FP32 rounding
+        # dust (~1e-7 * max_k) cannot blow up Moore-Penrose pseudoinverse square roots.
+        out = out - out.mean(dim=-1, keepdim=True)
+        out = out - out.mean(dim=-2, keepdim=True)
     return 0.5 * (out + out.T)
 
 
@@ -598,6 +860,7 @@ def read_metric_matrix(
     sigma_in: torch.Tensor,
     *,
     device: torch.device | str | None = None,
+    out_device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """``[d, d]`` zero-tuning R-lens read metric ``G = L (L^T Q L + nu_bar_R * I)^{-1/2} L^T``.
 
@@ -606,45 +869,49 @@ def read_metric_matrix(
     with ``alpha_U = tr(L^T Q L) / tr(L^T J^T J L)`` is the strictly coordinate-scale-invariant
     Hessian trace noise floor. Normalized to unit median diagonal.
     """
-    ref_dev = J.device
+    ref_dev = J.device if out_device is None else torch.device(out_device)
     out_dt = _out_dtype(J.dtype, ref_dev)
-    work = _eigh_device(ref_dev, device)
+    work = _eigh_device(J.device, device)
 
     pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(S_metric, "_metric_pack", None)
     if pack is not None:
-        L = pack[0].detach().to(work).double()
+        L = _safe_to(pack[0].detach(), work, torch.float64)
     else:
-        L = unpack_metric(S_metric, device=device)[0].detach().to(work).double()
+        L = _safe_to(unpack_metric(S_metric, device=device)[0].detach(), work, torch.float64)
 
-    JL = J.detach().to(work).double() @ L
-    Qs = (JL.T @ gram.detach().to(work).double()) @ JL
+    JL = _safe_to(J.detach(), work, torch.float64) @ L
+    Qs = (JL.T @ _safe_to(gram.detach(), work, torch.float64)) @ JL
     Qs = 0.5 * (Qs + Qs.T)
 
-    tr_jj_wh = float(JL.pow(2).sum().item())
+    tr_jj_wh_t = JL.pow(2).sum()
     del JL
-    tr_qs = float(Qs.diagonal().sum().item())
-    if tr_jj_wh > 0.0 and tr_qs > 0.0 and bool((sigma_in != 0).any().item()):
+    tr_qs_t = Qs.diagonal().sum()
+    sig_d = _safe_to(sigma_in.detach(), work, torch.float64)
+    has_sig_t = (sig_d != 0).any().to(dtype=torch.float64)
+    if work.type != "cpu":
+        tr_jj_wh, tr_qs, has_sig = torch.stack((tr_jj_wh_t, tr_qs_t, has_sig_t)).cpu().tolist()
+    else:
+        tr_jj_wh = float(tr_jj_wh_t.item())
+        tr_qs = float(tr_qs_t.item())
+        has_sig = float(has_sig_t.item())
+    if tr_jj_wh > 0.0 and tr_qs > 0.0 and has_sig > 0.0:
         alpha_u = tr_qs / tr_jj_wh
-        sig_d = sigma_in.detach().to(work).double()
         N_wh = (L.T @ sig_d) @ L
-        del sig_d
-        nu_bar = alpha_u * psd_trace_mean(N_wh, device=work)
+        nu_bar_t = torch.linalg.eigvalsh(0.5 * (N_wh + N_wh.T)).clamp_min(0.0).mean() * alpha_u
         del N_wh
     else:
-        nu_bar = 0.0
+        nu_bar_t = torch.zeros((), device=work, dtype=torch.float64)
+    del sig_d
 
     kap, U = torch.linalg.eigh(Qs)
     del Qs
     kap = kap.clamp_min(0.0)
-    max_k = float(kap[-1].item()) if kap.numel() > 0 else 0.0
-    eps = max(1e-30, max_k * TINY)
-    if nu_bar > 0.0:
-        inv_sqrt = (kap + nu_bar).clamp_min(eps).rsqrt()
-    elif max_k > 1e-30:
-        # Moore-Penrose pseudoinverse square root: zero exact nullspace modes (e.g. LayerNorm mean mode).
-        inv_sqrt = torch.where(kap > eps, kap.clamp_min(eps).rsqrt(), torch.zeros_like(kap))
-    else:
-        inv_sqrt = torch.ones_like(kap)
+    max_k = kap[-1] if kap.numel() > 0 else torch.zeros((), device=work, dtype=torch.float64)
+    eps = (max_k * TINY).clamp_min(1e-30)
+    inv_nu = (kap + nu_bar_t).clamp_min(eps).rsqrt()
+    inv_mp = torch.where(kap > eps, kap.clamp_min(eps).rsqrt(), torch.zeros_like(kap))
+    inv_zero = torch.where(max_k > 1e-30, inv_mp, torch.ones_like(kap))
+    inv_sqrt = torch.where(nu_bar_t > 0.0, inv_nu, inv_zero)
 
     LU = L @ U
     del L, U, kap
@@ -653,10 +920,9 @@ def read_metric_matrix(
     G = 0.5 * (G + G.T)
     diag_g = G.diagonal()
     med = diag_g.median()
-    if float(med.item()) <= 1e-30:
-        med = diag_g.mean().clamp_min(1e-30)
+    med = torch.where(med > 1e-30, med, diag_g.mean().clamp_min(1e-30))
     G.div_(med)
-    return G.to(dtype=out_dt).to(device=ref_dev)
+    return _safe_to(G, ref_dev, out_dt)
 
 
 polar = polar_matrix
@@ -735,12 +1001,22 @@ class RSLenses:
         tuple[tuple[weakref.ref[torch.Tensor], ...], dict[tuple[str, int], torch.Tensor]],
     ] = field(default_factory=OrderedDict, repr=False)
     _basis_gram_cache: dict[tuple[Any, ...], torch.Tensor] = field(default_factory=dict, init=False, repr=False)
-    _last_sw: tuple[tuple[Any, ...], tuple[str, int], torch.Tensor | None] | None = field(
-        default=None, init=False, repr=False
-    )
-    _last_rr: tuple[tuple[Any, ...], tuple[str, int], torch.Tensor | None] | None = field(
-        default=None, init=False, repr=False
-    )
+    _last_sw: tuple[
+        tuple[Any, ...],
+        tuple[str, int],
+        torch.device,
+        torch.Tensor | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+        int,
+    ] | None = field(default=None, init=False, repr=False)
+    _last_rr: tuple[
+        tuple[Any, ...],
+        tuple[str, int],
+        torch.device,
+        torch.Tensor | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+        int,
+    ] | None = field(default=None, init=False, repr=False)
     _last_sr: tuple[tuple[str, int], torch.device, torch.Tensor] | None = field(
         default=None, init=False, repr=False
     )
@@ -955,29 +1231,87 @@ class RSLenses:
             return ("mid", li)
         return (point, li)
 
-    def r_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
-        """Cached two-sided ``trace_floor`` conditioned R-lens ``[d, d]`` at canonical ``(point, l)``."""
+    def _r_conditioned_pair(
+        self,
+        point: str,
+        l: int,
+        *,
+        device: torch.device | str | None = None,
+        run_dev: torch.device | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(Rc_on_self_dev, Rc_on_run_dev)`` avoiding GPU->CPU->GPU round-trips."""
         key = self._canon_r_key(point, l)
         cached = self._r_cond_cache.get(key)
         if cached is not None:
-            return cached
+            r_dev = cached.device if run_dev is None else run_dev
+            return cached, self._to_run(cached, r_dev, cached.dtype)
         R = self._r_at(key[0], key[1])
         so, si = self._hr_at(key[0], key[1])
+        r_dev = R.device if run_dev is None else run_dev
+        if r_dev != R.device and device is not None and torch.device(device) == r_dev:
+            Rc_run = condition_trace_floor(R, so, si, sides="both", power=0.5, device=device, out_device=r_dev)
+            Rc_self = _safe_to(Rc_run, R.device, R.dtype)
+            self._r_cond_cache[key] = Rc_self
+            return Rc_self, Rc_run
         Rc = condition_trace_floor(R, so, si, sides="both", power=0.5, device=device)
         self._r_cond_cache[key] = Rc
-        return Rc
+        return Rc, self._to_run(Rc, r_dev, Rc.dtype)
 
-    def s_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
-        """Cached two-sided ``trace_floor`` conditioned S-lens ``[d, d_in]`` at canonical ``(point, l)``."""
+    def r_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
+        """Cached two-sided ``trace_floor`` conditioned R-lens ``[d, d]`` at canonical ``(point, l)``."""
+        return self._r_conditioned_pair(point, l, device=device)[0]
+
+    def _s_conditioned_pair(
+        self,
+        point: str,
+        l: int,
+        *,
+        device: torch.device | str | None = None,
+        run_dev: torch.device | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(Sc_on_self_dev, Sc_on_run_dev)`` avoiding GPU->CPU->GPU round-trips."""
         key = self._canon_s_key(point, l)
         cached = self._s_cond_cache.get(key)
         if cached is not None:
-            return cached
+            r_dev = cached.device if run_dev is None else run_dev
+            return cached, self._to_run(cached, r_dev, cached.dtype)
         S = self._s_at(key[0], key[1])
         so, si = self._hs_at(key[0], key[1])
+        r_dev = S.device if run_dev is None else run_dev
+        if r_dev != S.device and device is not None and torch.device(device) == r_dev:
+            Sc_run = condition_trace_floor(S, so, si, sides="both", power=0.5, device=device, out_device=r_dev)
+            Sc_self = _safe_to(Sc_run, S.device, S.dtype)
+            self._s_cond_cache[key] = Sc_self
+            return Sc_self, Sc_run
         Sc = condition_trace_floor(S, so, si, sides="both", power=0.5, device=device)
         self._s_cond_cache[key] = Sc
-        return Sc
+        return Sc, self._to_run(Sc, r_dev, Sc.dtype)
+
+    def s_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
+        """Cached two-sided ``trace_floor`` conditioned S-lens ``[d, d_in]`` at canonical ``(point, l)``."""
+        return self._s_conditioned_pair(point, l, device=device)[0]
+
+    def _s_metric_for_work(
+        self,
+        point: str,
+        l: int,
+        *,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Return metric tensor ready on ``device`` (avoiding CUDA->CPU->CUDA round-trip on first build)."""
+        li = self._check_layer(l, allow_end=(point == "in"))
+        key = ("in", li + 1) if point == "out" else (point, li)
+        cached = self._metric_cache.get(key)
+        if cached is not None:
+            return cached
+        cov, gamma = self._cov_gamma_at(key[0], key[1])
+        if device is not None and torch.device(device).type == "cuda" and cov.device != torch.device(device):
+            S_dev, _, _ = from_cov(cov, gamma, device=device, out_device=device)
+            self._metric_cache[key] = move_metric(S_dev, cov.device)
+            return S_dev
+        S, _, _ = from_cov(cov, gamma, device=device)
+        self._metric_cache[key] = S
+        return S
 
     def s_metric(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
         """Cached SPD residual metric ``S`` at canonical point ``('in', 'mid', 'out')`` and layer ``l``."""
@@ -1102,6 +1436,54 @@ class RSLenses:
             cache.popitem(last=False)
         return bucket
 
+    def _polar_for_run(
+        self,
+        point: str,
+        l: int,
+        W_E: torch.Tensor,
+        *,
+        kept: torch.Tensor | None = None,
+        run_dev: torch.device | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute/fetch ``polar`` returning ``(P_self, P_run)`` without GPU->CPU->GPU round-trips."""
+        if self.is_probed:
+            warnings.warn(
+                "polar() called on a rank-deficient probed RSLenses (is_probed=True); "
+                "polar whitening is approximate in the unprobed complement.",
+                UserWarning,
+                stacklevel=3,
+            )
+        w_key, gram, _ = self._gram_for(W_E, kept, None, False, use_default_fnw=False)
+        bucket = self._bucket_for(self._polar_cache, w_key, W_E, kept, None)
+        site_key = self._canon_s_key(point, l)
+        P = None if bucket is None else bucket.get(site_key)
+        if P is not None:
+            r_dev = P.device if run_dev is None else run_dev
+            return P, self._to_run(P, r_dev, P.dtype)
+        S = self._s_at(site_key[0], site_key[1])
+        hs_out, _ = self._hs_at(site_key[0], site_key[1])
+        gram_use = gram
+        if self.basis is not None and int(gram_use.shape[0]) == self.d_model:
+            cached_bg = self._basis_gram_cache.get(w_key)
+            if cached_bg is None:
+                B = _safe_to(self.basis.detach(), gram_use.device, gram_use.dtype)
+                cached_bg = (B @ gram_use) @ B.T
+                cached_bg = 0.5 * (cached_bg + cached_bg.T)
+                self._basis_gram_cache[w_key] = cached_bg
+            gram_use = cached_bg
+        eigh_dev = W_E.device if W_E.device.type == "cuda" else None
+        r_dev = S.device if run_dev is None else run_dev
+        if r_dev != S.device and eigh_dev is not None and r_dev == eigh_dev:
+            P_run = polar_matrix(S, gram_use, hs_out, device=eigh_dev, out_device=r_dev)
+            P = _safe_to(P_run, S.device, _out_dtype(S.dtype, S.device))
+            if bucket is not None:
+                bucket[site_key] = P
+            return P, P_run
+        P = polar_matrix(S, gram_use, hs_out, device=eigh_dev)
+        if bucket is not None:
+            bucket[site_key] = P
+        return P, self._to_run(P, r_dev, P.dtype)
+
     def polar(
         self,
         point: str,
@@ -1111,34 +1493,44 @@ class RSLenses:
         kept: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Cached zero-tuning embedding-Gram polar whitener ``polar_matrix(S, Gamma_E, HS_out)`` at ``(point, l)``."""
-        if self.is_probed:
-            warnings.warn(
-                "polar() called on a rank-deficient probed RSLenses (is_probed=True); "
-                "polar whitening is approximate in the unprobed complement.",
-                UserWarning,
-                stacklevel=2,
-            )
-        w_key, gram, _ = self._gram_for(W_E, kept, None, False, use_default_fnw=False)
-        bucket = self._bucket_for(self._polar_cache, w_key, W_E, kept, None)
-        site_key = self._canon_s_key(point, l)
-        P = None if bucket is None else bucket.get(site_key)
-        if P is None:
-            S = self._s_at(site_key[0], site_key[1])
-            hs_out, _ = self._hs_at(site_key[0], site_key[1])
-            gram_use = gram
-            if self.basis is not None and int(gram_use.shape[0]) == self.d_model:
-                cached_bg = self._basis_gram_cache.get(w_key)
-                if cached_bg is None:
-                    B = self.basis.detach().to(gram_use.device).to(gram_use.dtype)
-                    cached_bg = (B @ gram_use) @ B.T
-                    cached_bg = 0.5 * (cached_bg + cached_bg.T)
-                    self._basis_gram_cache[w_key] = cached_bg
-                gram_use = cached_bg
-            eigh_dev = W_E.device if W_E.device.type == "cuda" else None
-            P = polar_matrix(S, gram_use, hs_out, device=eigh_dev)
+        return self._polar_for_run(point, l, W_E, kept=kept)[0]
+
+    def _read_metric_for_run(
+        self,
+        point: str,
+        l: int,
+        W_U: torch.Tensor,
+        *,
+        kept: torch.Tensor | None = None,
+        final_norm_weight: torch.Tensor | None = None,
+        centred: bool | None = None,
+        run_dev: torch.device | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute/fetch ``read_metric`` returning ``(G_self, G_run)`` without GPU->CPU->GPU round-trips."""
+        use_centred = self.final_norm_centred if centred is None else centred
+        w_key, gram, fnw = self._gram_for(W_U, kept, final_norm_weight, use_centred, use_default_fnw=True)
+        bucket = self._bucket_for(self._read_metric_cache, w_key, W_U, kept, fnw)
+        site_key = self._canon_r_key(point, l)
+        G = None if bucket is None else bucket.get(site_key)
+        if G is not None:
+            r_dev = G.device if run_dev is None else run_dev
+            return G, self._to_run(G, r_dev, G.dtype)
+        R = self._r_at(site_key[0], site_key[1])
+        _, hr_in = self._hr_at(site_key[0], site_key[1])
+        eigh_dev = W_U.device if W_U.device.type == "cuda" else None
+        metric_pt = "mid" if site_key[0] == "attn" else site_key[0]
+        S_m = self._s_metric_for_work(metric_pt, site_key[1], device=eigh_dev)
+        r_dev = R.device if run_dev is None else run_dev
+        if r_dev != R.device and eigh_dev is not None and r_dev == eigh_dev:
+            G_run = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev, out_device=r_dev)
+            G = _safe_to(G_run, R.device, _out_dtype(R.dtype, R.device))
             if bucket is not None:
-                bucket[site_key] = P
-        return P
+                bucket[site_key] = G
+            return G, G_run
+        G = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev)
+        if bucket is not None:
+            bucket[site_key] = G
+        return G, self._to_run(G, r_dev, G.dtype)
 
     def read_metric(
         self,
@@ -1151,21 +1543,9 @@ class RSLenses:
         centred: bool | None = None,
     ) -> torch.Tensor:
         """Cached zero-tuning ``read_metric_matrix(R, S_metric, Gamma_U, HR_in)`` at canonical ``(point, l)``."""
-        use_centred = self.final_norm_centred if centred is None else centred
-        w_key, gram, fnw = self._gram_for(W_U, kept, final_norm_weight, use_centred, use_default_fnw=True)
-        bucket = self._bucket_for(self._read_metric_cache, w_key, W_U, kept, fnw)
-        site_key = self._canon_r_key(point, l)
-        G = None if bucket is None else bucket.get(site_key)
-        if G is None:
-            R = self._r_at(site_key[0], site_key[1])
-            _, hr_in = self._hr_at(site_key[0], site_key[1])
-            eigh_dev = W_U.device if W_U.device.type == "cuda" else None
-            metric_pt = "mid" if site_key[0] == "attn" else site_key[0]
-            S_m = self.s_metric(metric_pt, site_key[1], device=eigh_dev)
-            G = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev)
-            if bucket is not None:
-                bucket[site_key] = G
-        return G
+        return self._read_metric_for_run(
+            point, l, W_U, kept=kept, final_norm_weight=final_norm_weight, centred=centred
+        )[0]
 
     @staticmethod
     def _batch_run_dev(W_vocab: torch.Tensor, base_dev: torch.device, n_rows: int) -> torch.device:
@@ -1219,13 +1599,13 @@ class RSLenses:
         pt = self._resolve_read_point(site)
         site_key = self._canon_s_key(pt, l)
         eigh_dev = W_E.device if W_E.device.type == "cuda" else None
-        S = self.s_conditioned(site_key[0], site_key[1], device=eigh_dev)
-        run_dev = self._batch_run_dev(W_E, S.device, K)
+        run_dev = self._batch_run_dev(W_E, self.device, K)
         last_sr = self._last_sr
         if last_sr is not None and last_sr[0] == site_key and last_sr[1] == run_dev:
             S_r = last_sr[2]
         else:
-            S_r = self._to_run(S, run_dev, S.dtype)
+            S, S_r = self._s_conditioned_pair(site_key[0], site_key[1], device=eigh_dev, run_dev=run_dev)
+            S_r = self._to_run(S_r, run_dev, promote_work_dtype(S.dtype))
             if run_dev != S.device:
                 self._last_sr = (site_key, run_dev, S_r)
         pull = self._to_run(W_read, run_dev, S_r.dtype) @ S_r
@@ -1255,27 +1635,45 @@ class RSLenses:
         w_key = self._w_cache_key(W_E, kept, None, False)
         S = self._s_at(site_key[0], site_key[1])
         run_dev = self._batch_run_dev(W_E, S.device, K)
+        work_dt = promote_work_dtype(S.dtype)
         last = self._last_sw
-        if last is not None and last[0] == w_key and last[1] == site_key and last[2] is not None:
-            M_r = self._to_run(last[2], run_dev, S.dtype)
-            if M_r.device != last[2].device:
-                self._last_sw = (w_key, site_key, M_r)
+        same_entry = last is not None and last[0] == w_key and last[1] == site_key
+        if same_entry and last is not None and last[3] is not None:
+            M_r = self._to_run(last[3], run_dev, work_dt)
+            if M_r.device != last[3].device or M_r.dtype != last[3].dtype:
+                self._last_sw = (w_key, site_key, run_dev, M_r, None, last[5] + K)
             pull = self._to_run(W_write, run_dev, M_r.dtype) @ M_r
             return self._apply_embed(W_E, pull)
-        P = self.polar(site_key[0], site_key[1], W_E, kept=kept)
-        S_r = self._to_run(S, run_dev, S.dtype)
-        P_r = self._to_run(P, run_dev, S_r.dtype)
+        if same_entry and last is not None and last[2] == run_dev and last[4] is not None:
+            P_r, S_r = last[4]
+            cum_rows = last[5] + K
+            W_r = self._to_run(W_write, run_dev, S_r.dtype)
+            if K > int(S_r.shape[0]) or cum_rows > int(S_r.shape[0]) or K >= 256:
+                M_r = P_r.T @ S_r
+                pull = W_r @ M_r
+                if w_key in self._gram_cache:
+                    self._last_sw = (w_key, site_key, run_dev, M_r, None, cum_rows)
+            else:
+                pull = (W_r @ P_r.T) @ S_r
+                if w_key in self._gram_cache:
+                    self._last_sw = (w_key, site_key, run_dev, None, (P_r, S_r), cum_rows)
+            return self._apply_embed(W_E, pull)
+        _, P_r = self._polar_for_run(site_key[0], site_key[1], W_E, kept=kept, run_dev=run_dev)
+        S_r = self._to_run(S, run_dev, work_dt)
+        P_r = self._to_run(P_r, run_dev, S_r.dtype)
         W_r = self._to_run(W_write, run_dev, S_r.dtype)
-        repeat_hit = last is not None and last[0] == w_key and last[1] == site_key and K >= 256
+        cum_rows = (last[5] + K) if (same_entry and last is not None) else K
+        repeat_hit = same_entry and (K >= 256 or cum_rows > int(S_r.shape[0]))
         if K > int(S_r.shape[0]) or repeat_hit:
             M_r = P_r.T @ S_r
             pull = W_r @ M_r
             if w_key in self._gram_cache:
-                self._last_sw = (w_key, site_key, M_r)
+                self._last_sw = (w_key, site_key, run_dev, M_r, None, cum_rows)
         else:
             pull = (W_r @ P_r.T) @ S_r
             if w_key in self._gram_cache:
-                self._last_sw = (w_key, site_key, None)
+                pair = (P_r, S_r) if run_dev != S.device else None
+                self._last_sw = (w_key, site_key, run_dev, None, pair, cum_rows)
         return self._apply_embed(W_E, pull)
 
     def s_write(
@@ -1314,29 +1712,53 @@ class RSLenses:
         w_key = self._w_cache_key(W_U, kept, fnw, use_centred)
         R = self._r_at(site_key[0], site_key[1])
         run_dev = self._batch_run_dev(W_U, R.device, K)
+        work_dt = promote_work_dtype(R.dtype)
         last = self._last_rr
-        if last is not None and last[0] == w_key and last[1] == site_key and last[2] is not None:
-            M_r = self._to_run(last[2], run_dev, R.dtype)
-            if M_r.device != last[2].device:
-                self._last_rr = (w_key, site_key, M_r)
+        same_entry = last is not None and last[0] == w_key and last[1] == site_key
+        if same_entry and last is not None and last[3] is not None:
+            M_r = self._to_run(last[3], run_dev, work_dt)
+            if M_r.device != last[3].device or M_r.dtype != last[3].dtype:
+                self._last_rr = (w_key, site_key, run_dev, M_r, None, last[5] + K)
             vec = self._to_run(W_read, run_dev, M_r.dtype) @ M_r
             return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
-        G = self.read_metric(
-            site_key[0], site_key[1], W_U, kept=kept, final_norm_weight=final_norm_weight, centred=centred
+        if same_entry and last is not None and last[2] == run_dev and last[4] is not None:
+            G_r, R_r = last[4]
+            cum_rows = last[5] + K
+            W_r = self._to_run(W_read, run_dev, R_r.dtype)
+            if K > int(R_r.shape[1]) or cum_rows > int(R_r.shape[1]) or K >= 256:
+                M_r = G_r.T @ R_r.T
+                vec = W_r @ M_r
+                if w_key in self._gram_cache:
+                    self._last_rr = (w_key, site_key, run_dev, M_r, None, cum_rows)
+            else:
+                vec = (W_r @ G_r.T) @ R_r.T
+                if w_key in self._gram_cache:
+                    self._last_rr = (w_key, site_key, run_dev, None, (G_r, R_r), cum_rows)
+            return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
+        _, G_r = self._read_metric_for_run(
+            site_key[0],
+            site_key[1],
+            W_U,
+            kept=kept,
+            final_norm_weight=final_norm_weight,
+            centred=centred,
+            run_dev=run_dev,
         )
-        R_r = self._to_run(R, run_dev, R.dtype)
-        G_r = self._to_run(G, run_dev, R_r.dtype)
+        R_r = self._to_run(R, run_dev, work_dt)
+        G_r = self._to_run(G_r, run_dev, R_r.dtype)
         W_r = self._to_run(W_read, run_dev, R_r.dtype)
-        repeat_hit = last is not None and last[0] == w_key and last[1] == site_key and K >= 256
+        cum_rows = (last[5] + K) if (same_entry and last is not None) else K
+        repeat_hit = same_entry and (K >= 256 or cum_rows > int(R_r.shape[1]))
         if K > int(R_r.shape[1]) or repeat_hit:
             M_r = G_r.T @ R_r.T
             vec = W_r @ M_r
             if w_key in self._gram_cache:
-                self._last_rr = (w_key, site_key, M_r)
+                self._last_rr = (w_key, site_key, run_dev, M_r, None, cum_rows)
         else:
             vec = (W_r @ G_r.T) @ R_r.T
             if w_key in self._gram_cache:
-                self._last_rr = (w_key, site_key, None)
+                pair = (G_r, R_r) if run_dev != R.device else None
+                self._last_rr = (w_key, site_key, run_dev, None, pair, cum_rows)
         return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
 
     def r_read(
@@ -1376,13 +1798,13 @@ class RSLenses:
         pt = self._resolve_r_write_point(site)
         site_key = self._canon_r_key(pt, l)
         eigh_dev = W_U.device if W_U.device.type == "cuda" else None
-        R = self.r_conditioned(site_key[0], site_key[1], device=eigh_dev)
-        run_dev = self._batch_run_dev(W_U, R.device, K)
+        run_dev = self._batch_run_dev(W_U, self.device, K)
         last_rw = self._last_rw
         if last_rw is not None and last_rw[0] == site_key and last_rw[1] == run_dev:
             R_r = last_rw[2]
         else:
-            R_r = self._to_run(R, run_dev, R.dtype)
+            R, R_r = self._r_conditioned_pair(site_key[0], site_key[1], device=eigh_dev, run_dev=run_dev)
+            R_r = self._to_run(R_r, run_dev, promote_work_dtype(R.dtype))
             if run_dev != R.device:
                 self._last_rw = (site_key, run_dev, R_r)
         vec = self._to_run(W_write, run_dev, R_r.dtype) @ R_r.T
@@ -1452,7 +1874,7 @@ class RSLenses:
             is_1d = router_q.ndim == 1
             q2 = router_q.unsqueeze(0) if is_1d else router_q
             run_dev = self._batch_run_dev(W_U, G.device, int(q2.shape[0]))
-            G_r = self._to_run(G, run_dev, G.dtype)
+            G_r = self._to_run(G, run_dev, promote_work_dtype(G.dtype))
             vec = self._to_run(q2, run_dev, G_r.dtype) @ G_r.T
             out = self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
             return out.squeeze(0) if is_1d else out

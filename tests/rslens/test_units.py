@@ -283,3 +283,102 @@ def test_readout_kernels_layer_reads_null_share_footprint_and_copy_z() -> None:
     assert float(copy_score(X_copy, X_copy).item()) == pytest.approx(1.0, abs=1e-6)
     assert float(copy_score(X_copy, -X_copy).item()) == pytest.approx(-1.0, abs=1e-6)
     assert torch.allclose(own_token_z(A[:, 0], B[:, 0]), oz[:, 0], atol=1e-11)
+
+
+def test_units_m1_l3_p10_p17_regressions() -> None:
+    """Regressions for M1 (footprint_z token_ids keep mask), L3 (parallel ov_write scalar), P10/P17."""
+    torch.manual_seed(123)
+    V, d = 40, 12
+    # M1: footprint_z(..., token_ids=ids) masks dropped tokens to -inf matching full footprint_z[:, ids]
+    W_E = torch.randn(V, d, dtype=torch.float64) + 50.0  # large mean also tests shifted 1-pass EmbeddingStats!
+    keep = torch.arange(V) >= 5
+    stats = EmbeddingStats.build(W_E, keep=keep, scale=1.5, chunk=7)
+    covs = torch.randn(6, d, dtype=torch.float64)
+    full = footprint_z(covs, stats, chunk=7, cov_chunk=2)
+    ids = torch.tensor([0, 3, 5, 10, 4, 20])
+    sel = footprint_z(covs, stats, token_ids=ids)
+    assert torch.isneginf(sel[:, [0, 1, 4]]).all()
+    assert torch.isfinite(sel[:, [2, 3, 5]]).all()
+    assert torch.allclose(sel[:, [2, 3, 5]], full[:, [5, 10, 20]], atol=1e-11)
+
+    # Also check shifted 1-pass EmbeddingStats accuracy under huge mean (FP32)
+    W_E32 = (torch.randn(V, d, dtype=torch.float32) * 0.05 + 100.0)
+    stats32 = EmbeddingStats.build(W_E32, keep=keep, chunk=9)
+    e_ref = W_E32[keep].double()
+    e_ref_c = e_ref - e_ref.mean(dim=0, keepdim=True)
+    cov_ref = (e_ref_c.T @ e_ref_c) / float(e_ref.shape[0])
+    assert torch.allclose(stats32.cov.double(), cov_ref, atol=1e-5, rtol=1e-4)
+
+    # L3: ov_write_directions applies block.scalar when block.parallel=True, omits when parallel=False
+    Hq, Hk, hd = 4, 2, 3
+    wo = torch.randn(d, Hq * hd)
+    wv = torch.randn(Hk * hd, d)
+    attn = AttentionSpec(
+        wo=wo,
+        n_heads=Hq,
+        n_kv_heads=Hk,
+        head_dim=hd,
+        scaling=hd**-0.5,
+        wq=torch.randn(Hq * hd, d),
+        wk=torch.randn(Hk * hd, d),
+        wv=wv,
+    )
+    g1 = torch.rand(d) + 0.5
+    blk_seq = BlockSpec(layer_idx=0, mixer=attn, mlp=None, n1=NormSpec(weight=g1, centred=True), scalar=0.4, parallel=False)
+    blk_par = BlockSpec(layer_idx=0, mixer=attn, mlp=None, n1=NormSpec(weight=g1, centred=True), scalar=0.4, parallel=True)
+    w_seq = ov_write_directions(blk_seq)
+    w_par = ov_write_directions(blk_par)
+    assert torch.allclose(w_par, w_seq * 0.4, atol=1e-6)
+
+    # P17: GQA ov_value_read_directions with centred norm still matches post-expand modifiers exactly
+    v_read = ov_value_read_directions(blk_seq)
+    wv_exp = wv.view(Hk, hd, d).repeat_interleave(Hq // Hk, dim=0).reshape(Hq * hd, d)
+    wv_exp = wv_exp * g1[None, :]
+    wv_exp = wv_exp - wv_exp.mean(dim=-1, keepdim=True)
+    assert torch.allclose(v_read, wv_exp, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_units_mps_cpu_fp64_cross_device_safe_to() -> None:
+    """M2 regression: MPS <-> CPU FP64 cross-device calls in rslens.units must not crash."""
+    dev = torch.device("mps")
+    V, d, n = 32, 8, 6
+    vecs_mps = torch.randn(d, n, device=dev, dtype=torch.float32)
+    gamma_cpu64 = torch.rand(d, dtype=torch.float64) + 0.5
+    W_U_mps = torch.randn(V, d, device=dev, dtype=torch.float32)
+    W_U_cpu64 = W_U_mps.cpu().double()
+
+    assert torch.isfinite(rms_norm_columns(vecs_mps, gamma_cpu64)).all()
+    res = layer_reads(vecs_mps.cpu().double(), W_U_mps, gamma=gamma_cpu64, softcap=20.0, moments=True, k=4, kz=4)
+    assert torch.isfinite(res["probs"][1]).all() and torch.isfinite(res["skew"]).all()
+
+    nb_cpu64 = null_subspace(W_U_cpu64, gamma_cpu64, k_null=2)
+    assert torch.isfinite(null_share(vecs_mps, null_basis=nb_cpu64)).all()
+
+    stats_mps = EmbeddingStats.build(W_U_mps)
+    cov_cpu64 = torch.randn(3, d, dtype=torch.float64)
+    assert torch.isfinite(footprint_z(cov_cpu64, stats_mps)).all()
+
+
+def test_null_subspace_fp64_ill_conditioned_and_centre_nullspace() -> None:
+    """R2 H1 regression: null_subspace preserves FP64 precision on ill-conditioned W_U and projects out all-ones when centre=True."""
+    g = torch.Generator().manual_seed(2028)
+    V, d = 64, 16
+    U, _ = torch.linalg.qr(torch.randn(V, d, generator=g, dtype=torch.float64))
+    Q, _ = torch.linalg.qr(torch.randn(d, d, generator=g, dtype=torch.float64))
+    # Condition number 1e6: squaring in FP32 (1e12) wipes out the bottom singular direction, whereas FP64 preserves it.
+    sv = torch.logspace(0.0, -6.0, d, dtype=torch.float64)
+    W_U = (U * sv.unsqueeze(0)) @ Q.T
+    gamma = torch.ones(d, dtype=torch.float64)
+
+    nb = null_subspace(W_U, gamma, k_null=1, chunk=19)
+    assert nb.dtype == torch.float64
+    v_bot = Q[:, -1]
+    cos = float((nb[:, 0] @ v_bot).abs().item())
+    assert cos > 1.0 - 1e-7
+
+    # centre=True with large mean offset in FP32: all-ones direction must be recovered as the exact bottom singular vector.
+    W_U_32 = (torch.randn(V, d, generator=g, dtype=torch.float32) * 0.2 + 10.0)
+    nb_c = null_subspace(W_U_32, k_null=1, centre=True, chunk=19)
+    ones = torch.ones(d, dtype=torch.float32) / (d**0.5)
+    assert float((nb_c[:, 0] @ ones).abs().item()) > 1.0 - 1e-6

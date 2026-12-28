@@ -61,11 +61,20 @@ from relp.layers import (
     vjp,
 )
 from relp.layers.compose import _fp8_scale, _mlp_layer_vjp
-from relp.layers.norms import MLP_CHUNK, _dtype
+from relp.layers.mlp import _contract_rows
+from relp.layers.norms import MLP_CHUNK, _dtype, _pure_scale
 from relp.rules import Rules
 from relp.spec import DeltaNetSpec, DenseMLPSpec, NormSpec, StackSpec
 
-from rslens.hessian import HessianAccumulator, HessianSide, KernelBank, _avail_cuda_bytes, _safe_to, doc_hessian
+from rslens.hessian import (
+    HessianAccumulator,
+    HessianSide,
+    KernelBank,
+    _avail_cpu_bytes,
+    _avail_cuda_bytes,
+    _safe_to,
+    doc_hessian,
+)
 from rslens.metric import RSLenses, Sums
 
 log = logging.getLogger(__name__)
@@ -149,16 +158,18 @@ class Accumulator:
         b = self.sums[(target, 1)]
         w0, w1 = self.weights
         n_l = int(a.shape[0])
+        if n_l == 0:
+            return []
         if not (w0 > 0.0 and w1 > 0.0):
             return [float("nan")] * n_l
-        out: list[float] = []
+        ratios: list[torch.Tensor] = []
+        w_tot = w0 + w1
         for l in range(n_l):
             m0 = a[l] / w0
             m1 = b[l] / w1
-            mm = (a[l] + b[l]) / (w0 + w1)
-            denom = float(mm.norm().item())
-            out.append(float((m0 - m1).norm().item()) / max(denom, 1e-12))
-        return out
+            mm = (a[l] + b[l]) / w_tot
+            ratios.append((m0 - m1).norm() / mm.norm().clamp_min(1e-12))
+        return [float(x) for x in torch.stack(ratios).cpu().tolist()]
 
     def merge(self, other: Accumulator) -> Accumulator:
         """Merge ``other`` into ``self`` in place and return ``self``."""
@@ -167,6 +178,18 @@ class Accumulator:
                 f"Cannot merge Accumulators with different doc_weighting: "
                 f"{self.doc_weighting!r} vs {other.doc_weighting!r}"
             )
+        if set(self.sums.keys()) != set(other.sums.keys()):
+            raise ValueError(
+                f"Cannot merge Accumulators with different target keys: "
+                f"{sorted(self.sums.keys())!r} vs {sorted(other.sums.keys())!r}"
+            )
+        for key, tensor in other.sums.items():
+            dst = self.sums[key]
+            if dst.shape != tensor.shape:
+                raise ValueError(
+                    f"Cannot merge Accumulators with mismatched shape for {key!r}: "
+                    f"{tuple(dst.shape)} vs {tuple(tensor.shape)}"
+                )
         for key, tensor in other.sums.items():
             dst = self.sums[key]
             dst.add_(_safe_to(tensor, dst.device, dst.dtype))
@@ -809,7 +832,7 @@ def _row_weights(
                 return torch.zeros(N, device=device, dtype=work), 0.0
             return torch.full((N,), 1.0 / count, device=device, dtype=work), 1.0
         return torch.ones(N, device=device, dtype=work), count
-    base = mask.detach().to(device=device, dtype=work).reshape(N)
+    base = _safe_to(mask.detach(), device, work).reshape(N)
     count = float(base.sum().item())
     if doc_weighting == "equal":
         if count <= 0.0:
@@ -835,11 +858,37 @@ def _blocks(k: int, dim_batch: int, N: int = 128) -> list[tuple[int, int]]:
 
 def _contracts(maps: Sequence[Layer], tangents: int, d: int) -> bool:
     """Whether to use the layer-major contracted-MLP sweep."""
-    return (
-        tangents == d
-        and all(isinstance(m.mlp, (DenseMLP, MoE)) for m in maps)
-        and all(m.mix is not None for m in maps)
-    )
+    return tangents == d and bool(maps)
+
+
+def _contract_mlp_chunk(c: MLPChunk) -> torch.Tensor:
+    """Contract a non-FP8 dense MLP chunk into ``[n, d, d]`` matching ``mlp_bmm_jvp`` / ``mlp_bmm_vjp``."""
+    dt = c.mlp.wd.dtype
+    rescale = dt == torch.float16
+    fold_in = (not c.fp8) and _pure_scale(c.n2, rescale)
+    return _contract_rows(c.mlp, c.n2.a.to(dt) if (fold_in and c.n2 is not None) else None)
+
+
+def _alloc_cpu_stage(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    dev: torch.device,
+) -> torch.Tensor:
+    """Allocate a CPU staging buffer (pinned on CUDA for non-blocking D2H copies, falling back cleanly)."""
+    if dev.type == "cuda":
+        try:
+            return torch.empty(shape, device="cpu", dtype=dtype, pin_memory=True)
+        except RuntimeError:
+            pass
+    return torch.empty(shape, device="cpu", dtype=dtype)
+
+
+def _avail_mps_bytes() -> int | None:
+    if hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
+        rec = int(torch.mps.recommended_max_memory())
+        alloc = int(torch.mps.current_allocated_memory()) if hasattr(torch.mps, "current_allocated_memory") else 0
+        return max(0, rec - alloc)
+    return None
 
 
 def _fp8_rmax(w: torch.Tensor) -> torch.Tensor:
@@ -891,8 +940,12 @@ def _outer_tile(
     if _MAX_OUTER_DIRS is not None:
         cap = _MAX_OUTER_DIRS if cap is None else min(cap, _MAX_OUTER_DIRS)
     out = k_i
+    avail_bytes: int | None = None
     if dev.type == "cuda":
         avail_bytes = _avail_cuda_bytes(dev)
+    elif dev.type == "mps":
+        avail_bytes = _avail_mps_bytes()
+    if avail_bytes is not None:
         elem_bytes = torch.empty((), dtype=tdt).element_size()
         per_dir = max(1, int(n_bufs) * int(N) * int(d) * int(elem_bytes))
         raw_k = int((0.50 * float(avail_bytes)) // per_dir)
@@ -909,8 +962,21 @@ def _outer_tile(
     return out
 
 
+_MCache = dict[int, list[tuple[torch.Tensor, torch.Tensor | None]]]
+
+
+def _m_cache_bytes(m_cache: _MCache | None) -> int:
+    if not m_cache:
+        return 0
+    return sum(
+        int(m_t.numel()) * int(m_t.element_size())
+        for chunks in m_cache.values()
+        for m_t, _ in chunks
+    )
+
+
 def _outer_tile_evicting_cache(
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None,
+    m_cache: _MCache | None,
     k: int,
     N: int,
     d: int,
@@ -921,13 +987,13 @@ def _outer_tile_evicting_cache(
     *,
     max_outer_dirs: int | None = None,
 ) -> int:
-    """Compute ``k_outer``, evicting cached FP8 MLP weights if needed so cache never forces tiling."""
+    """Compute ``k_outer``, evicting cached MLP contractions if needed so cache never forces tiling."""
     k_outer = _outer_tile(k, N, d, n_bufs, tdt, dev, dim_batch, max_outer_dirs=max_outer_dirs)
     cap = max_outer_dirs
     if _MAX_OUTER_DIRS is not None:
         cap = _MAX_OUTER_DIRS if cap is None else min(cap, _MAX_OUTER_DIRS)
     target_k = k if cap is None else min(k, int(cap))
-    if m_cache and dev.type == "cuda" and k_outer < target_k:
+    if m_cache and dev.type in ("cuda", "mps") and k_outer < target_k:
         evicted = False
         for layer_id in sorted(m_cache.keys(), reverse=True):
             m_cache.pop(layer_id, None)
@@ -940,13 +1006,30 @@ def _outer_tile_evicting_cache(
     return k_outer
 
 
-def _can_cache_m(dev: torch.device, need_bytes: int, reserve_bytes: int = 0) -> bool:
-    if dev.type != "cuda":
+def _can_cache_m(
+    dev: torch.device,
+    need_bytes: int,
+    reserve_bytes: int = 0,
+    *,
+    cached_bytes: int = 0,
+) -> bool:
+    if dev.type == "cuda":
+        with torch.cuda.device(dev):
+            free_b, total_b = torch.cuda.mem_get_info(dev)
+            avail_b = free_b + (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
+        return avail_b - need_bytes > max(8 << 30, int(total_b * 0.25), int(reserve_bytes))
+    if dev.type == "mps":
+        if hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
+            rec = int(torch.mps.recommended_max_memory())
+            alloc = int(torch.mps.current_allocated_memory()) if hasattr(torch.mps, "current_allocated_memory") else 0
+            avail_b = max(0, rec - alloc)
+            return avail_b - need_bytes > max(int(rec * 0.25), int(reserve_bytes))
         return False
-    with torch.cuda.device(dev):
-        free_b, total_b = torch.cuda.mem_get_info(dev)
-        avail_b = free_b + (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
-    return avail_b - need_bytes > max(8 << 30, int(total_b * 0.25), int(reserve_bytes))
+    avail_cpu = _avail_cpu_bytes()
+    return (
+        cached_bytes + need_bytes <= min(2 << 30, avail_cpu // 2)
+        and avail_cpu - (cached_bytes + need_bytes) > int(reserve_bytes)
+    )
 
 
 def _dequant_fp8(m8: torch.Tensor, s: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
@@ -975,26 +1058,81 @@ def _fp8_seed(holder: Any, device: torch.device) -> torch.Tensor:
     return s
 
 
+_COMPILE_FAILED: set[tuple[Callable[..., Any], str]] = set()
+
+
 @functools.cache
 def _compiled(step: Callable[..., Any]) -> Callable[..., Any]:
     if torch._dynamo.config.cache_size_limit < 64:
         torch._dynamo.config.cache_size_limit = 64
-    return torch.compile(step, dynamic=False)
+    return torch.compile(step, dynamic=True)
+
+
+@functools.cache
+def _compiled_with_fallback(step: Callable[..., Any], dev_type: str) -> Callable[..., Any]:
+    compiled_fn = _compiled(step)
+    key = (step, dev_type)
+    name = getattr(step, "__name__", repr(step))
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        if key in _COMPILE_FAILED:
+            return step(*args, **kwargs)
+        try:
+            return compiled_fn(*args, **kwargs)
+        except RuntimeError as exc:
+            if _is_oom(exc):
+                raise
+            _COMPILE_FAILED.add(key)
+            log.warning("rslens: compiled step %s failed on %s (%s); falling back to eager", name, dev_type, exc)
+            return step(*args, **kwargs)
+
+    return _wrapped
 
 
 def _should_compile(compile_steps: CompileSteps, device: torch.device, d: int) -> bool:
-    """Resolve ``compile_steps``: ``"auto"`` compiles on CUDA and on MPS when ``d >= 256``."""
+    """Resolve ``compile_steps``: ``"auto"`` compiles on CUDA (MPS eager beats Inductor and avoids Metal Dynamo crashes)."""
     if compile_steps == "auto":
-        if device.type == "cuda":
-            return True
-        if device.type == "mps":
-            return d >= 256
-        return False
+        return device.type == "cuda"
     return bool(compile_steps) and device.type in ("cuda", "mps")
 
 
 def _maybe_compile(step: Callable[..., Any], device: torch.device, enable: bool) -> Callable[..., Any]:
-    return _compiled(step) if (enable and device.type in ("cuda", "mps")) else step
+    if not (enable and device.type in ("cuda", "mps")):
+        return step
+    if (step, device.type) in _COMPILE_FAILED:
+        return step
+    return _compiled_with_fallback(step, device.type)
+
+
+def _input_read_mlp_step(m: Layer, G: torch.Tensor) -> torch.Tensor:
+    Gw = G * m.s if m.s is not None else G
+    if m.mlp is None:
+        return Gw
+    return Gw + _mlp_layer_vjp(m, _apply_gain(Gw, m.mlp_gain))
+
+
+def _input_read_mix_step(m: Layer, G: torch.Tensor) -> torch.Tensor:
+    if m.mix is None:
+        return G
+    return G + mix_vjp(m, _apply_gain(G, m.attn_gain))
+
+
+def _input_read_dn_step(m: Layer, G: torch.Tensor) -> torch.Tensor:
+    return _input_read_mix_step(m, G)
+
+
+def _input_read_par_step(m: Layer, G: torch.Tensor) -> torch.Tensor:
+    Gw = G * m.s if m.s is not None else G
+    out = Gw
+    if m.mlp is not None:
+        out = out + _mlp_layer_vjp(m, _apply_gain(Gw, m.mlp_gain))
+    if m.mix is not None:
+        out = out + mix_vjp(m, _apply_gain(Gw, m.attn_gain))
+    return out
+
+
+def _input_read_par_dn_step(m: Layer, G: torch.Tensor) -> torch.Tensor:
+    return _input_read_par_step(m, G)
 
 
 def _res_resident(model_or_spec: StackSpec | nn.Module, layer: int) -> None:
@@ -1313,10 +1451,51 @@ def _r_moe_par_step(m: Layer, Gb: torch.Tensor) -> torch.Tensor:
 
 
 # ---------------------------------------------------------------------------
-# Compiled BAR router & sublayer step kernels
+# Compiled BAR router & sublayer step kernels (fixed-arity + bmm vectorized)
 # ---------------------------------------------------------------------------
 
-def _bar_router_jvp_step(rmap: RouterMap, *srcs: torch.Tensor) -> torch.Tensor:
+def _bar_router_jvp_accum(
+    out: torch.Tensor,
+    t_s: torch.Tensor,
+    w_s: torch.Tensor,
+    u_s: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    work = out.dtype
+    ts = t_s.to(work)
+    return out + w_s[None, :, None] * ts, (ts * u_s[None]).sum(dim=-1)
+
+
+def _bar_router_jvp_finish(
+    out: torch.Tensor,
+    dls: torch.Tensor,
+    w: torch.Tensor,
+    vals: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    wdl = (w[None] * dls).sum(dim=-1, keepdim=True)
+    coeff = w[None] * (dls - wdl)
+    res = out + torch.bmm(coeff.transpose(0, 1), vals).transpose(0, 1)
+    return res.to(out_dtype)
+
+
+def _bar_router_jvp_sum_finish(
+    out: torch.Tensor,
+    dls: torch.Tensor,
+    w: torch.Tensor,
+    vals: torch.Tensor,
+    rw: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    wdl = (w[None] * dls).sum(dim=-1, keepdim=True)
+    coeff = w[None] * (dls - wdl)
+    res = out + torch.bmm(coeff.transpose(0, 1), vals).transpose(0, 1)
+    return res.to(out_dtype), (res * rw[None, :, None]).sum(dim=1)
+
+
+def _bar_router_jvp_step(
+    rmap: RouterMap,
+    *srcs: torch.Tensor,
+) -> torch.Tensor:
     return router_jvp(rmap, list(srcs)).to(srcs[0].dtype)
 
 
@@ -1334,25 +1513,42 @@ def _bar_reduce_rows(x: torch.Tensor, rw: torch.Tensor) -> torch.Tensor:
     return (x.to(work) * rw[None, :, None]).sum(dim=1)
 
 
-def _bar_router_vjp_step(rmap: RouterMap, g: torch.Tensor, *dsts: torch.Tensor) -> None:
-    """In-place reverse derivative through a BAR router into slots ``1 .. n_total - 1`` (slot 0 is ``e_tok``)."""
-    if not dsts:
-        return
+def _bar_router_vjp_coeffs(
+    rmap: RouterMap,
+    g: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute fixed-arity vectorized router VJP coefficients via a single ``torch.bmm``."""
     work = promote_work_dtype(g.dtype)
     gf = g.to(work)
     w = rmap.w.to(work)
     vals = rmap.vals.to(work)
     u = rmap.u.to(work)
-    n_total = len(dsts) + 1
-    gws = [(gf * vals[:, s][None]).sum(dim=-1) for s in range(n_total)]
-    wgw = w[:, 0][None] * gws[0]
-    for s in range(1, n_total):
-        wgw = wgw + w[:, s][None] * gws[s]
-    for s in range(1, n_total):
-        coeff = w[:, s][None] * (gws[s] - wgw)
-        delta = w[:, s][None, :, None] * gf + coeff.unsqueeze(-1) * u[:, s][None]
+    gws = torch.bmm(gf.transpose(0, 1), vals.mT).transpose(0, 1)
+    wgw = (gws * w[None]).sum(dim=-1, keepdim=True)
+    coeff = w[None] * (gws - wgw)
+    return gf, w, coeff, u
+
+
+def _bar_router_vjp_accum(
+    d_s: torch.Tensor,
+    gf: torch.Tensor,
+    w_s: torch.Tensor,
+    coeff_s: torch.Tensor,
+    u_s: torch.Tensor,
+) -> torch.Tensor:
+    work = gf.dtype
+    delta = w_s[None, :, None] * gf + coeff_s.unsqueeze(-1) * u_s[None]
+    return (d_s.to(work) + delta).to(d_s.dtype)
+
+
+def _bar_router_vjp_step(rmap: RouterMap, g: torch.Tensor, *dsts: torch.Tensor) -> None:
+    """In-place reverse derivative through a BAR router into slots ``1 .. n_total - 1`` (slot 0 is ``e_tok``)."""
+    if not dsts:
+        return
+    gf, w, coeff, u = _bar_router_vjp_coeffs(rmap, g)
+    for s in range(1, len(dsts) + 1):
         d_s = dsts[s - 1]
-        d_s.copy_((d_s.to(work) + delta).to(d_s.dtype))
+        d_s.copy_(_bar_router_vjp_accum(d_s, gf, w[:, s], coeff[:, :, s], u[:, s]))
 
 
 def _bar_passthru_vjp(g: torch.Tensor, dsts: list[torch.Tensor], sl: slice) -> None:
@@ -1518,7 +1714,7 @@ def _s_lens_bar(
     target_rows: torch.Tensor | None,
     source: int,
     consume: bool,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None,
+    m_cache: _MCache | None,
     fp8: bool,
     compile_steps: bool,
     cancel_check: Callable[[], None] | None,
@@ -1539,7 +1735,7 @@ def _s_lens_bar(
     tdt = _tangent_dtype(active_maps)
     work = promote_work_dtype(tdt)
     rw, w_doc = _row_weights(N, target_rows, acc.doc_weighting, dev, work)
-    src = None if source_rows is None else source_rows.detach().to(device=dev, dtype=work)[None, :, None]
+    src = None if source_rows is None else _safe_to(source_rows.detach(), dev, work)[None, :, None]
     if acc_hess is not None and acc_hess.doc_weighting != acc.doc_weighting:
         raise ValueError(
             f"acc_hess.doc_weighting ({acc_hess.doc_weighting!r}) != acc.doc_weighting ({acc.doc_weighting!r})"
@@ -1571,17 +1767,45 @@ def _s_lens_bar(
         log.warning("rslens: skipping BAR S-Hessian on tiled doc (k_outer=%d < d=%d)", k_outer, d)
         hess_active = False
 
+    local_m_cache: _MCache | None = m_cache if m_cache is not None else ({} if k_outer < k else None)
     seed = _fp8_seed(model_or_spec, dev) if fp8 else None
-    r_jvp = _maybe_compile(_bar_router_jvp_step, dev, compile_steps)
-    r_jvp_sum = _maybe_compile(_bar_router_jvp_sum_step, dev, compile_steps)
+    r_jvp_acc = _maybe_compile(_bar_router_jvp_accum, dev, compile_steps)
+    r_jvp_fin = _maybe_compile(_bar_router_jvp_finish, dev, compile_steps)
+    r_jvp_sum_fin = _maybe_compile(_bar_router_jvp_sum_finish, dev, compile_steps)
     r_red = _maybe_compile(_bar_reduce_rows, dev, compile_steps)
     mix_at_open = _maybe_compile(_s_bar_mix_open, dev, compile_steps)
     mix_at_add = _maybe_compile(_s_bar_mix_add, dev, compile_steps)
     mix_dn_open = _maybe_compile(_s_bar_dn_open, dev, compile_steps)
     mix_dn_add = _maybe_compile(_s_bar_dn_add, dev, compile_steps)
-    mlp_add = _maybe_compile(_s_bar_mlp_bmm_add if fp8 else _s_bar_mlp_add, dev, compile_steps)
+    mlp_add = _maybe_compile(_s_bar_mlp_add, dev, compile_steps)
+    mlp_bmm_add = _maybe_compile(_s_bar_mlp_bmm_add, dev, compile_steps)
     moe_add = _maybe_compile(_s_bar_moe_add, dev, compile_steps)
     dequant = _maybe_compile(_dequant_fp8, dev, compile_steps) if fp8 else None
+
+    def _run_bar_jvp(
+        rmap: RouterMap,
+        src_list: list[torch.Tensor],
+        sl: slice,
+        rw_t: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if len(src_list) == 1:
+            t0 = src_list[0][sl]
+            if rw_t is None:
+                return t0
+            return t0, r_red(t0, rw_t)
+        w_r = rmap.w.to(work)
+        u_r = rmap.u.to(work)
+        v_r = rmap.vals.to(work)
+        t0 = src_list[0][sl]
+        out_t = w_r[:, 0][None, :, None] * t0.to(work)
+        dls = [(t0.to(work) * u_r[:, 0][None]).sum(dim=-1)]
+        for s_i in range(1, len(src_list)):
+            out_t, dl_i = r_jvp_acc(out_t, src_list[s_i][sl], w_r[:, s_i], u_r[:, s_i])
+            dls.append(dl_i)
+        dls_t = torch.stack(dls, dim=-1)
+        if rw_t is None:
+            return r_jvp_fin(out_t, dls_t, w_r, v_r, t0.dtype)
+        return r_jvp_sum_fin(out_t, dls_t, w_r, v_r, rw_t, t0.dtype)
     doc_out = _DocOut(acc, kinds, half, dev, dirty=dirty)
     doc_hess = _DocHess(acc_hess, half, dev, dirty=dirty) if (hess_active and acc_hess is not None) else None
     bar_idx_map: dict[tuple[str, int], torch.Tensor | None] = (
@@ -1605,7 +1829,7 @@ def _s_lens_bar(
             X0 = (
                 _seed(o_b, N, d, o_start, dev, tdt)
                 if basis is None
-                else basis[o_start:o_end].detach().to(device=dev, dtype=tdt)[:, None].expand(o_b, N, d).contiguous()
+                else _safe_to(basis[o_start:o_end].detach(), dev, tdt)[:, None].expand(o_b, N, d).contiguous()
             )
             if src is not None:
                 X0.mul_(src.to(tdt))
@@ -1647,22 +1871,27 @@ def _s_lens_bar(
                                 cancel_check()
                             sl = slice(start, start + b)
                             if est is not None:
-                                b_t[sl], est[sl] = r_jvp_sum(m.r_attn, rw, *(t[sl] for t in attn_srcs))
+                                res_jvp = _run_bar_jvp(m.r_attn, attn_srcs, sl, rw)
+                                assert isinstance(res_jvp, tuple)
+                                b_t[sl], est[sl] = res_jvp
                             else:
-                                b_t[sl] = r_jvp(m.r_attn, *(t[sl] for t in attn_srcs))
+                                res_jvp = _run_bar_jvp(m.r_attn, attn_srcs, sl)
+                                assert isinstance(res_jvp, torch.Tensor)
+                                b_t[sl] = res_jvp
                         x_attn = b_t
                     if est is not None:
                         if "out" in kinds:
                             doc_out.add_cols("out", layer - 1, o_start, o_end, est.mT)
                         if doc_hess is not None and "out" in hess_targets:
                             assert kernels is not None
-                            W_out = kernels.get(("in", layer))
+                            W_out, w_pos = _kernel_and_pos(kernels, ("in", layer))
                             if W_out is not None:
                                 Si_r, So_r = doc_hessian(
                                     x_attn,
                                     est / w_doc,
                                     W_out,
                                     idx=bar_idx_map.get(("out", layer - 1)),
+                                    w_positions=w_pos,
                                 )
                                 doc_hess.add_many([("out", layer - 1)], So_r, Si_r, w_doc)
                                 del Si_r, So_r
@@ -1714,9 +1943,13 @@ def _s_lens_bar(
                             cancel_check()
                         sl = slice(start, start + b)
                         if est_mid is not None:
-                            b_t[sl], est_mid[sl] = r_jvp_sum(m.r_mlp, rw, *(t[sl] for t in mlp_srcs))
+                            res_jvp = _run_bar_jvp(m.r_mlp, mlp_srcs, sl, rw)
+                            assert isinstance(res_jvp, tuple)
+                            b_t[sl], est_mid[sl] = res_jvp
                         else:
-                            b_t[sl] = r_jvp(m.r_mlp, *(t[sl] for t in mlp_srcs))
+                            res_jvp = _run_bar_jvp(m.r_mlp, mlp_srcs, sl)
+                            assert isinstance(res_jvp, torch.Tensor)
+                            b_t[sl] = res_jvp
                     x_mlp = b_t
 
                 defer_mid = layer == 0
@@ -1726,13 +1959,14 @@ def _s_lens_bar(
                         doc_out.add_cols("mid", layer, o_start, o_end, est_mid.mT)
                     if doc_hess is not None and "mid" in hess_targets:
                         assert kernels is not None
-                        W_mid = kernels.get(("mid", layer))
+                        W_mid, w_pos = _kernel_and_pos(kernels, ("mid", layer))
                         if W_mid is not None:
                             Si_r, So_r = doc_hessian(
                                 x_mlp,
                                 est_mid / w_doc,
                                 W_mid,
                                 idx=bar_idx_map.get(("mid", layer)),
+                                w_positions=w_pos,
                             )
                             if defer_mid:
                                 mid_hess_pair = (So_r, Si_r)
@@ -1743,9 +1977,18 @@ def _s_lens_bar(
                 if isinstance(m.mlp, DenseMLP):
                     cached_m = (
                         None
-                        if m_cache is None
-                        else (m_cache.pop(layer, None) if consume_pass else m_cache.get(layer, None))
+                        if local_m_cache is None
+                        else (local_m_cache.pop(layer, None) if consume_pass else local_m_cache.get(layer, None))
                     )
+                    elem_m = 1 if fp8 else m.mlp.wd.element_size()
+                    cache_tile = (
+                        (local_m_cache is not None)
+                        and (cached_m is None)
+                        and (o_start == 0)
+                        and (k_outer < k)
+                        and _can_cache_m(dev, N * d * d * elem_m, cached_bytes=_m_cache_bytes(local_m_cache))
+                    )
+                    s_m_chunks: list[tuple[torch.Tensor, torch.Tensor | None]] | None = [] if cache_tile else None
                     chunk = _mlp_chunk(d, fp8, dev)
                     if fp8 and cached_m is None and seed is not None:
                         wd8: tuple[torch.Tensor, torch.Tensor] | None = cuda_kernels.sr_fp8(
@@ -1763,17 +2006,36 @@ def _s_lens_bar(
                             cancel_check()
                         r1 = min(r0 + chunk, N)
                         sub = slice_mlp(m, r0, r1)
-                        if fp8 and seed is not None:
-                            if cached_m is not None:
+                        if cached_m is not None:
+                            M_raw, sM = cached_m[ci]
+                            if sM is not None:
                                 assert dequant is not None
-                                M8, sM = cached_m[ci]
-                                M = dequant(M8, sM, m.mlp.wd.dtype)
+                                M = dequant(M_raw, sM, m.mlp.wd.dtype)
                             else:
-                                assert wd8 is not None
-                                M = contract_chunk_fp8(sub, seed, wd8, w_max)
-                            partial[:, r0:r1, :] = mlp_add(sub, M, x_mlp[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain)
+                                M = M_raw
+                            partial[:, r0:r1, :] = mlp_bmm_add(
+                                sub, M, x_mlp[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain
+                            )
+                        elif fp8 and seed is not None:
+                            assert wd8 is not None
+                            M = contract_chunk_fp8(sub, seed, wd8, w_max)
+                            if s_m_chunks is not None:
+                                s_m_chunks.append(cuda_kernels.sr_fp8(M, seed))
+                            partial[:, r0:r1, :] = mlp_bmm_add(
+                                sub, M, x_mlp[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain
+                            )
+                        elif s_m_chunks is not None:
+                            M = _contract_mlp_chunk(sub)
+                            s_m_chunks.append((M, None))
+                            partial[:, r0:r1, :] = mlp_bmm_add(
+                                sub, M, x_mlp[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain
+                            )
                         else:
-                            partial[:, r0:r1, :] = mlp_add(sub, x_mlp[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain)
+                            partial[:, r0:r1, :] = mlp_add(
+                                sub, x_mlp[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain
+                            )
+                    if s_m_chunks is not None and local_m_cache is not None:
+                        local_m_cache[layer] = s_m_chunks
                 elif isinstance(m.mlp, MoE):
                     for start, b in blocks:
                         if cancel_check is not None:
@@ -1814,9 +2076,13 @@ def _s_lens_bar(
                             cancel_check()
                         sl = slice(start, start + b)
                         if doc_hess is not None and "out" in hess_targets:
-                            b_t[sl], est_f[sl] = r_jvp_sum(last_m.r_readout, rw, *(t[sl] for t in final_srcs))
+                            res_f = _run_bar_jvp(last_m.r_readout, final_srcs, sl, rw)
+                            assert isinstance(res_f, tuple)
+                            b_t[sl], est_f[sl] = res_f
                         else:
-                            _, est_f[sl] = r_jvp_sum(last_m.r_readout, rw, *(t[sl] for t in final_srcs))
+                            res_f = _run_bar_jvp(last_m.r_readout, final_srcs, sl, rw)
+                            assert isinstance(res_f, tuple)
+                            _, est_f[sl] = res_f
                     final_buf = b_t
                 # Release bank/partial before final doc_hessian (frees up to n_closed * [o_b, N, d])
                 del final_srcs, bank, partial, X0
@@ -1824,13 +2090,14 @@ def _s_lens_bar(
                     doc_out.add_cols("out", L - 1, o_start, o_end, est_f.mT)
                 if doc_hess is not None and "out" in hess_targets:
                     assert kernels is not None
-                    W_f = kernels.get(("in", L))
+                    W_f, w_pos = _kernel_and_pos(kernels, ("in", L))
                     if W_f is not None:
                         Si_r, So_r = doc_hessian(
                             final_buf,
                             est_f / w_doc,
                             W_f,
                             idx=bar_idx_map.get(("out", L - 1)),
+                            w_positions=w_pos,
                         )
                         doc_hess.add_many([("out", L - 1)], So_r, Si_r, w_doc)
                         del Si_r, So_r
@@ -1872,7 +2139,7 @@ def _r_lens_bar(
     seed_rows: torch.Tensor | None,
     read_rows: torch.Tensor | None,
     consume: bool,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None,
+    m_cache: _MCache | None,
     fp8: bool,
     compile_steps: bool,
     cancel_check: Callable[[], None] | None,
@@ -1891,7 +2158,7 @@ def _r_lens_bar(
     tdt = _tangent_dtype(active_maps)
     work = promote_work_dtype(tdt)
     rw, w_doc = _row_weights(N, read_rows, acc.doc_weighting, dev, work)
-    seeds = None if seed_rows is None else seed_rows.detach().to(device=dev, dtype=work)[None, :, None]
+    seeds = None if seed_rows is None else _safe_to(seed_rows.detach(), dev, work)[None, :, None]
     if acc_hess is not None and acc_hess.doc_weighting != acc.doc_weighting:
         raise ValueError(
             f"acc_hess.doc_weighting ({acc_hess.doc_weighting!r}) != acc.doc_weighting ({acc.doc_weighting!r})"
@@ -1932,14 +2199,25 @@ def _r_lens_bar(
     if outer_used is not None:
         outer_used[0] = k_outer
 
-    r_vjp = _maybe_compile(_bar_router_vjp_step, dev, compile_steps)
+    local_m_cache: _MCache | None = m_cache if m_cache is not None else ({} if k_outer < k else None)
+    r_vjp_coeffs = _maybe_compile(_bar_router_vjp_coeffs, dev, compile_steps)
+    r_vjp_acc = _maybe_compile(_bar_router_vjp_accum, dev, compile_steps)
     r_red = _maybe_compile(_bar_reduce_rows, dev, compile_steps)
     seed = _fp8_seed(model_or_spec, dev) if fp8 else None
-    mlp_step = _maybe_compile(_r_bar_mlp_bmm_step if fp8 else _r_bar_mlp_step, dev, compile_steps)
+    mlp_step = _maybe_compile(_r_bar_mlp_step, dev, compile_steps)
+    mlp_bmm_step = _maybe_compile(_r_bar_mlp_bmm_step, dev, compile_steps)
     moe_step = _maybe_compile(_r_bar_moe_step, dev, compile_steps)
     mix_at = _maybe_compile(_r_bar_mix_step, dev, compile_steps)
     mix_dn = _maybe_compile(_r_bar_dn_step, dev, compile_steps)
     dequant = _maybe_compile(_dequant_fp8, dev, compile_steps) if fp8 else None
+
+    def _run_bar_vjp(rmap: RouterMap, g_blk: torch.Tensor, dst_list: list[torch.Tensor], sl: slice) -> None:
+        if not dst_list:
+            return
+        gf, w_r, coeff, u_r = r_vjp_coeffs(rmap, g_blk)
+        for s_i in range(1, len(dst_list) + 1):
+            d_s = dst_list[s_i - 1][sl]
+            d_s.copy_(r_vjp_acc(d_s, gf, w_r[:, s_i], coeff[:, :, s_i], u_r[:, s_i]))
     doc_out = _DocOut(acc, kinds, half, dev, dirty=dirty)
     skip_zero_mid: set[int] = set()
     skip_zero_in: set[int] = set()
@@ -1970,7 +2248,7 @@ def _r_lens_bar(
             G_top = (
                 _seed(o_b, N, d, o_start, dev, tdt)
                 if basis is None
-                else basis[o_start:o_end].detach().to(device=dev, dtype=tdt)[:, None].expand(o_b, N, d).contiguous()
+                else _safe_to(basis[o_start:o_end].detach(), dev, tdt)[:, None].expand(o_b, N, d).contiguous()
             )
             if seeds is not None:
                 G_top.mul_(seeds.to(tdt))
@@ -1984,7 +2262,7 @@ def _r_lens_bar(
                     if cancel_check is not None:
                         cancel_check()
                     sl = slice(start, start + b)
-                    r_vjp(r_ro, G_top[sl], *(t[sl] for t in d_final))
+                    _run_bar_vjp(r_ro, G_top[sl], d_final, sl)
             del G_top
 
             if last_m.closes:
@@ -2020,10 +2298,14 @@ def _r_lens_bar(
                 out_hess_pair: tuple[torch.Tensor, torch.Tensor] | None = None
                 if doc_hess is not None and "out" in hess_targets and est_o is not None:
                     assert kernels is not None
-                    W_out = kernels.get(("in", layer + 1))
+                    W_out, w_pos = _kernel_and_pos(kernels, ("in", layer + 1))
                     if W_out is not None:
                         pair = doc_hessian(
-                            d_partial, est_o / w_doc, W_out, idx=bar_idx_map.get(("out", layer))
+                            d_partial,
+                            est_o / w_doc,
+                            W_out,
+                            idx=bar_idx_map.get(("out", layer)),
+                            w_positions=w_pos,
                         )
                         if defer_h:
                             out_hess_pair = pair
@@ -2031,19 +2313,25 @@ def _r_lens_bar(
                             doc_hess.add_many([("out", layer)], pair[0], pair[1], w_doc)
                             del pair
 
-                m_chunks: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+                m_chunks: list[tuple[torch.Tensor, torch.Tensor | None]] | None = None
                 mid_acc = torch.zeros(o_b, d, device=dev, dtype=work) if ("mid" in kinds or "mid" in hess_targets) else None
                 if isinstance(m.mlp, DenseMLP):
-                    cached_m = None if m_cache is None else m_cache.get(layer)
+                    cached_m = None if local_m_cache is None else local_m_cache.get(layer)
                     m_eff_h = N if (acc_hess is None or acc_hess.max_positions is None) else min(N, acc_hess.max_positions)
                     elem_b = torch.empty((), dtype=tdt).element_size()
+                    s_sweep_res = n_bufs * d * N * d * elem_b
                     hess_res = int((2 * d * m_eff_h * d * elem_b) / 0.60) if doc_hess is not None else 0
+                    elem_m = 1 if fp8 else m.mlp.wd.element_size()
                     cache_this = (
-                        (m_cache is not None)
+                        (local_m_cache is not None)
                         and (cached_m is None)
-                        and fp8
                         and (o_start == 0)
-                        and _can_cache_m(dev, N * d * d, reserve_bytes=hess_res)
+                        and _can_cache_m(
+                            dev,
+                            N * d * d * elem_m,
+                            reserve_bytes=max(s_sweep_res, hess_res),
+                            cached_bytes=_m_cache_bytes(local_m_cache),
+                        )
                     )
                     if cache_this:
                         m_chunks = []
@@ -2063,17 +2351,24 @@ def _r_lens_bar(
                             cancel_check()
                         r1 = min(r0 + chunk, N)
                         sub = slice_mlp(m, r0, r1)
-                        if fp8 and seed is not None:
-                            if cached_m is not None:
+                        if cached_m is not None:
+                            M_raw, sM = cached_m[ci]
+                            if sM is not None:
                                 assert dequant is not None
-                                M8, sM = cached_m[ci]
-                                M = dequant(M8, sM, m.mlp.wd.dtype)
+                                M = dequant(M_raw, sM, m.mlp.wd.dtype)
                             else:
-                                assert wd8 is not None
-                                M = contract_chunk_fp8(sub, seed, wd8, w_max)
-                                if m_chunks is not None:
-                                    m_chunks.append(cuda_kernels.sr_fp8(M, seed))
-                            gm, est = mlp_step(sub, M, d_partial[:, r0:r1, :], m.mlp_gain, rw[r0:r1])
+                                M = M_raw
+                            gm, est = mlp_bmm_step(sub, M, d_partial[:, r0:r1, :], m.mlp_gain, rw[r0:r1])
+                        elif fp8 and seed is not None:
+                            assert wd8 is not None
+                            M = contract_chunk_fp8(sub, seed, wd8, w_max)
+                            if m_chunks is not None:
+                                m_chunks.append(cuda_kernels.sr_fp8(M, seed))
+                            gm, est = mlp_bmm_step(sub, M, d_partial[:, r0:r1, :], m.mlp_gain, rw[r0:r1])
+                        elif m_chunks is not None:
+                            M = _contract_mlp_chunk(sub)
+                            m_chunks.append((M, None))
+                            gm, est = mlp_bmm_step(sub, M, d_partial[:, r0:r1, :], m.mlp_gain, rw[r0:r1])
                         else:
                             gm, est = mlp_step(sub, d_partial[:, r0:r1, :], m.mlp_gain, rw[r0:r1])
                         buf[:, r0:r1, :] = gm
@@ -2094,10 +2389,14 @@ def _r_lens_bar(
                 mid_hess_pair: tuple[torch.Tensor, torch.Tensor] | None = None
                 if doc_hess is not None and "mid" in hess_targets and mid_acc is not None and m.mlp is not None:
                     assert kernels is not None
-                    W_mid = kernels.get(("mid", layer))
+                    W_mid, w_pos = _kernel_and_pos(kernels, ("mid", layer))
                     if W_mid is not None:
                         pair = doc_hessian(
-                            buf, mid_acc / w_doc, W_mid, idx=bar_idx_map.get(("mid", layer))
+                            buf,
+                            mid_acc / w_doc,
+                            W_mid,
+                            idx=bar_idx_map.get(("mid", layer)),
+                            w_positions=w_pos,
                         )
                         if defer_h:
                             mid_hess_pair = pair
@@ -2114,7 +2413,7 @@ def _r_lens_bar(
                         if m.r_mlp is None:
                             _bar_passthru_vjp(buf[sl], mlp_dst, sl)
                         else:
-                            r_vjp(m.r_mlp, buf[sl], *(t[sl] for t in mlp_dst))
+                            _run_bar_vjp(m.r_mlp, buf[sl], mlp_dst, sl)
 
                 est_a: torch.Tensor | None = None
                 if "attn" in kinds or "attn" in hess_targets:
@@ -2127,10 +2426,14 @@ def _r_lens_bar(
                 attn_hess_pair: tuple[torch.Tensor, torch.Tensor] | None = None
                 if doc_hess is not None and "attn" in hess_targets and est_a is not None:
                     assert kernels is not None
-                    W_mid = kernels.get(("mid", layer))
+                    W_mid, w_pos = _kernel_and_pos(kernels, ("mid", layer))
                     if W_mid is not None:
                         pair = doc_hessian(
-                            d_partial, est_a / w_doc, W_mid, idx=bar_idx_map.get(("attn", layer))
+                            d_partial,
+                            est_a / w_doc,
+                            W_mid,
+                            idx=bar_idx_map.get(("attn", layer)),
+                            w_positions=w_pos,
                         )
                         if defer_h:
                             attn_hess_pair = pair
@@ -2164,13 +2467,17 @@ def _r_lens_bar(
                             if m.r_attn is None:
                                 _bar_passthru_vjp(ga, attn_dst, sl)
                             else:
-                                r_vjp(m.r_attn, ga, *(t[sl] for t in attn_dst))
+                                _run_bar_vjp(m.r_attn, ga, attn_dst, sl)
                     if want_in_h and in_acc is not None:
                         assert kernels is not None
-                        W_in = kernels.get(("in", layer))
+                        W_in, w_pos = _kernel_and_pos(kernels, ("in", layer))
                         if W_in is not None:
                             pair = doc_hessian(
-                                buf, in_acc / w_doc, W_in, idx=bar_idx_map.get(("in", layer))
+                                buf,
+                                in_acc / w_doc,
+                                W_in,
+                                idx=bar_idx_map.get(("in", layer)),
+                                w_positions=w_pos,
                             )
                             if defer_h:
                                 in_hess_pair = pair
@@ -2205,8 +2512,8 @@ def _r_lens_bar(
 
                 if eff_opens[layer]:
                     d_partial = None
-                if m_chunks is not None and m_cache is not None:
-                    m_cache[layer] = m_chunks
+                if m_chunks is not None and local_m_cache is not None:
+                    local_m_cache[layer] = m_chunks
                 if consume_pass:
                     maps[layer] = None
 
@@ -2254,7 +2561,7 @@ def _s_lens_sweep(
     target_rows: torch.Tensor | None,
     source: int,
     consume: bool,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None,
+    m_cache: _MCache | None,
     fp8: bool,
     compile_steps: bool,
     cancel_check: Callable[[], None] | None,
@@ -2292,6 +2599,38 @@ def _s_lens_sweep(
         raise
 
 
+def _kernel_and_pos(
+    kernels: Mapping[tuple[str, int], torch.Tensor | None],
+    key: tuple[str, int],
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    W = kernels.get(key)
+    if W is None or not isinstance(kernels, KernelBank):
+        return W, None
+    return W, kernels.positions(key)
+
+
+def _slice_staged_kernel(
+    W_full: torch.Tensor,
+    idx_dev: torch.Tensor | None,
+    w_pos: torch.Tensor | None,
+    N: int,
+    M_eff: int,
+) -> torch.Tensor:
+    if idx_dev is not None and M_eff < N:
+        idx_cpu = idx_dev.cpu()
+        scale = float(N * (N - 1)) / float(M_eff * (M_eff - 1))
+        if w_pos is not None:
+            w_pos_cpu = w_pos.detach().cpu().long()
+            w_loc = torch.searchsorted(w_pos_cpu, idx_cpu)
+            if not bool((w_loc < w_pos_cpu.numel()).all() and (w_pos_cpu.index_select(0, w_loc) == idx_cpu).all()):
+                raise ValueError("Subsampled kernel positions do not cover requested idx")
+            return W_full.detach().cpu().float().index_select(0, w_loc).index_select(1, w_loc) * scale
+        return W_full.detach().cpu().float().index_select(0, idx_cpu).index_select(1, idx_cpu) * scale
+    if w_pos is not None and int(w_pos.numel()) < N:
+        raise ValueError(f"Subsampled kernel (len={int(w_pos.numel())} < N={N}) requires explicit idx")
+    return W_full
+
+
 def _flush_staged_s_hess(
     staged_x: dict[tuple[str, int], torch.Tensor],
     staged_j: dict[tuple[str, int], torch.Tensor],
@@ -2304,7 +2643,7 @@ def _flush_staged_s_hess(
     doc_hess: _DocHess,
     w_doc: float,
     run_staged: Callable[
-        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
         tuple[torch.Tensor, torch.Tensor],
     ],
 ) -> None:
@@ -2312,23 +2651,25 @@ def _flush_staged_s_hess(
     for layer in range(source, L):
         if ("mid", layer) in staged_x:
             mid_k_key = ("in", layer) if layer_is_par[layer] else ("mid", layer)
-            W_mid = kernels[mid_k_key]
+            W_mid, w_pos = _kernel_and_pos(kernels, mid_k_key)
             assert W_mid is not None
             So_r, Si_r = run_staged(
                 staged_x.pop(("mid", layer)),
                 staged_j.pop(("mid", layer)),
                 W_mid,
                 sweep_idx_map.get(("mid", layer)),
+                w_pos,
             )
             doc_hess.add_many([("mid", layer)], So_r, Si_r, w_doc)
         if ("out", layer) in staged_x:
-            W_out = kernels[("in", layer + 1)]
+            W_out, w_pos = _kernel_and_pos(kernels, ("in", layer + 1))
             assert W_out is not None
             So_r, Si_r = run_staged(
                 staged_x.pop(("out", layer)),
                 staged_j.pop(("out", layer)),
                 W_out,
                 sweep_idx_map.get(("out", layer)),
+                w_pos,
             )
             out_h_tgts: list[tuple[str, int]] = []
             if "out" in hess_targets:
@@ -2337,6 +2678,131 @@ def _flush_staged_s_hess(
                 out_h_tgts.append(("mid", layer + 1))
             if out_h_tgts:
                 doc_hess.add_many(out_h_tgts, So_r, Si_r, w_doc)
+
+
+def _run_s_dense_mlp_chunks(
+    m: Layer,
+    X: torch.Tensor,
+    par: torch.Tensor | None,
+    rw: torch.Tensor,
+    out_acc: torch.Tensor | None,
+    *,
+    N: int,
+    chunk: int,
+    fp8: bool,
+    seed: torch.Tensor | None,
+    wd8: tuple[torch.Tensor, torch.Tensor] | None,
+    w_max: tuple[torch.Tensor, torch.Tensor | None] | None,
+    cached_m: list[tuple[torch.Tensor, torch.Tensor | None]] | None,
+    s_m_chunks: list[tuple[torch.Tensor, torch.Tensor | None]] | None,
+    mlp_step_fn: Callable[..., Any],
+    mlp_bmm_step_fn: Callable[..., Any],
+    mlp_par_fn: Callable[..., Any],
+    mlp_bmm_par_fn: Callable[..., Any],
+    dequant: Callable[..., Any] | None,
+    cancel_check: Callable[[], None] | None,
+) -> None:
+    assert isinstance(m.mlp, DenseMLP)
+    use_par = par is not None
+    for ci, r0 in enumerate(range(0, N, chunk)):
+        if cancel_check is not None:
+            cancel_check()
+        r1 = min(r0 + chunk, N)
+        sub = slice_mlp(m, r0, r1)
+        M: torch.Tensor | None = None
+        if cached_m is not None:
+            M_raw, sM = cached_m[ci]
+            if sM is not None:
+                assert dequant is not None
+                M = dequant(M_raw, sM, m.mlp.wd.dtype)
+            else:
+                M = M_raw
+        elif fp8 and seed is not None:
+            assert wd8 is not None
+            M = contract_chunk_fp8(sub, seed, wd8, w_max)
+            if s_m_chunks is not None:
+                s_m_chunks.append(cuda_kernels.sr_fp8(M, seed))
+        elif s_m_chunks is not None:
+            M = _contract_mlp_chunk(sub)
+            s_m_chunks.append((M, None))
+
+        if M is not None:
+            if use_par:
+                assert par is not None
+                out_c, est = mlp_bmm_par_fn(sub, M, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
+            else:
+                out_c, est = mlp_bmm_step_fn(sub, M, X[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
+        else:
+            if use_par:
+                assert par is not None
+                out_c, est = mlp_par_fn(sub, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
+            else:
+                out_c, est = mlp_step_fn(sub, X[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
+        X[:, r0:r1, :] = out_c
+        if out_acc is not None:
+            out_acc.add_(est)
+
+
+def _run_r_dense_mlp_chunks(
+    m: Layer,
+    G: torch.Tensor,
+    dst: torch.Tensor,
+    rw: torch.Tensor | None,
+    mid_acc: torch.Tensor | None,
+    *,
+    parallel: bool,
+    N: int,
+    chunk: int,
+    fp8: bool,
+    seed: torch.Tensor | None,
+    wd8: tuple[torch.Tensor, torch.Tensor] | None,
+    w_max: tuple[torch.Tensor, torch.Tensor | None] | None,
+    cached_m: list[tuple[torch.Tensor, torch.Tensor | None]] | None,
+    m_chunks: list[tuple[torch.Tensor, torch.Tensor | None]] | None,
+    mlp_step_fn: Callable[..., Any],
+    mlp_bmm_step_fn: Callable[..., Any],
+    mlp_par_fn: Callable[..., Any],
+    mlp_bmm_par_fn: Callable[..., Any],
+    dequant: Callable[..., Any] | None,
+    cancel_check: Callable[[], None] | None,
+) -> None:
+    assert isinstance(m.mlp, DenseMLP)
+    for ci, r0 in enumerate(range(0, N, chunk)):
+        if cancel_check is not None:
+            cancel_check()
+        r1 = min(r0 + chunk, N)
+        sub = slice_mlp(m, r0, r1)
+        M: torch.Tensor | None = None
+        if cached_m is not None:
+            M_raw, sM = cached_m[ci]
+            if sM is not None:
+                assert dequant is not None
+                M = dequant(M_raw, sM, m.mlp.wd.dtype)
+            else:
+                M = M_raw
+        elif fp8 and seed is not None:
+            assert wd8 is not None
+            M = contract_chunk_fp8(sub, seed, wd8, w_max)
+            if m_chunks is not None:
+                m_chunks.append(cuda_kernels.sr_fp8(M, seed))
+        elif m_chunks is not None:
+            M = _contract_mlp_chunk(sub)
+            m_chunks.append((M, None))
+
+        if parallel:
+            if M is not None:
+                dst[:, r0:r1, :] = mlp_bmm_par_fn(sub, M, G[:, r0:r1, :], m.mlp_gain)
+            else:
+                dst[:, r0:r1, :] = mlp_par_fn(sub, G[:, r0:r1, :], m.mlp_gain)
+        else:
+            assert rw is not None
+            if M is not None:
+                g_c, est = mlp_bmm_step_fn(sub, M, G[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
+            else:
+                g_c, est = mlp_step_fn(sub, G[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
+            dst[:, r0:r1, :] = g_c
+            if mid_acc is not None:
+                mid_acc.add_(est)
 
 
 def _s_lens_sweep_body(
@@ -2351,7 +2817,7 @@ def _s_lens_sweep_body(
     target_rows: torch.Tensor | None,
     source: int,
     consume: bool,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None,
+    m_cache: _MCache | None,
     fp8: bool,
     compile_steps: bool,
     cancel_check: Callable[[], None] | None,
@@ -2393,7 +2859,7 @@ def _s_lens_sweep_body(
     tdt = _tangent_dtype(active_maps)
     work = promote_work_dtype(tdt)
     rw, w_doc = _row_weights(N, target_rows, acc.doc_weighting, dev, work)
-    src = None if source_rows is None else source_rows.detach().to(device=dev, dtype=work)[None, :, None]
+    src = None if source_rows is None else _safe_to(source_rows.detach(), dev, work)[None, :, None]
     if acc_hess is not None and acc_hess.doc_weighting != acc.doc_weighting:
         raise ValueError(
             f"acc_hess.doc_weighting ({acc_hess.doc_weighting!r}) != acc.doc_weighting ({acc.doc_weighting!r})"
@@ -2432,15 +2898,11 @@ def _s_lens_sweep_body(
         Jt_cpu: torch.Tensor,
         W_full: torch.Tensor,
         idx_dev: torch.Tensor | None,
+        w_pos: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute S-lens ``(Sigma_out, Sigma_in)`` from CPU-staged ``X [d_in, M_eff, d_out]``."""
         M_eff = int(X_cpu.shape[1])
-        if idx_dev is not None and M_eff < N:
-            idx_cpu = idx_dev.cpu()
-            scale = float(N * (N - 1)) / float(M_eff * (M_eff - 1))
-            W_eff = W_full.detach().cpu().float().index_select(0, idx_cpu).index_select(1, idx_cpu) * scale
-        else:
-            W_eff = W_full
+        W_eff = _slice_staged_kernel(W_full, idx_dev, w_pos, N, M_eff)
         need_b = 2 * X_cpu.numel() * X_cpu.element_size()
         use_gpu = dev.type == "cuda" and need_b <= int(_avail_cuda_bytes(dev) * 0.45)
         run_dev = dev if use_gpu else torch.device("cpu")
@@ -2478,8 +2940,8 @@ def _s_lens_sweep_body(
             need_stage_b = len(nc_sites) * d * M_eff * d * elem_b
             if need_stage_b <= _HESS_STAGE_MAX_BYTES:
                 for sk in nc_sites:
-                    nc_hess_x[sk] = torch.empty(d, M_eff, d, device="cpu", dtype=tdt)
-                    nc_hess_j[sk] = torch.empty(d, d, device="cpu", dtype=work)
+                    nc_hess_x[sk] = _alloc_cpu_stage((d, M_eff, d), tdt, dev)
+                    nc_hess_j[sk] = _alloc_cpu_stage((d, d), work, dev)
             else:
                 log.warning(
                     "rslens: skipping S-Hessian on non-contracted doc (N=%d, M=%d; CPU stage %.2f GiB > %.2f GiB)",
@@ -2497,7 +2959,7 @@ def _s_lens_sweep_body(
             x = (
                 _seed(b, N, d, start, dev, work)
                 if basis is None
-                else basis[start : start + b].detach().to(device=dev, dtype=work)[:, None].expand(b, N, d).contiguous()
+                else _safe_to(basis[start : start + b].detach(), dev, work)[:, None].expand(b, N, d).contiguous()
             )
             if src is not None:
                 x = x * src
@@ -2510,13 +2972,15 @@ def _s_lens_sweep_body(
                     if ("mid", layer) in nc_hess_x:
                         ix = sweep_idx_map.get(("mid", layer))
                         xm_sel = x_mid if ix is None else x_mid.index_select(1, ix)
-                        nc_hess_x[("mid", layer)][start : start + b].copy_(xm_sel.detach().to(dtype=tdt))
-                        nc_hess_j[("mid", layer)][start : start + b].copy_(est_mid.detach())
+                        nb = dev.type == "cuda"
+                        nc_hess_x[("mid", layer)][start : start + b].copy_(xm_sel.detach().to(dtype=tdt), non_blocking=nb)
+                        nc_hess_j[("mid", layer)][start : start + b].copy_(est_mid.detach(), non_blocking=nb)
                     if ("out", layer) in nc_hess_x:
                         ix = sweep_idx_map.get(("out", layer))
                         xo_sel = x if ix is None else x.index_select(1, ix)
-                        nc_hess_x[("out", layer)][start : start + b].copy_(xo_sel.detach().to(dtype=tdt))
-                        nc_hess_j[("out", layer)][start : start + b].copy_(est_out.detach())
+                        nb = dev.type == "cuda"
+                        nc_hess_x[("out", layer)][start : start + b].copy_(xo_sel.detach().to(dtype=tdt), non_blocking=nb)
+                        nc_hess_j[("out", layer)][start : start + b].copy_(est_out.detach(), non_blocking=nb)
                 else:
                     x, est_mid, est_out = step(m, x, rw)
                 for kind, est in (("mid", est_mid), ("out", est_out)):
@@ -2524,6 +2988,8 @@ def _s_lens_sweep_body(
                         doc_out.add_cols(kind, layer, start, start + b, est.mT)
         if doc_hess is not None:
             assert kernels is not None
+            if dev.type == "cuda" and nc_hess_x:
+                torch.cuda.current_stream(dev).synchronize()
             try:
                 _flush_staged_s_hess(
                     nc_hess_x,
@@ -2585,8 +3051,8 @@ def _s_lens_sweep_body(
         elem_b = torch.empty((), dtype=tdt).element_size()
         need_stage_b = len(site_keys) * d * M_eff * d * elem_b
         if need_stage_b <= _HESS_STAGE_MAX_BYTES:
-            tiled_hess_x = {sk: torch.empty(d, M_eff, d, device="cpu", dtype=tdt) for sk in site_keys}
-            tiled_hess_j = {sk: torch.empty(d, d, device="cpu", dtype=work) for sk in site_keys}
+            tiled_hess_x = {sk: _alloc_cpu_stage((d, M_eff, d), tdt, dev) for sk in site_keys}
+            tiled_hess_j = {sk: _alloc_cpu_stage((d, d), work, dev) for sk in site_keys}
         else:
             log.warning(
                 "rslens: skipping S-Hessian on tiled doc (k_outer=%d < d=%d, N=%d, M=%d; CPU stage %.2f GiB > %.2f GiB)",
@@ -2600,13 +3066,16 @@ def _s_lens_sweep_body(
             doc_hess = None
             hess_targets = set()
 
+    local_m_cache: _MCache | None = m_cache if m_cache is not None else ({} if k_outer < k else None)
     r_red = _maybe_compile(_bar_reduce_rows, dev, compile_steps)
     mix_at = _maybe_compile(_s_mix_step, dev, compile_steps)
     mix_dn = _maybe_compile(_s_dn_step, dev, compile_steps)
     mix_at_par = _maybe_compile(_s_mix_par_step, dev, compile_steps)
     mix_dn_par = _maybe_compile(_s_dn_par_step, dev, compile_steps)
-    mlp_step_fn = _maybe_compile(_s_mlp_bmm_step if fp8 else _s_mlp_step, dev, compile_steps)
-    mlp_par_fn = _maybe_compile(_s_mlp_bmm_par_step if fp8 else _s_mlp_par_step, dev, compile_steps)
+    mlp_step_fn = _maybe_compile(_s_mlp_step, dev, compile_steps)
+    mlp_bmm_step_fn = _maybe_compile(_s_mlp_bmm_step, dev, compile_steps)
+    mlp_par_fn = _maybe_compile(_s_mlp_par_step, dev, compile_steps)
+    mlp_bmm_par_fn = _maybe_compile(_s_mlp_bmm_par_step, dev, compile_steps)
     dequant = _maybe_compile(_dequant_fp8, dev, compile_steps) if fp8 else None
     moe_step_fn = _maybe_compile(_s_moe_step, dev, compile_steps)
     moe_par_fn = _maybe_compile(_s_moe_par_step, dev, compile_steps)
@@ -2622,7 +3091,7 @@ def _s_lens_sweep_body(
             X = (
                 _seed(o_b, N, d, o_start, dev, tdt)
                 if basis is None
-                else basis[o_start:o_end].detach().to(device=dev, dtype=tdt)[:, None].expand(o_b, N, d).contiguous()
+                else _safe_to(basis[o_start:o_end].detach(), dev, tdt)[:, None].expand(o_b, N, d).contiguous()
             )
             if src is not None:
                 X.mul_(src.to(tdt))
@@ -2637,13 +3106,24 @@ def _s_lens_sweep_body(
                 if layer + 1 < L:
                     _res_prefetch(model_or_spec, layer + 1)
                 is_moe = isinstance(m.mlp, MoE)
+                is_dense = isinstance(m.mlp, DenseMLP)
                 cached_m = (
                     None
-                    if m_cache is None
-                    else (m_cache.pop(layer, None) if consume_pass else m_cache.get(layer, None))
+                    if (local_m_cache is None or not is_dense)
+                    else (local_m_cache.pop(layer, None) if consume_pass else local_m_cache.get(layer, None))
                 )
-                if not is_moe:
+                s_m_chunks: list[tuple[torch.Tensor, torch.Tensor | None]] | None = None
+                if is_dense:
                     assert isinstance(m.mlp, DenseMLP)
+                    elem_m = 1 if fp8 else m.mlp.wd.element_size()
+                    if (
+                        (local_m_cache is not None)
+                        and (cached_m is None)
+                        and (o_start == 0)
+                        and (k_outer < k)
+                        and _can_cache_m(dev, N * d * d * elem_m, cached_bytes=_m_cache_bytes(local_m_cache))
+                    ):
+                        s_m_chunks = []
                     chunk = _mlp_chunk(d, fp8, dev)
                     if fp8 and cached_m is None and seed is not None:
                         wd8: tuple[torch.Tensor, torch.Tensor] | None = cuda_kernels.sr_fp8(
@@ -2661,7 +3141,8 @@ def _s_lens_sweep_body(
                     wd8 = None
                     w_max = None
 
-                mix8 = quantize_mix_fp8(m, seed, vjp=False) if (fp8 and seed is not None) else None
+                has_mix = m.mix is not None
+                mix8 = quantize_mix_fp8(m, seed, vjp=False) if (fp8 and seed is not None and has_mix) else None
                 is_dn = isinstance(m.mix, DeltaNet)
                 mix_step_fn = mix_dn if is_dn else mix_at
                 mix_par_fn = mix_dn_par if is_dn else mix_at_par
@@ -2688,11 +3169,12 @@ def _s_lens_sweep_body(
 
                 if m.parallel:
                     assert par is not None
-                    for start, b in o_blocks:
-                        if cancel_check is not None:
-                            cancel_check()
-                        sl = slice(start, start + b)
-                        par[sl] = mix_par_fn(m, X[sl], mix8, seed) if fp8 else mix_par_fn(m, X[sl])
+                    if has_mix:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            par[sl] = mix_par_fn(m, X[sl], mix8, seed) if fp8 else mix_par_fn(m, X[sl])
                     mix8 = None
                     mid_acc = torch.empty(o_b, d, device=dev, dtype=work) if want_mid_est else None
                     mid_hess: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -2710,16 +3192,18 @@ def _s_lens_sweep_body(
                                 if ("mid", layer) in tiled_hess_x:
                                     ix = sweep_idx_map.get(("mid", layer))
                                     x_sel = X if ix is None else X.index_select(1, ix)
-                                    tiled_hess_x[("mid", layer)][o_start:o_end].copy_(x_sel.detach())
-                                    tiled_hess_j[("mid", layer)][o_start:o_end].copy_(mid_acc.detach())
+                                    nb = dev.type == "cuda"
+                                    tiled_hess_x[("mid", layer)][o_start:o_end].copy_(x_sel.detach(), non_blocking=nb)
+                                    tiled_hess_j[("mid", layer)][o_start:o_end].copy_(mid_acc.detach(), non_blocking=nb)
                             else:
-                                W_mid = kernels.get(("in", layer))
+                                W_mid, w_pos = _kernel_and_pos(kernels, ("in", layer))
                                 if W_mid is not None:
                                     Si_r, So_r = doc_hessian(
                                         X,
                                         mid_acc / w_doc,
                                         W_mid,
                                         idx=sweep_idx_map.get(("mid", layer)),
+                                        w_positions=w_pos,
                                     )
                                     if defer_mid:
                                         mid_hess = (So_r, Si_r)
@@ -2732,34 +3216,51 @@ def _s_lens_sweep_body(
                             if cancel_check is not None:
                                 cancel_check()
                             sl = slice(start, start + b)
-                            X[sl], est = moe_par_fn(m, X[sl], par[sl], rw)
+                            if has_mix:
+                                X[sl], est = moe_par_fn(m, X[sl], par[sl], rw)
+                            else:
+                                X[sl], est = moe_step_fn(m, X[sl], rw)
                             if out_acc is not None:
                                 out_acc[sl] = est
-                    else:
-                        assert isinstance(m.mlp, DenseMLP)
-                        for ci, r0 in enumerate(range(0, N, chunk)):
-                            if cancel_check is not None:
-                                cancel_check()
-                            r1 = min(r0 + chunk, N)
-                            sub = slice_mlp(m, r0, r1)
-                            if fp8 and seed is not None:
-                                if cached_m is not None:
-                                    assert dequant is not None
-                                    M8, sM = cached_m[ci]
-                                    M = dequant(M8, sM, m.mlp.wd.dtype)
-                                else:
-                                    assert wd8 is not None
-                                    M = contract_chunk_fp8(sub, seed, wd8, w_max)
-                                out_c, est = mlp_par_fn(
-                                    sub, M, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1], m.mlp_gain
-                                )
-                            else:
-                                out_c, est = mlp_par_fn(sub, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
-                            X[:, r0:r1, :] = out_c
-                            if out_acc is not None:
-                                out_acc.add_(est)
+                    elif is_dense:
+                        _run_s_dense_mlp_chunks(
+                            m,
+                            X,
+                            par if has_mix else None,
+                            rw,
+                            out_acc,
+                            N=N,
+                            chunk=chunk,
+                            fp8=fp8,
+                            seed=seed,
+                            wd8=wd8,
+                            w_max=w_max,
+                            cached_m=cached_m,
+                            s_m_chunks=s_m_chunks,
+                            mlp_step_fn=mlp_step_fn,
+                            mlp_bmm_step_fn=mlp_bmm_step_fn,
+                            mlp_par_fn=mlp_par_fn,
+                            mlp_bmm_par_fn=mlp_bmm_par_fn,
+                            dequant=dequant,
+                            cancel_check=cancel_check,
+                        )
                         wd8 = None
                         w_max = None
+                        if s_m_chunks is not None and local_m_cache is not None:
+                            local_m_cache[layer] = s_m_chunks
+                    else:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            xw = X[sl].to(work)
+                            if has_mix:
+                                xw = xw + par[sl].to(work)
+                            if m.s is not None:
+                                xw = xw * m.s
+                            X[sl] = xw.to(tdt)
+                            if out_acc is not None:
+                                out_acc[sl] = (xw * rw[None, :, None]).sum(dim=1)
                     if defer_mid:
                         if mid_acc is not None and "mid" in kinds:
                             doc_out.add_cols("mid", layer, o_start, o_end, mid_acc.mT)
@@ -2775,28 +3276,37 @@ def _s_lens_sweep_body(
                                 if ("out", layer) in tiled_hess_x:
                                     ix = sweep_idx_map.get(("out", layer))
                                     x_sel = X if ix is None else X.index_select(1, ix)
-                                    tiled_hess_x[("out", layer)][o_start:o_end].copy_(x_sel.detach())
-                                    tiled_hess_j[("out", layer)][o_start:o_end].copy_(out_acc.detach())
+                                    nb = dev.type == "cuda"
+                                    tiled_hess_x[("out", layer)][o_start:o_end].copy_(x_sel.detach(), non_blocking=nb)
+                                    tiled_hess_j[("out", layer)][o_start:o_end].copy_(out_acc.detach(), non_blocking=nb)
                             else:
-                                W_out = kernels.get(("in", layer + 1))
+                                W_out, w_pos = _kernel_and_pos(kernels, ("in", layer + 1))
                                 if W_out is not None:
                                     Si_r, So_r = doc_hessian(
                                         X,
                                         out_acc / w_doc,
                                         W_out,
                                         idx=sweep_idx_map.get(("out", layer)),
+                                        w_positions=w_pos,
                                     )
                                     doc_hess.add_many(out_h_tgts, So_r, Si_r, w_doc)
                                     del Si_r, So_r
                 else:
                     mid_acc = torch.empty(o_b, d, device=dev, dtype=work) if want_mid_est else None
-                    for start, b in o_blocks:
-                        if cancel_check is not None:
-                            cancel_check()
-                        sl = slice(start, start + b)
-                        X[sl], est_mid = mix_step_fn(m, X[sl], rw, mix8, seed) if fp8 else mix_step_fn(m, X[sl], rw)
-                        if mid_acc is not None:
-                            mid_acc[sl] = est_mid
+                    if has_mix:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            X[sl], est_mid = mix_step_fn(m, X[sl], rw, mix8, seed) if fp8 else mix_step_fn(m, X[sl], rw)
+                            if mid_acc is not None:
+                                mid_acc[sl] = est_mid
+                    elif mid_acc is not None:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            mid_acc[sl] = r_red(X[sl], rw)
                     mix8 = None
                     mid_hess = None
                     if mid_acc is not None:
@@ -2808,16 +3318,18 @@ def _s_lens_sweep_body(
                                 if ("mid", layer) in tiled_hess_x:
                                     ix = sweep_idx_map.get(("mid", layer))
                                     x_sel = X if ix is None else X.index_select(1, ix)
-                                    tiled_hess_x[("mid", layer)][o_start:o_end].copy_(x_sel.detach())
-                                    tiled_hess_j[("mid", layer)][o_start:o_end].copy_(mid_acc.detach())
+                                    nb = dev.type == "cuda"
+                                    tiled_hess_x[("mid", layer)][o_start:o_end].copy_(x_sel.detach(), non_blocking=nb)
+                                    tiled_hess_j[("mid", layer)][o_start:o_end].copy_(mid_acc.detach(), non_blocking=nb)
                             else:
-                                W_mid = kernels.get(("mid", layer))
+                                W_mid, w_pos = _kernel_and_pos(kernels, ("mid", layer))
                                 if W_mid is not None:
                                     Si_r, So_r = doc_hessian(
                                         X,
                                         mid_acc / w_doc,
                                         W_mid,
                                         idx=sweep_idx_map.get(("mid", layer)),
+                                        w_positions=w_pos,
                                     )
                                     if defer_mid:
                                         mid_hess = (So_r, Si_r)
@@ -2833,29 +3345,45 @@ def _s_lens_sweep_body(
                             X[sl], est = moe_step_fn(m, X[sl], rw)
                             if out_acc is not None:
                                 out_acc[sl] = est
-                    else:
-                        assert isinstance(m.mlp, DenseMLP)
-                        for ci, r0 in enumerate(range(0, N, chunk)):
-                            if cancel_check is not None:
-                                cancel_check()
-                            r1 = min(r0 + chunk, N)
-                            sub = slice_mlp(m, r0, r1)
-                            if fp8 and seed is not None:
-                                if cached_m is not None:
-                                    assert dequant is not None
-                                    M8, sM = cached_m[ci]
-                                    M = dequant(M8, sM, m.mlp.wd.dtype)
-                                else:
-                                    assert wd8 is not None
-                                    M = contract_chunk_fp8(sub, seed, wd8, w_max)
-                                out_c, est = mlp_step_fn(sub, M, X[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
-                            else:
-                                out_c, est = mlp_step_fn(sub, X[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
-                            X[:, r0:r1, :] = out_c
-                            if out_acc is not None:
-                                out_acc.add_(est)
+                    elif is_dense:
+                        _run_s_dense_mlp_chunks(
+                            m,
+                            X,
+                            None,
+                            rw,
+                            out_acc,
+                            N=N,
+                            chunk=chunk,
+                            fp8=fp8,
+                            seed=seed,
+                            wd8=wd8,
+                            w_max=w_max,
+                            cached_m=cached_m,
+                            s_m_chunks=s_m_chunks,
+                            mlp_step_fn=mlp_step_fn,
+                            mlp_bmm_step_fn=mlp_bmm_step_fn,
+                            mlp_par_fn=mlp_par_fn,
+                            mlp_bmm_par_fn=mlp_bmm_par_fn,
+                            dequant=dequant,
+                            cancel_check=cancel_check,
+                        )
                         wd8 = None
                         w_max = None
+                        if s_m_chunks is not None and local_m_cache is not None:
+                            local_m_cache[layer] = s_m_chunks
+                    else:
+                        if m.s is not None:
+                            for start, b in o_blocks:
+                                if cancel_check is not None:
+                                    cancel_check()
+                                sl = slice(start, start + b)
+                                X[sl] = (X[sl].to(work) * m.s).to(tdt)
+                        if out_acc is not None:
+                            for start, b in o_blocks:
+                                if cancel_check is not None:
+                                    cancel_check()
+                                sl = slice(start, start + b)
+                                out_acc[sl] = r_red(X[sl], rw)
                     if defer_mid:
                         if mid_acc is not None and "mid" in kinds:
                             doc_out.add_cols("mid", layer, o_start, o_end, mid_acc.mT)
@@ -2871,16 +3399,18 @@ def _s_lens_sweep_body(
                                 if ("out", layer) in tiled_hess_x:
                                     ix = sweep_idx_map.get(("out", layer))
                                     x_sel = X if ix is None else X.index_select(1, ix)
-                                    tiled_hess_x[("out", layer)][o_start:o_end].copy_(x_sel.detach())
-                                    tiled_hess_j[("out", layer)][o_start:o_end].copy_(out_acc.detach())
+                                    nb = dev.type == "cuda"
+                                    tiled_hess_x[("out", layer)][o_start:o_end].copy_(x_sel.detach(), non_blocking=nb)
+                                    tiled_hess_j[("out", layer)][o_start:o_end].copy_(out_acc.detach(), non_blocking=nb)
                             else:
-                                W_out = kernels.get(("in", layer + 1))
+                                W_out, w_pos = _kernel_and_pos(kernels, ("in", layer + 1))
                                 if W_out is not None:
                                     Si_r, So_r = doc_hessian(
                                         X,
                                         out_acc / w_doc,
                                         W_out,
                                         idx=sweep_idx_map.get(("out", layer)),
+                                        w_positions=w_pos,
                                     )
                                     doc_hess.add_many(out_h_tgts, So_r, Si_r, w_doc)
                                     del Si_r, So_r
@@ -2891,6 +3421,8 @@ def _s_lens_sweep_body(
 
         if doc_hess is not None and tiled_hess_x is not None and tiled_hess_j is not None:
             assert kernels is not None
+            if dev.type == "cuda" and tiled_hess_x:
+                torch.cuda.current_stream(dev).synchronize()
             _flush_staged_s_hess(
                 tiled_hess_x,
                 tiled_hess_j,
@@ -2937,7 +3469,7 @@ def _r_lens_sweep(
     seed_rows: torch.Tensor | None,
     read_rows: torch.Tensor | None,
     consume: bool,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None,
+    m_cache: _MCache | None,
     fp8: bool,
     compile_steps: bool,
     cancel_check: Callable[[], None] | None,
@@ -2985,7 +3517,7 @@ def _flush_staged_r_hess(
     doc_hess: _DocHess,
     w_doc: float,
     run_staged: Callable[
-        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
         tuple[torch.Tensor, torch.Tensor],
     ],
 ) -> None:
@@ -2993,13 +3525,14 @@ def _flush_staged_r_hess(
     for layer in order:
         if layer_is_par[layer]:
             if ("in", layer) in staged_g:
-                W_in = kernels[("in", layer)]
+                W_in, w_pos = _kernel_and_pos(kernels, ("in", layer))
                 assert W_in is not None
                 So, Si = run_staged(
                     staged_g.pop(("in", layer)),
                     staged_j.pop(("in", layer)),
                     W_in,
                     sweep_idx_map.get(("in", layer)),
+                    w_pos,
                 )
                 h_tgts: list[tuple[str, int]] = []
                 if "mid" in hess_targets:
@@ -3011,23 +3544,25 @@ def _flush_staged_r_hess(
                 doc_hess.add_many(h_tgts, So, Si, w_doc)
         else:
             if ("mid", layer) in staged_g:
-                W_mid = kernels[("mid", layer)]
+                W_mid, w_pos = _kernel_and_pos(kernels, ("mid", layer))
                 assert W_mid is not None
                 So, Si = run_staged(
                     staged_g.pop(("mid", layer)),
                     staged_j.pop(("mid", layer)),
                     W_mid,
                     sweep_idx_map.get(("mid", layer)),
+                    w_pos,
                 )
                 doc_hess.add_many([("mid", layer)], So, Si, w_doc)
             if ("in", layer) in staged_g:
-                W_in = kernels[("in", layer)]
+                W_in, w_pos = _kernel_and_pos(kernels, ("in", layer))
                 assert W_in is not None
                 So, Si = run_staged(
                     staged_g.pop(("in", layer)),
                     staged_j.pop(("in", layer)),
                     W_in,
                     sweep_idx_map.get(("in", layer)),
+                    w_pos,
                 )
                 h_tgts = []
                 if "in" in hess_targets:
@@ -3048,7 +3583,7 @@ def _r_lens_sweep_body(
     seed_rows: torch.Tensor | None,
     read_rows: torch.Tensor | None,
     consume: bool,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None,
+    m_cache: _MCache | None,
     fp8: bool,
     compile_steps: bool,
     cancel_check: Callable[[], None] | None,
@@ -3089,7 +3624,7 @@ def _r_lens_sweep_body(
     tdt = _tangent_dtype(active_maps)
     work = promote_work_dtype(tdt)
     rw, w_doc = _row_weights(N, read_rows, acc.doc_weighting, dev, work)
-    seeds = None if seed_rows is None else seed_rows.detach().to(device=dev, dtype=work)[None, :, None]
+    seeds = None if seed_rows is None else _safe_to(seed_rows.detach(), dev, work)[None, :, None]
     if acc_hess is not None and acc_hess.doc_weighting != acc.doc_weighting:
         raise ValueError(
             f"acc_hess.doc_weighting ({acc_hess.doc_weighting!r}) != acc.doc_weighting ({acc.doc_weighting!r})"
@@ -3127,15 +3662,11 @@ def _r_lens_sweep_body(
         J_cpu: torch.Tensor,
         W_full: torch.Tensor,
         idx_dev: torch.Tensor | None,
+        w_pos: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute doc_hessian from CPU-staged [d, M_eff, d] safely without OOMing GPU."""
         M_eff = int(G_cpu.shape[1])
-        if idx_dev is not None and M_eff < N:
-            idx_cpu = idx_dev.cpu()
-            scale = float(N * (N - 1)) / float(M_eff * (M_eff - 1))
-            W_eff = W_full.detach().cpu().float().index_select(0, idx_cpu).index_select(1, idx_cpu) * scale
-        else:
-            W_eff = W_full
+        W_eff = _slice_staged_kernel(W_full, idx_dev, w_pos, N, M_eff)
         need_b = 2 * G_cpu.numel() * G_cpu.element_size()
         use_gpu = dev.type == "cuda" and need_b <= int(_avail_cuda_bytes(dev) * 0.45)
         run_dev = dev if use_gpu else torch.device("cpu")
@@ -3178,8 +3709,8 @@ def _r_lens_sweep_body(
             need_stage_b = len(nc_sites) * d * M_eff * d * elem_b
             if need_stage_b <= _HESS_STAGE_MAX_BYTES:
                 for sk in nc_sites:
-                    nc_hess_g[sk] = torch.empty(d, M_eff, d, device="cpu", dtype=tdt)
-                    nc_hess_j[sk] = torch.empty(d, d, device="cpu", dtype=work)
+                    nc_hess_g[sk] = _alloc_cpu_stage((d, M_eff, d), tdt, dev)
+                    nc_hess_j[sk] = _alloc_cpu_stage((d, d), work, dev)
             else:
                 log.warning(
                     "rslens: skipping Hessian on non-contracted doc (N=%d, M=%d; CPU stage %.2f GiB > %.2f GiB)",
@@ -3197,7 +3728,7 @@ def _r_lens_sweep_body(
             g = (
                 _seed(b, N, d, start, dev, work)
                 if basis is None
-                else basis[start : start + b].detach().to(device=dev, dtype=work)[:, None].expand(b, N, d).contiguous()
+                else _safe_to(basis[start : start + b].detach(), dev, work)[:, None].expand(b, N, d).contiguous()
             )
             if seeds is not None:
                 g = g * seeds
@@ -3209,13 +3740,15 @@ def _r_lens_sweep_body(
                     if ("mid", layer) in nc_hess_g:
                         ix = sweep_idx_map.get(("mid", layer))
                         gm_sel = g_mid if ix is None else g_mid.index_select(1, ix)
-                        nc_hess_g[("mid", layer)][start : start + b].copy_(gm_sel.detach().to(dtype=tdt))
-                        nc_hess_j[("mid", layer)][start : start + b].copy_(mid.detach())
+                        nb = dev.type == "cuda"
+                        nc_hess_g[("mid", layer)][start : start + b].copy_(gm_sel.detach().to(dtype=tdt), non_blocking=nb)
+                        nc_hess_j[("mid", layer)][start : start + b].copy_(mid.detach(), non_blocking=nb)
                     if ("in", layer) in nc_hess_g:
                         ix = sweep_idx_map.get(("in", layer))
                         g_sel = g if ix is None else g.index_select(1, ix)
-                        nc_hess_g[("in", layer)][start : start + b].copy_(g_sel.detach().to(dtype=tdt))
-                        nc_hess_j[("in", layer)][start : start + b].copy_(est.detach())
+                        nb = dev.type == "cuda"
+                        nc_hess_g[("in", layer)][start : start + b].copy_(g_sel.detach().to(dtype=tdt), non_blocking=nb)
+                        nc_hess_j[("in", layer)][start : start + b].copy_(est.detach(), non_blocking=nb)
                 else:
                     g, mid, est = vjp_fn(m, g, None, rw)
                 if "mid" in kinds:
@@ -3226,6 +3759,8 @@ def _r_lens_sweep_body(
                     doc_out.add_rows("out", layer - 1, start, start + b, est)
         if doc_hess is not None:
             assert kernels is not None
+            if dev.type == "cuda" and nc_hess_g:
+                torch.cuda.current_stream(dev).synchronize()
             try:
                 _flush_staged_r_hess(
                     nc_hess_g,
@@ -3290,8 +3825,8 @@ def _r_lens_sweep_body(
         elem_b = torch.empty((), dtype=tdt).element_size()
         need_stage_b = len(site_keys) * d * M_eff * d * elem_b
         if need_stage_b <= _HESS_STAGE_MAX_BYTES:
-            tiled_hess_g = {sk: torch.empty(d, M_eff, d, device="cpu", dtype=tdt) for sk in site_keys}
-            tiled_hess_j = {sk: torch.empty(d, d, device="cpu", dtype=work) for sk in site_keys}
+            tiled_hess_g = {sk: _alloc_cpu_stage((d, M_eff, d), tdt, dev) for sk in site_keys}
+            tiled_hess_j = {sk: _alloc_cpu_stage((d, d), work, dev) for sk in site_keys}
         else:
             log.warning(
                 "rslens: skipping Hessian on tiled doc (k_outer=%d < d=%d, N=%d, M=%d; CPU stage %.2f GiB > %.2f GiB)",
@@ -3305,8 +3840,12 @@ def _r_lens_sweep_body(
             doc_hess = None
             hess_targets = set()
 
-    mlp_step_fn = _maybe_compile(_r_mlp_bmm_step if fp8 else _r_mlp_step, dev, compile_steps)
-    mlp_par_fn = _maybe_compile(_r_mlp_bmm_par_step if fp8 else _r_mlp_par_step, dev, compile_steps)
+    local_m_cache: _MCache | None = m_cache if m_cache is not None else ({} if k_outer < k else None)
+    r_red = _maybe_compile(_bar_reduce_rows, dev, compile_steps)
+    mlp_step_fn = _maybe_compile(_r_mlp_step, dev, compile_steps)
+    mlp_bmm_step_fn = _maybe_compile(_r_mlp_bmm_step, dev, compile_steps)
+    mlp_par_fn = _maybe_compile(_r_mlp_par_step, dev, compile_steps)
+    mlp_bmm_par_fn = _maybe_compile(_r_mlp_bmm_par_step, dev, compile_steps)
     moe_step_fn = _maybe_compile(_r_moe_step, dev, compile_steps)
     moe_par_fn = _maybe_compile(_r_moe_par_step, dev, compile_steps)
     mix_at = _maybe_compile(_r_mix_step, dev, compile_steps)
@@ -3326,7 +3865,7 @@ def _r_lens_sweep_body(
             G = (
                 _seed(o_b, N, d, o_start, dev, tdt)
                 if basis is None
-                else basis[o_start:o_end].detach().to(device=dev, dtype=tdt)[:, None].expand(o_b, N, d).contiguous()
+                else _safe_to(basis[o_start:o_end].detach(), dev, tdt)[:, None].expand(o_b, N, d).contiguous()
             )
             if seeds is not None:
                 G.mul_(seeds.to(tdt))
@@ -3339,22 +3878,29 @@ def _r_lens_sweep_body(
                 m = maps[layer]
                 assert m is not None
                 is_moe = isinstance(m.mlp, MoE)
-                cached_m = None if (m_cache is None or is_moe) else m_cache.get(layer)
+                is_dense = isinstance(m.mlp, DenseMLP)
+                cached_m = None if (local_m_cache is None or not is_dense) else local_m_cache.get(layer)
                 m_eff_h = N if (acc_hess is None or acc_hess.max_positions is None) else min(N, acc_hess.max_positions)
                 elem_b = torch.empty((), dtype=tdt).element_size()
                 s_sweep_res = (2 if has_par else 1) * d * N * d * elem_b
                 hess_res = int((2 * d * m_eff_h * d * elem_b) / 0.60) if doc_hess is not None else 0
-                cache_this = (
-                    (m_cache is not None)
-                    and (cached_m is None)
-                    and fp8
-                    and (not is_moe)
-                    and (o_start == 0)
-                    and _can_cache_m(dev, N * d * d, reserve_bytes=max(s_sweep_res, hess_res))
-                )
-                m_chunks: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if cache_this else None
-                if not is_moe:
+                m_chunks: list[tuple[torch.Tensor, torch.Tensor | None]] | None = None
+                if is_dense:
                     assert isinstance(m.mlp, DenseMLP)
+                    elem_m = 1 if fp8 else m.mlp.wd.element_size()
+                    cache_this = (
+                        (local_m_cache is not None)
+                        and (cached_m is None)
+                        and (o_start == 0)
+                        and _can_cache_m(
+                            dev,
+                            N * d * d * elem_m,
+                            reserve_bytes=max(s_sweep_res, hess_res),
+                            cached_bytes=_m_cache_bytes(local_m_cache),
+                        )
+                    )
+                    if cache_this:
+                        m_chunks = []
                     chunk = _mlp_chunk(d, fp8, dev)
                     wd8 = (
                         cuda_kernels.sr_fp8(m.mlp.wd, seed, scale=_fp8_scale(m.mlp.wd))
@@ -3371,7 +3917,8 @@ def _r_lens_sweep_body(
                     wd8 = None
                     w_max = None
 
-                need_mix = m.parallel or layer > 0 or ("in" in kinds) or ("in" in hess_targets)
+                has_mix = m.mix is not None
+                need_mix = has_mix and (m.parallel or layer > 0 or ("in" in kinds) or ("in" in hess_targets))
                 mix8 = quantize_mix_fp8(m, seed, vjp=True) if (fp8 and seed is not None and need_mix) else None
                 is_dn = isinstance(m.mix, DeltaNet)
                 mix_step_fn = mix_dn if is_dn else mix_at
@@ -3383,32 +3930,36 @@ def _r_lens_sweep_body(
                         for start, b in o_blocks:
                             sl = slice(start, start + b)
                             G[sl] = (G[sl].to(work) * m.s).to(tdt)
+                    has_par_mlp = is_moe or is_dense
                     if is_moe:
                         for start, b in o_blocks:
                             if cancel_check is not None:
                                 cancel_check()
                             sl = slice(start, start + b)
                             par[sl] = moe_par_fn(m, G[sl])
-                    else:
-                        assert isinstance(m.mlp, DenseMLP)
-                        for ci, r0 in enumerate(range(0, N, chunk)):
-                            if cancel_check is not None:
-                                cancel_check()
-                            r1 = min(r0 + chunk, N)
-                            sub = slice_mlp(m, r0, r1)
-                            if fp8 and seed is not None:
-                                if cached_m is not None:
-                                    assert dequant is not None
-                                    M8, sM = cached_m[ci]
-                                    M = dequant(M8, sM, m.mlp.wd.dtype)
-                                else:
-                                    assert wd8 is not None
-                                    M = contract_chunk_fp8(sub, seed, wd8, w_max)
-                                    if m_chunks is not None:
-                                        m_chunks.append(cuda_kernels.sr_fp8(M, seed))
-                                par[:, r0:r1, :] = mlp_par_fn(sub, M, G[:, r0:r1, :], m.mlp_gain)
-                            else:
-                                par[:, r0:r1, :] = mlp_par_fn(sub, G[:, r0:r1, :], m.mlp_gain)
+                    elif is_dense:
+                        _run_r_dense_mlp_chunks(
+                            m,
+                            G,
+                            par,
+                            None,
+                            None,
+                            parallel=True,
+                            N=N,
+                            chunk=chunk,
+                            fp8=fp8,
+                            seed=seed,
+                            wd8=wd8,
+                            w_max=w_max,
+                            cached_m=cached_m,
+                            m_chunks=m_chunks,
+                            mlp_step_fn=mlp_step_fn,
+                            mlp_bmm_step_fn=mlp_bmm_step_fn,
+                            mlp_par_fn=mlp_par_fn,
+                            mlp_bmm_par_fn=mlp_bmm_par_fn,
+                            dequant=dequant,
+                            cancel_check=cancel_check,
+                        )
                         wd8 = None
                         w_max = None
                     need_est = (
@@ -3420,24 +3971,48 @@ def _r_lens_sweep_body(
                         or (layer > 0 and "out" in hess_targets)
                     )
                     est_acc = torch.empty(o_b, d, device=dev, dtype=work) if need_est else None
-                    for start, b in o_blocks:
-                        if cancel_check is not None:
-                            cancel_check()
-                        sl = slice(start, start + b)
-                        G[sl], est = (
-                            mix_par_fn(m, G[sl], par[sl], rw, mix8, seed)
-                            if fp8
-                            else mix_par_fn(m, G[sl], par[sl], rw)
-                        )
-                        if est_acc is not None:
-                            est_acc[sl] = est
+                    if has_mix and has_par_mlp:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            G[sl], est = (
+                                mix_par_fn(m, G[sl], par[sl], rw, mix8, seed)
+                                if fp8
+                                else mix_par_fn(m, G[sl], par[sl], rw)
+                            )
+                            if est_acc is not None:
+                                est_acc[sl] = est
+                    elif has_mix:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            G[sl], est = mix_step_fn(m, G[sl], rw, mix8, seed) if fp8 else mix_step_fn(m, G[sl], rw)
+                            if est_acc is not None:
+                                est_acc[sl] = est
+                    elif has_par_mlp:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            g_new = G[sl].to(work) + par[sl].to(work)
+                            G[sl] = g_new.to(tdt)
+                            if est_acc is not None:
+                                est_acc[sl] = (g_new * rw[None, :, None]).sum(dim=1)
+                    elif est_acc is not None:
+                        for start, b in o_blocks:
+                            if cancel_check is not None:
+                                cancel_check()
+                            sl = slice(start, start + b)
+                            est_acc[sl] = r_red(G[sl], rw)
                     mix8 = None
                     if est_acc is not None:
                         par_hess_pair: tuple[torch.Tensor, torch.Tensor] | None = None
                         par_h_tgts: list[tuple[str, int]] = []
                         if doc_hess is not None and acc_hess is not None:
                             assert kernels is not None
-                            W_in = kernels.get(("in", layer))
+                            W_in, w_pos = _kernel_and_pos(kernels, ("in", layer))
                             if "mid" in hess_targets:
                                 par_h_tgts.append(("mid", layer))
                             if "in" in hess_targets:
@@ -3449,11 +4024,16 @@ def _r_lens_sweep_body(
                                     if ("in", layer) in tiled_hess_g:
                                         ix = sweep_idx_map.get(("in", layer))
                                         g_sel = G if ix is None else G.index_select(1, ix)
-                                        tiled_hess_g[("in", layer)][o_start:o_end].copy_(g_sel.detach())
-                                        tiled_hess_j[("in", layer)][o_start:o_end].copy_(est_acc.detach())
+                                        nb = dev.type == "cuda"
+                                        tiled_hess_g[("in", layer)][o_start:o_end].copy_(g_sel.detach(), non_blocking=nb)
+                                        tiled_hess_j[("in", layer)][o_start:o_end].copy_(est_acc.detach(), non_blocking=nb)
                                 else:
                                     par_hess_pair = doc_hessian(
-                                        G, est_acc / w_doc, W_in, idx=sweep_idx_map.get(("in", layer))
+                                        G,
+                                        est_acc / w_doc,
+                                        W_in,
+                                        idx=sweep_idx_map.get(("in", layer)),
+                                        w_positions=w_pos,
                                     )
                         est_targets: list[tuple[str, int]] = []
                         if "mid" in kinds:
@@ -3481,49 +4061,64 @@ def _r_lens_sweep_body(
                             G[sl], est = moe_step_fn(m, G[sl], rw)
                             if mid_acc is not None:
                                 mid_acc[sl] = est
-                    else:
-                        assert isinstance(m.mlp, DenseMLP)
-                        for ci, r0 in enumerate(range(0, N, chunk)):
-                            if cancel_check is not None:
-                                cancel_check()
-                            r1 = min(r0 + chunk, N)
-                            sub = slice_mlp(m, r0, r1)
-                            if fp8 and seed is not None:
-                                if cached_m is not None:
-                                    assert dequant is not None
-                                    M8, sM = cached_m[ci]
-                                    M = dequant(M8, sM, m.mlp.wd.dtype)
-                                else:
-                                    assert wd8 is not None
-                                    M = contract_chunk_fp8(sub, seed, wd8, w_max)
-                                    if m_chunks is not None:
-                                        m_chunks.append(cuda_kernels.sr_fp8(M, seed))
-                                g_c, est = mlp_step_fn(sub, M, G[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
-                            else:
-                                g_c, est = mlp_step_fn(sub, G[:, r0:r1, :], rw[r0:r1], m.mlp_gain)
-                            G[:, r0:r1, :] = g_c
-                            if mid_acc is not None:
-                                mid_acc.add_(est)
+                    elif is_dense:
+                        _run_r_dense_mlp_chunks(
+                            m,
+                            G,
+                            G,
+                            rw,
+                            mid_acc,
+                            parallel=False,
+                            N=N,
+                            chunk=chunk,
+                            fp8=fp8,
+                            seed=seed,
+                            wd8=wd8,
+                            w_max=w_max,
+                            cached_m=cached_m,
+                            m_chunks=m_chunks,
+                            mlp_step_fn=mlp_step_fn,
+                            mlp_bmm_step_fn=mlp_bmm_step_fn,
+                            mlp_par_fn=mlp_par_fn,
+                            mlp_bmm_par_fn=mlp_bmm_par_fn,
+                            dequant=dequant,
+                            cancel_check=cancel_check,
+                        )
                         wd8 = None
                         w_max = None
+                    else:
+                        if m.s is not None:
+                            for start, b in o_blocks:
+                                if cancel_check is not None:
+                                    cancel_check()
+                                sl = slice(start, start + b)
+                                G[sl] = (G[sl].to(work) * m.s).to(tdt)
+                        if mid_acc is not None:
+                            for start, b in o_blocks:
+                                if cancel_check is not None:
+                                    cancel_check()
+                                sl = slice(start, start + b)
+                                mid_acc[sl] = r_red(G[sl], rw)
 
                     mid_hess_pair: tuple[torch.Tensor, torch.Tensor] | None = None
                     if doc_hess is not None and acc_hess is not None and "mid" in hess_targets and mid_acc is not None:
                         assert kernels is not None
-                        W_mid = kernels.get(("mid", layer))
+                        W_mid, w_pos = _kernel_and_pos(kernels, ("mid", layer))
                         if W_mid is not None:
                             if tiled_hess_g is not None and tiled_hess_j is not None:
                                 if ("mid", layer) in tiled_hess_g:
                                     ix = sweep_idx_map.get(("mid", layer))
                                     g_sel = G if ix is None else G.index_select(1, ix)
-                                    tiled_hess_g[("mid", layer)][o_start:o_end].copy_(g_sel.detach())
-                                    tiled_hess_j[("mid", layer)][o_start:o_end].copy_(mid_acc.detach())
+                                    nb = dev.type == "cuda"
+                                    tiled_hess_g[("mid", layer)][o_start:o_end].copy_(g_sel.detach(), non_blocking=nb)
+                                    tiled_hess_j[("mid", layer)][o_start:o_end].copy_(mid_acc.detach(), non_blocking=nb)
                             else:
                                 pair = doc_hessian(
                                     G,
                                     mid_acc / w_doc,
                                     W_mid,
                                     idx=sweep_idx_map.get(("mid", layer)),
+                                    w_positions=w_pos,
                                 )
                                 if idx == 0:
                                     mid_hess_pair = pair
@@ -3540,13 +4135,20 @@ def _r_lens_sweep_body(
                             or (layer > 0 and "out" in hess_targets)
                         )
                         out_acc = torch.empty(o_b, d, device=dev, dtype=work) if need_in_est else None
-                        for start, b in o_blocks:
-                            if cancel_check is not None:
-                                cancel_check()
-                            sl = slice(start, start + b)
-                            G[sl], est = mix_step_fn(m, G[sl], rw, mix8, seed) if fp8 else mix_step_fn(m, G[sl], rw)
-                            if out_acc is not None:
-                                out_acc[sl] = est
+                        if has_mix:
+                            for start, b in o_blocks:
+                                if cancel_check is not None:
+                                    cancel_check()
+                                sl = slice(start, start + b)
+                                G[sl], est = mix_step_fn(m, G[sl], rw, mix8, seed) if fp8 else mix_step_fn(m, G[sl], rw)
+                                if out_acc is not None:
+                                    out_acc[sl] = est
+                        elif out_acc is not None:
+                            for start, b in o_blocks:
+                                if cancel_check is not None:
+                                    cancel_check()
+                                sl = slice(start, start + b)
+                                out_acc[sl] = r_red(G[sl], rw)
                     mix8 = None
                     if mid_acc is not None and "mid" in kinds:
                         doc_out.add_rows("mid", layer, o_start, o_end, mid_acc)
@@ -3563,7 +4165,7 @@ def _r_lens_sweep_body(
                             doc_out.add_many_rows(out_targets, o_start, o_end, out_acc)
                         if doc_hess is not None and acc_hess is not None:
                             assert kernels is not None
-                            W_in = kernels.get(("in", layer))
+                            W_in, w_pos = _kernel_and_pos(kernels, ("in", layer))
                             h_out_tgts: list[tuple[str, int]] = []
                             if "in" in hess_targets:
                                 h_out_tgts.append(("in", layer))
@@ -3574,20 +4176,22 @@ def _r_lens_sweep_body(
                                     if ("in", layer) in tiled_hess_g:
                                         ix = sweep_idx_map.get(("in", layer))
                                         g_sel = G if ix is None else G.index_select(1, ix)
-                                        tiled_hess_g[("in", layer)][o_start:o_end].copy_(g_sel.detach())
-                                        tiled_hess_j[("in", layer)][o_start:o_end].copy_(out_acc.detach())
+                                        nb = dev.type == "cuda"
+                                        tiled_hess_g[("in", layer)][o_start:o_end].copy_(g_sel.detach(), non_blocking=nb)
+                                        tiled_hess_j[("in", layer)][o_start:o_end].copy_(out_acc.detach(), non_blocking=nb)
                                 else:
                                     So, Si = doc_hessian(
                                         G,
                                         out_acc / w_doc,
                                         W_in,
                                         idx=sweep_idx_map.get(("in", layer)),
+                                        w_positions=w_pos,
                                     )
                                     doc_hess.add_many(h_out_tgts, So, Si, w_doc)
                                     del So, Si
 
-                if m_chunks is not None and m_cache is not None:
-                    m_cache[layer] = m_chunks
+                if m_chunks is not None and local_m_cache is not None:
+                    local_m_cache[layer] = m_chunks
                 if consume_pass:
                     maps[layer] = None
 
@@ -3595,6 +4199,8 @@ def _r_lens_sweep_body(
 
         if doc_hess is not None and tiled_hess_g is not None and tiled_hess_j is not None:
             assert kernels is not None
+            if dev.type == "cuda" and tiled_hess_g:
+                torch.cuda.current_stream(dev).synchronize()
             _flush_staged_r_hess(
                 tiled_hess_g,
                 tiled_hess_j,
@@ -3689,7 +4295,7 @@ def s_lens_doc(
     source: int = 0,
     maps: list[Layer] | None = None,
     consume: bool = True,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None = None,
+    m_cache: _MCache | None = None,
     skip_first: int = SKIP_FIRST,
     first: int | None = None,
     drop_last: bool = True,
@@ -3709,6 +4315,11 @@ def s_lens_doc(
     if maps is not None and acc_hess is not None and kernels is None:
         raise ValueError("kernels must be provided when passing both pre-built maps and acc_hess")
     use_fp8 = fp8 or (isinstance(model_or_spec, nn.Module) and bool(getattr(model_or_spec, "_fp8", False)))
+    if maps is not None and any(bool(m.fp8) != bool(use_fp8) for m in maps):
+        raise ValueError(
+            f"Pre-built maps have fp8={[bool(m.fp8) for m in maps]!r}, which does not match "
+            f"fp8={bool(use_fp8)!r}; linearize maps with matching fp8={bool(use_fp8)!r}"
+        )
     eff_skip = skip_first if first is None else int(first)
     target = _resolve_target(model_or_spec)
     n_maps_expected = None if maps is None else len(maps)
@@ -3814,7 +4425,7 @@ def r_lens_doc(
     read_rows: torch.Tensor | None = None,
     maps: list[Layer] | None = None,
     consume: bool = True,
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None = None,
+    m_cache: _MCache | None = None,
     skip_first: int = SKIP_FIRST,
     first: int | None = None,
     drop_last: bool = True,
@@ -3834,6 +4445,11 @@ def r_lens_doc(
     if maps is not None and acc_hess is not None and kernels is None:
         raise ValueError("kernels must be provided when passing both pre-built maps and acc_hess")
     use_fp8 = fp8 or (isinstance(model_or_spec, nn.Module) and bool(getattr(model_or_spec, "_fp8", False)))
+    if maps is not None and any(bool(m.fp8) != bool(use_fp8) for m in maps):
+        raise ValueError(
+            f"Pre-built maps have fp8={[bool(m.fp8) for m in maps]!r}, which does not match "
+            f"fp8={bool(use_fp8)!r}; linearize maps with matching fp8={bool(use_fp8)!r}"
+        )
     eff_skip = skip_first if first is None else int(first)
     target = _resolve_target(model_or_spec)
     n_maps_expected = None if maps is None else len(maps)
@@ -3934,6 +4550,7 @@ def input_reads_doc(
     covectors: torch.Tensor,
     layers: Sequence[int],
     *,
+    dim_batch: int = DIM_BATCH,
     seed_rows: torch.Tensor | None = None,
     source_rows: torch.Tensor | None = None,
     skip_first: int = SKIP_FIRST,
@@ -3956,6 +4573,34 @@ def input_reads_doc(
     use_fp8 = fp8 or (isinstance(model_or_spec, nn.Module) and bool(getattr(model_or_spec, "_fp8", False)))
     eff_skip = skip_first if first is None else int(first)
     target = _resolve_target(model_or_spec)
+    layer_list = [int(l) for l in layers]
+    if covectors.ndim != 2:
+        raise ValueError(f"covectors must be 2D [b, d], got shape {tuple(covectors.shape)}")
+    if len(layer_list) != int(covectors.shape[0]):
+        raise ValueError(f"layers length {len(layer_list)} != covectors rows {int(covectors.shape[0])}")
+
+    if isinstance(target, StackSpec):
+        n_total_layers = target.n_layers
+        d_expected = target.d_model
+        if int(covectors.shape[1]) != d_expected:
+            raise ValueError(f"covectors must have shape [b, {d_expected}], got {tuple(covectors.shape)}")
+        is_bar_spec = (
+            target.readout_router is not None
+            or target.routing_block_size > 0
+            or any(b.attn_router is not None or b.mlp_router is not None for b in target.blocks)
+        )
+        if is_bar_spec:
+            raise NotImplementedError("input_reads_doc does not support BAR models")
+    else:
+        n_total_layers = len(get_layers(target))
+        d_expected = int(covectors.shape[1])
+
+    if len(layer_list) == 0:
+        return torch.empty(0, d_expected, device=covectors.device, dtype=promote_work_dtype(covectors.dtype))
+    max_layer = max(layer_list)
+    if max_layer >= n_total_layers or min(layer_list) < 0:
+        raise ValueError(f"layer indices must lie in [0, {n_total_layers - 1}], got {layer_list}")
+
     maps = linearize(
         target,
         inputs,
@@ -3966,47 +4611,86 @@ def input_reads_doc(
         rules=rules,
         inject_resid=inject_resid,
         fp8=use_fp8,
+        max_layer=max_layer,
     )
     if _is_bar_maps(maps):
         raise NotImplementedError("input_reads_doc does not support BAR models")
     N, d, dev = rows(maps)
     tdt = _tangent_dtype(maps)
     work = promote_work_dtype(tdt)
-    c = covectors.detach().to(device=dev, dtype=work)
-    if c.ndim != 2 or int(c.shape[1]) != d:
-        raise ValueError(f"covectors must have shape [b, {d}], got {tuple(c.shape)}")
-    layer_list = [int(l) for l in layers]
-    if len(layer_list) != int(c.shape[0]):
-        raise ValueError(f"layers length {len(layer_list)} != covectors rows {int(c.shape[0])}")
-    if len(layer_list) == 0:
-        return torch.empty(0, d, device=dev, dtype=work)
-    max_layer = max(layer_list)
-    if max_layer >= len(maps) or min(layer_list) < 0:
-        raise ValueError(f"layer indices must lie in [0, {len(maps) - 1}], got {layer_list}")
+    if int(covectors.shape[1]) != d:
+        raise ValueError(f"covectors must have shape [b, {d}], got {tuple(covectors.shape)}")
+    c = _safe_to(covectors.detach(), dev, work)
 
-    at = torch.as_tensor(layer_list, device=dev, dtype=torch.long)
     row_w = (
         torch.ones(N, device=dev, dtype=work)
         if seed_rows is None
-        else seed_rows.detach().to(device=dev, dtype=work).reshape(N)
+        else _safe_to(seed_rows.detach(), dev, work).reshape(N)
     )
     w_sum = row_w.sum()
     if float(w_sum.item()) <= 0.0:
         return torch.zeros(len(layer_list), d, device=dev, dtype=work)
     row_norm = row_w / w_sum
+    src_w = None if source_rows is None else _safe_to(source_rows.detach(), dev, work).reshape(N)
 
-    vjp_fn = _maybe_compile(vjp, dev, _should_compile(compile_steps, dev, d))
-    G = torch.zeros(len(layer_list), N, d, device=dev, dtype=work)
-    for layer in range(max_layer, -1, -1):
-        if cancel_check is not None:
-            cancel_check()
-        _res_resident(target, layer)
-        seed_t = (c * (at == layer).to(work)[:, None])[:, None] * row_norm[None, :, None]
-        G, _, _ = vjp_fn(maps[layer], G, seed_t)
-    if source_rows is None:
-        return G.sum(dim=1)
-    src_m = source_rows.detach().to(device=dev, dtype=torch.bool).reshape(N)
-    return G[:, src_m].sum(dim=1)
+    # Sort covectors descending by target layer, chunk by dim_batch, and activate rows only at
+    # their injection layer so identically-zero rows are never propagated above their layer.
+    n_cov = len(layer_list)
+    order_idx = sorted(range(n_cov), key=lambda i: layer_list[i], reverse=True)
+    out = torch.empty(n_cov, d, device=dev, dtype=work)
+    use_compile = _should_compile(compile_steps, dev, d)
+    mlp_vjp_fn = _maybe_compile(_input_read_mlp_step, dev, use_compile)
+    mix_at_vjp_fn = _maybe_compile(_input_read_mix_step, dev, use_compile)
+    mix_dn_vjp_fn = _maybe_compile(_input_read_dn_step, dev, use_compile)
+    par_at_vjp_fn = _maybe_compile(_input_read_par_step, dev, use_compile)
+    par_dn_vjp_fn = _maybe_compile(_input_read_par_dn_step, dev, use_compile)
+    step_b = max(1, int(dim_batch))
+
+    for c0 in range(0, n_cov, step_b):
+        chunk_orig = order_idx[c0 : c0 + step_b]
+        chunk_layers = [layer_list[i] for i in chunk_orig]
+        b_chunk = len(chunk_orig)
+        chunk_idx_t = torch.tensor(chunk_orig, device=dev, dtype=torch.long)
+        c_chunk = c.index_select(0, chunk_idx_t)
+        G_buf = torch.zeros(b_chunk, N, d, device=dev, dtype=work)
+        active_end = 0
+        chunk_max = chunk_layers[0]
+        for layer in range(chunk_max, -1, -1):
+            if cancel_check is not None:
+                cancel_check()
+            new_end = active_end
+            while new_end < b_chunk and chunk_layers[new_end] == layer:
+                new_end += 1
+            if new_end == 0:
+                continue
+            _res_resident(target, layer)
+            if layer > 0:
+                _res_prefetch(target, layer - 1)
+            m = maps[layer]
+            is_dn = isinstance(m.mix, DeltaNet)
+            if m.parallel:
+                if active_end > 0:
+                    par_fn = par_dn_vjp_fn if is_dn else par_at_vjp_fn
+                    G_buf[:active_end] = par_fn(m, G_buf[:active_end])
+                if new_end > active_end:
+                    G_buf[active_end:new_end] = c_chunk[active_end:new_end, None] * row_norm[None, :, None]
+                    active_end = new_end
+            else:
+                if active_end > 0 and (m.s is not None or m.mlp is not None):
+                    G_buf[:active_end] = mlp_vjp_fn(m, G_buf[:active_end])
+                if new_end > active_end:
+                    G_buf[active_end:new_end] = c_chunk[active_end:new_end, None] * row_norm[None, :, None]
+                    active_end = new_end
+                if m.mix is not None:
+                    mix_fn = mix_dn_vjp_fn if is_dn else mix_at_vjp_fn
+                    G_buf[:active_end] = mix_fn(m, G_buf[:active_end])
+        reduced = (
+            G_buf.sum(dim=1)
+            if src_w is None
+            else (G_buf * src_w[None, :, None]).sum(dim=1)
+        )
+        out.index_copy_(0, chunk_idx_t, reduced)
+    return out
 
 
 @torch.no_grad()
@@ -4046,18 +4730,18 @@ def joint_doc(
     use_fp8 = fp8 or (isinstance(model_or_spec, nn.Module) and bool(getattr(model_or_spec, "_fp8", False)))
     eff_skip = skip_first if first is None else int(first)
     target = _resolve_target(model_or_spec)
-    cb = None if acc_cov is None else acc_cov.cov_callback(half)
+    cb = None if acc_cov is None else acc_cov.cov_callback(half, staged=True)
     kernels: Mapping[tuple[str, int], torch.Tensor | None] | None = None
     want_r_h = acc_r_hess is not None and acc_r is not None
     want_s_h = acc_s_hess is not None and acc_s is not None
     if want_r_h or want_s_h:
         h_owner = acc_s_hess if want_s_h else acc_r_hess
         assert h_owner is not None
-        extra_tgts = acc_r_hess.targets if (want_r_h and want_s_h and acc_r_hess is not None) else ()
+        extra_accs = (acc_r_hess,) if (want_r_h and want_s_h and acc_r_hess is not None) else ()
         cb, kernels = h_owner.kernel_callback(
             cb,
             max_layer=None if want_s_h else r_layers,
-            extra_targets=extra_tgts,
+            extra_accumulators=extra_accs,
         )
     try:
         maps = linearize(
@@ -4081,9 +4765,7 @@ def joint_doc(
     if _rw_acc is not None:
         _rw_acc.record(maps)
     is_bar = _is_bar_maps(maps)
-    m_cache: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] | None = (
-        {} if (acc_r is not None and acc_s is not None and use_fp8) else None
-    )
+    m_cache: _MCache | None = {} if (acc_r is not None and acc_s is not None) else None
     if acc_r is not None:
         r_n = len(maps) if r_layers is None else int(r_layers)
         if is_bar and r_n != len(maps):
@@ -4176,7 +4858,7 @@ def _extract_norm_gammas(
     def _w(norm: NormSpec | None) -> torch.Tensor:
         if norm is None or norm.weight is None:
             return torch.ones(d, device=device, dtype=dtype)
-        w = norm.weight.detach().to(device=device, dtype=dtype)
+        w = _safe_to(norm.weight.detach(), device, dtype)
         off = float(getattr(norm, "offset", 0.0))
         return w + off if off != 0.0 else w
 
@@ -4203,19 +4885,28 @@ def _split_docs(
     inject_resid: Mapping[tuple[int, str], torch.Tensor] | None,
 ) -> list[tuple[torch.Tensor, torch.Tensor | None, Mapping[tuple[int, str], torch.Tensor] | None]]:
     """Normalize ``inputs`` (1D/2D/3D tensor or sequence of tensors) into per-document tuples."""
+    def _resolve_doc_embed(b: int, B: int) -> torch.Tensor | None:
+        if embeds is None:
+            return None
+        if isinstance(embeds, torch.Tensor):
+            if embeds.ndim == 3:
+                if int(embeds.shape[0]) != B:
+                    raise ValueError(f"embeds batch size {int(embeds.shape[0])} != inputs batch size {B}")
+                return embeds[b : b + 1]
+            return embeds
+        if len(embeds) != B:
+            raise ValueError(f"embeds length {len(embeds)} != inputs batch size {B}")
+        return embeds[b]
+
     if isinstance(inputs, torch.Tensor):
         if inputs.is_floating_point():
             if inputs.ndim == 2:
-                return [(inputs, embeds if isinstance(embeds, torch.Tensor) else None, inject_resid)]
+                return [(inputs, _resolve_doc_embed(0, 1), inject_resid)]
             if inputs.ndim == 3:
                 B = int(inputs.shape[0])
                 docs = []
                 for b in range(B):
-                    eb = (
-                        embeds[b : b + 1]
-                        if (isinstance(embeds, torch.Tensor) and embeds.ndim == 3 and embeds.shape[0] == B)
-                        else (embeds if isinstance(embeds, torch.Tensor) else None)
-                    )
+                    eb = _resolve_doc_embed(b, B)
                     inj_b = (
                         {
                             k: (v[b : b + 1] if (v.ndim == 3 and v.shape[0] == B) else v)
@@ -4228,16 +4919,12 @@ def _split_docs(
                 return docs
             raise ValueError(f"Floating inputs must be 2D [T, d] or 3D [B, T, d], got shape {tuple(inputs.shape)}")
         if inputs.ndim == 1:
-            return [(inputs, embeds if isinstance(embeds, torch.Tensor) else None, inject_resid)]
+            return [(inputs, _resolve_doc_embed(0, 1), inject_resid)]
         if inputs.ndim == 2:
             B = int(inputs.shape[0])
             docs = []
             for b in range(B):
-                eb = (
-                    embeds[b : b + 1]
-                    if (isinstance(embeds, torch.Tensor) and embeds.ndim == 3 and embeds.shape[0] == B)
-                    else (embeds if isinstance(embeds, torch.Tensor) else None)
-                )
+                eb = _resolve_doc_embed(b, B)
                 inj_b = (
                     {
                         k: (v[b : b + 1] if (v.ndim == 3 and v.shape[0] == B) else v)
@@ -4250,10 +4937,19 @@ def _split_docs(
             return docs
         raise ValueError(f"Token-ID inputs must be 1D [T] or 2D [B, T], got shape {tuple(inputs.shape)}")
 
+    B_seq = len(inputs)
     docs_seq: list[tuple[torch.Tensor, torch.Tensor | None, Mapping[tuple[int, str], torch.Tensor] | None]] = []
     for idx, doc in enumerate(inputs):
-        eb_i = None if embeds is None else (embeds[idx] if isinstance(embeds, Sequence) else embeds)
-        docs_seq.append((doc, eb_i, inject_resid))
+        eb_i = _resolve_doc_embed(idx, B_seq)
+        inj_i = (
+            {
+                k: (v[idx : idx + 1] if (v.ndim == 3 and v.shape[0] == B_seq) else v)
+                for k, v in inject_resid.items()
+            }
+            if inject_resid is not None
+            else None
+        )
+        docs_seq.append((doc, eb_i, inj_i))
     return docs_seq
 
 

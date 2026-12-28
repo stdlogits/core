@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sprout-lm"
-version = "1.0.3"
+version = "1.0.4"
 description = "Clean reference implementation of Bilinear Triply Gated Attention (bTGA), Bilinear Gated DeltaNet (bGDN), Block Attention Residuals (BAR), NorMuonH/NAdam optimizers, and basis-privilege diagnostics."
 readme = "README.md"
 requires-python = ">=3.11"
