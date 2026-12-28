@@ -341,11 +341,18 @@ patched = AutoConfig.from_pretrained.__func__
 sprout.register_auto()
 assert AutoConfig.from_pretrained.__func__ is patched
 
-cfg = AutoConfig.from_pretrained("stdlogits/sprout-1.1-btga-bgdn")
+cfg = AutoConfig.from_pretrained("stdlogits/sprout-1.1-btga-bgdn-micro")
 assert isinstance(cfg, shf.SproutConfig)
 assert cfg.qk_bilinear is True and cfg.gdn_qk_bilinear is True
+assert cfg.hidden_size == 1536 and cfg.intermediate_size == 6656
 
-cfg_tga = AutoConfig.from_pretrained("stdlogits/sprout-1.1-tga")
+cfg_nano = AutoConfig.from_pretrained("stdlogits/sprout-1.1-btga-bgdn-nano")
+assert cfg_nano.hidden_size == 1152 and cfg_nano.intermediate_size == 4992
+
+cfg_pico = AutoConfig.from_pretrained("stdlogits/sprout-1.1-btga-bgdn-pico")
+assert cfg_pico.hidden_size == 768 and cfg_pico.intermediate_size == 3328
+
+cfg_tga = AutoConfig.from_pretrained("stdlogits/sprout-1.1-tga-micro")
 assert isinstance(cfg_tga, shf.SproutConfig)
 assert cfg_tga.qk_bilinear is False and cfg_tga.gdn_qk_bilinear is False
 """

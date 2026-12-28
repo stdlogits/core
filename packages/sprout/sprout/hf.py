@@ -51,21 +51,137 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 SPROUT_HUB_REPO = "stdlogits/sprout-1.1"
+# Dense Sprout 1.1 scale table matching pretrain-experiment's SCALES ladder
+# (intermediate_size = experts_per_token * expert_intermediate).
+SPROUT_SCALES: dict[str, dict[str, int]] = {
+    "atto": {
+        "hidden_size": 384,
+        "intermediate_size": 1664,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 2,
+        "head_dim": 256,
+        "linear_num_key_heads": 4,
+        "linear_key_head_dim": 128,
+    },
+    "femto": {
+        "hidden_size": 576,
+        "intermediate_size": 2496,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 3,
+        "head_dim": 256,
+        "linear_num_key_heads": 6,
+        "linear_key_head_dim": 128,
+    },
+    "pico": {
+        "hidden_size": 768,
+        "intermediate_size": 3328,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 4,
+        "head_dim": 256,
+        "linear_num_key_heads": 8,
+        "linear_key_head_dim": 128,
+    },
+    "nano": {
+        "hidden_size": 1152,
+        "intermediate_size": 4992,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 6,
+        "head_dim": 256,
+        "linear_num_key_heads": 12,
+        "linear_key_head_dim": 128,
+    },
+    "micro": {
+        "hidden_size": 1536,
+        "intermediate_size": 6656,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 8,
+        "head_dim": 256,
+        "linear_num_key_heads": 16,
+        "linear_key_head_dim": 128,
+    },
+    "mini": {
+        "hidden_size": 2304,
+        "intermediate_size": 9984,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 12,
+        "head_dim": 256,
+        "linear_num_key_heads": 24,
+        "linear_key_head_dim": 128,
+    },
+    "small": {
+        "hidden_size": 2304,
+        "intermediate_size": 19968,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 24,
+        "head_dim": 256,
+        "linear_num_key_heads": 48,
+        "linear_key_head_dim": 128,
+    },
+    "medium": {
+        "hidden_size": 2304,
+        "intermediate_size": 39936,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 24,
+        "head_dim": 256,
+        "linear_num_key_heads": 48,
+        "linear_key_head_dim": 128,
+    },
+    "large": {
+        "hidden_size": 2304,
+        "intermediate_size": 79872,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 24,
+        "head_dim": 256,
+        "linear_num_key_heads": 48,
+        "linear_key_head_dim": 128,
+    },
+    "extra": {
+        "hidden_size": 2304,
+        "intermediate_size": 159744,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 24,
+        "head_dim": 256,
+        "linear_num_key_heads": 48,
+        "linear_key_head_dim": 128,
+    },
+}
+
+_BTGA_MICRO: dict[str, Any] = {
+    "repo": SPROUT_HUB_REPO,
+    "filename": "sprout-1.1-btga-bgdn/runs/micro-DBC-s1.pt.17799",
+    "scale": "micro",
+    "qk_silu": True,
+    "qk_bilinear": True,
+    "gdn_qk_bilinear": True,
+}
+_TGA_MICRO: dict[str, Any] = {
+    "repo": SPROUT_HUB_REPO,
+    "filename": "sprout-1.1-tga/runs/micro-DS-s1.pt.17799",
+    "scale": "micro",
+    "qk_silu": True,
+    "qk_bilinear": False,
+    "gdn_qk_bilinear": False,
+}
+
 SPROUT_VARIANTS: dict[str, dict[str, Any]] = {
-    "stdlogits/sprout-1.1-btga-bgdn": {
+    "stdlogits/sprout-1.1-btga-bgdn-micro": dict(_BTGA_MICRO),
+    "stdlogits/sprout-1.1-btga-bgdn-nano": {
         "repo": SPROUT_HUB_REPO,
-        "filename": "sprout-1.1-btga-bgdn/runs/micro-DBC-s1.pt.17799",
+        "filename": "sprout-1.1-btga-bgdn/runs/nano-DBC-s1.pt.13352",
+        "scale": "nano",
         "qk_silu": True,
         "qk_bilinear": True,
         "gdn_qk_bilinear": True,
     },
-    "stdlogits/sprout-1.1-tga": {
+    "stdlogits/sprout-1.1-btga-bgdn-pico": {
         "repo": SPROUT_HUB_REPO,
-        "filename": "sprout-1.1-tga/runs/micro-DS-s1.pt.17799",
+        "filename": "sprout-1.1-btga-bgdn/runs/pico-DBC-s1.pt.8905",
+        "scale": "pico",
         "qk_silu": True,
-        "qk_bilinear": False,
-        "gdn_qk_bilinear": False,
+        "qk_bilinear": True,
+        "gdn_qk_bilinear": True,
     },
+    "stdlogits/sprout-1.1-tga-micro": dict(_TGA_MICRO),
 }
 
 CANONICAL_TOKENIZER = "EleutherAI/gpt-neox-20b"
@@ -87,6 +203,17 @@ class SproutConfig(PreTrainedConfig):
 
     model_type = "sprout"
     keys_to_ignore_at_inference = ["past_key_values"]
+
+    @classmethod
+    def from_scale(cls, scale: str, **kwargs: Any) -> SproutConfig:
+        """Build a :class:`SproutConfig` from a named ``SPROUT_SCALES`` entry."""
+        if scale not in SPROUT_SCALES:
+            raise ValueError(
+                f"Unknown Sprout scale {scale!r}; expected one of {sorted(SPROUT_SCALES)}"
+            )
+        params: dict[str, Any] = dict(SPROUT_SCALES[scale])
+        params.update(kwargs)
+        return cls(**params)
 
     def __init__(
         self,
@@ -994,7 +1121,9 @@ def load_sprout_config(
     del revision
     spec = SPROUT_VARIANTS[str(model_id)]
     clean = {k: v for k, v in kwargs.items() if k not in ("trust_remote_code", "revision")}
-    return SproutConfig(
+    scale = str(spec.get("scale", "micro"))
+    return SproutConfig.from_scale(
+        scale,
         qk_silu=bool(spec["qk_silu"]),
         qk_bilinear=bool(spec["qk_bilinear"]),
         gdn_qk_bilinear=bool(spec["gdn_qk_bilinear"]),

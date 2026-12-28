@@ -403,3 +403,35 @@ def test_gqa_and_gva_mps_parity() -> None:
         yg_last = bgdn(x, last_only=True)
         assert torch.allclose(yg.cpu(), yg_c.cpu(), atol=1e-4)
         assert torch.allclose(yg_last.cpu(), yg[:, -1:].cpu(), atol=1e-4)
+
+
+def test_sprout_scales_and_variants() -> None:
+    pytest.importorskip("transformers")
+    from sprout.hf import SPROUT_SCALES, SPROUT_VARIANTS, SproutConfig, load_sprout_config
+
+    expected = ("atto", "femto", "pico", "nano", "micro", "mini", "small", "medium", "large", "extra")
+    assert tuple(SPROUT_SCALES) == expected
+    for scale in expected:
+        cfg = SproutConfig.from_scale(scale)
+        assert cfg.hidden_size == SPROUT_SCALES[scale]["hidden_size"]
+        assert cfg.intermediate_size == SPROUT_SCALES[scale]["intermediate_size"]
+        assert cfg.num_attention_heads == SPROUT_SCALES[scale]["num_attention_heads"]
+        assert cfg.linear_num_key_heads == SPROUT_SCALES[scale]["linear_num_key_heads"]
+
+    with pytest.raises(ValueError, match="Unknown Sprout scale"):
+        SproutConfig.from_scale("nonexistent")
+
+    pico = load_sprout_config("stdlogits/sprout-1.1-btga-bgdn-pico")
+    nano = load_sprout_config("stdlogits/sprout-1.1-btga-bgdn-nano")
+    micro = load_sprout_config("stdlogits/sprout-1.1-btga-bgdn-micro")
+    tga = load_sprout_config("stdlogits/sprout-1.1-tga-micro")
+    assert (pico.hidden_size, pico.intermediate_size, pico.num_attention_heads, pico.linear_num_key_heads) == (768, 3328, 4, 8)
+    assert (nano.hidden_size, nano.intermediate_size, nano.num_attention_heads, nano.linear_num_key_heads) == (1152, 4992, 6, 12)
+    assert (micro.hidden_size, micro.intermediate_size, micro.num_attention_heads, micro.linear_num_key_heads) == (1536, 6656, 8, 16)
+    assert tga.qk_bilinear is False and tga.gdn_qk_bilinear is False
+    assert set(SPROUT_VARIANTS) == {
+        "stdlogits/sprout-1.1-btga-bgdn-pico",
+        "stdlogits/sprout-1.1-btga-bgdn-nano",
+        "stdlogits/sprout-1.1-btga-bgdn-micro",
+        "stdlogits/sprout-1.1-tga-micro",
+    }
