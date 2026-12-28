@@ -2117,3 +2117,1112 @@ def test_sprout_attention_and_btga_qk_norm_forward_hooks_fire(dtype: torch.dtype
                 h.remove()
         assert seen == {"q_norm": (2, exp_q_t, 4, 4), "k_norm": (2, 5, 2, 4)}
 
+
+def test_hook_safe_fused_projections_and_pos_embed() -> None:
+    """Hooks on small-width fused linears and _TrunkBase.pos_embed must fire with exact parity."""
+    from torch.nn.modules.module import register_module_forward_hook
+
+    from sprout.blocks import BGDNMixer, BTGAAttention, SwiGLUMLP
+    from sprout.hf import SproutConfig, SproutDecoderLayer, SproutForCausalLM
+
+    torch.manual_seed(282)
+    B, T, D = 2, 5, 16  # D <= _FUSE_LINEAR_MAX_DIM (128)
+    x = torch.randn((B, T, D))
+
+    # 1. Standalone SwiGLUMLP: forward hook, full backward hook, and global forward hook.
+    mlp = SwiGLUMLP(D, 32).eval()
+    with torch.no_grad():
+        ref_mlp = mlp(x)
+        ref_mlp_c, _ = mlp(x, return_cache=True)
+
+    for proj_name in ("gate_proj", "up_proj"):
+        fired: list[tuple[int, ...]] = []
+        h = getattr(mlp, proj_name).register_forward_hook(
+            lambda _m, _inp, out: fired.append(tuple(out.shape))
+        )
+        try:
+            with torch.no_grad():
+                y = mlp(x)
+                y_c, _ = mlp(x, return_cache=True)
+        finally:
+            h.remove()
+        assert fired == [(B, T, 32), (B, T, 32)], f"{proj_name} hook did not fire"
+        assert torch.allclose(y, ref_mlp, atol=1e-6)
+        assert torch.allclose(y_c, ref_mlp_c, atol=1e-6)
+
+    bwd_fired: list[tuple[int, ...]] = []
+    h_bwd = mlp.gate_proj.register_full_backward_hook(
+        lambda _m, _gi, go: bwd_fired.append(tuple(go[0].shape))
+    )
+    try:
+        x_g = x.clone().requires_grad_(True)
+        mlp(x_g).square().mean().backward()
+    finally:
+        h_bwd.remove()
+    assert bwd_fired == [(B, T, 32)]
+
+    global_seen: list[torch.nn.Module] = []
+    h_glob = register_module_forward_hook(lambda m, _i, _o: global_seen.append(m))
+    try:
+        with torch.no_grad():
+            _ = mlp(x)
+    finally:
+        h_glob.remove()
+    assert mlp.gate_proj in global_seen and mlp.up_proj in global_seen
+
+    # 2. SwiGLUMLP inside SproutForCausalLM at hidden_size=16 <= 128.
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=D,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    ids = torch.randint(0, cfg.vocab_size, (B, T))
+    with torch.no_grad():
+        ref_logits = cast(torch.Tensor, lm(input_ids=ids).logits)
+    dec0 = cast(SproutDecoderLayer, lm.model.layers[0])
+    lm_fired: dict[str, tuple[int, ...]] = {}
+    hs = [
+        dec0.mlp.gate_proj.register_forward_hook(
+            lambda _m, _i, o: lm_fired.__setitem__("gate_proj", tuple(o.shape))
+        ),
+        dec0.mlp.up_proj.register_forward_hook(
+            lambda _m, _i, o: lm_fired.__setitem__("up_proj", tuple(o.shape))
+        ),
+    ]
+    try:
+        with torch.no_grad():
+            hooked_logits = cast(torch.Tensor, lm(input_ids=ids).logits)
+    finally:
+        for h in hs:
+            h.remove()
+    assert lm_fired == {"gate_proj": (B, T, 32), "up_proj": (B, T, 32)}
+    assert torch.allclose(hooked_logits, ref_logits, atol=1e-6)
+
+    # 3. BTGAAttention at d_model=16 <= 128 across fast, last_only, and return_cache.
+    btga = BTGAAttention(d_model=D, n_heads=4, n_kv_heads=2, causal=True).eval()
+    for kwargs, exp_q_t in (({}, T), ({"last_only": True}, 1), ({"return_cache": True}, T)):
+        with torch.no_grad():
+            ref_b = btga(x, **kwargs)
+            ref_b_t = ref_b[0] if isinstance(ref_b, tuple) else ref_b
+        for name, exp_shape in (
+            ("q_proj", (B, exp_q_t, 16)),
+            ("k_proj", (B, T, 8)),
+            ("v_proj", (B, T, 8)),
+            ("gate_proj", (B, exp_q_t, 16)),
+        ):
+            seen_b: list[tuple[int, ...]] = []
+            h = getattr(btga, name).register_forward_hook(
+                lambda _m, _i, o: seen_b.append(tuple(o.shape))
+            )
+            try:
+                with torch.no_grad():
+                    out_b = btga(x, **kwargs)
+                    out_b_t = out_b[0] if isinstance(out_b, tuple) else out_b
+            finally:
+                h.remove()
+            assert seen_b == [exp_shape], f"BTGAAttention.{name} failed for {kwargs}"
+            assert torch.allclose(out_b_t, ref_b_t, atol=1e-6)
+
+    # 4. BGDNMixer at d_model=16 <= 128 across fast, last_only, and return_cache.
+    bgdn = BGDNMixer(d_model=D, n_heads=2, n_v_heads=4, head_dim=8, v_head_dim=4).eval()
+    for kwargs, exp_g_t in (({}, T), ({"last_only": True}, 1), ({"return_cache": True}, T)):
+        with torch.no_grad():
+            ref_g = bgdn(x, **kwargs)
+            ref_g_t = ref_g[0] if isinstance(ref_g, tuple) else ref_g
+        for name, exp_shape in (
+            ("q_proj", (B, T, 16)),
+            ("k_proj", (B, T, 16)),
+            ("v_proj", (B, T, 16)),
+            ("a_proj", (B, T, 4)),
+            ("b_proj", (B, T, 4)),
+            ("g_proj", (B, exp_g_t, 16)),
+        ):
+            seen_g: list[tuple[int, ...]] = []
+            h = getattr(bgdn, name).register_forward_hook(
+                lambda _m, _i, o: seen_g.append(tuple(o.shape))
+            )
+            try:
+                with torch.no_grad():
+                    out_g = bgdn(x, **kwargs)
+                    out_g_t = out_g[0] if isinstance(out_g, tuple) else out_g
+            finally:
+                h.remove()
+            assert seen_g == [exp_shape], f"BGDNMixer.{name} failed for {kwargs}"
+            assert torch.allclose(out_g_t, ref_g_t, atol=1e-6)
+
+    # 5. _TrunkBase.pos_embed hook fires in both forward and forward_with_cache.
+    org_cfg = OrganismConfig(
+        arch="btga",
+        d_model=D,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=24,
+        vocab_size=17,
+        output_size=5,
+        seq_len=8,
+        pos_embed=True,
+        readout="all",
+    )
+    org = build_organism(org_cfg, seed=282).eval()
+    assert org.pos_embed is not None
+    toks = torch.randint(0, 17, (B, T))
+    with torch.no_grad():
+        ref_org = org(toks)
+        ref_org_c, _ = org.forward_with_cache(toks)
+    pos_seen: list[tuple[int, ...]] = []
+    h_pos = org.pos_embed.register_forward_hook(
+        lambda _m, _i, o: pos_seen.append(tuple(o.shape))
+    )
+    try:
+        with torch.no_grad():
+            y_org = org(toks)
+            y_org_c, _ = org.forward_with_cache(toks)
+    finally:
+        h_pos.remove()
+    assert pos_seen == [(T, D), (T, D)]
+    assert torch.allclose(y_org, ref_org, atol=1e-6)
+    assert torch.allclose(y_org_c, ref_org_c, atol=1e-6)
+
+
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_block_router_pre_hook_patching_drops_stale_source_inv_rms(grad_enabled: bool) -> None:
+    """Pre-hook patching sources[0] on a BlockRouter in BF16 SproutModel must match uncached weights."""
+    from sprout.hf import SproutConfig, SproutDecoderLayer, SproutForCausalLM
+
+    torch.manual_seed(283)
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="bfloat16",
+    )
+    lm = SproutForCausalLM(cfg)
+    torch.nn.Module.to(lm, dtype=torch.bfloat16)
+    lm.eval()
+    # Non-zero router queries make stale source_inv_rms produce large weight errors.
+    with torch.no_grad():
+        for mod in lm.modules():
+            if isinstance(mod, BlockRouter):
+                mod.query.copy_(torch.randn_like(mod.query))
+                mod.bias.copy_(torch.randn_like(mod.bias))
+
+    ids = torch.randint(0, cfg.vocab_size, (2, 6))
+    layer1 = cast(SproutDecoderLayer, lm.model.layers[1])
+    router = layer1.attn_router
+    assert router is not None
+
+    patched_sources: list[torch.Tensor] = []
+    captured: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _patch_pre_hook(_mod: Any, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        srcs = list(args[0])
+        # Replace sources[0] with a very different RMS so stale inv_rms would drastically skew logits.
+        s0_new = (srcs[0] * 12.0 + 3.0).to(srcs[0].dtype)
+        srcs[0] = s0_new
+        patched_sources.clear()
+        patched_sources.extend(s.detach().clone() for s in srcs)
+        return (srcs, *args[1:])
+
+    def _capture_hook(_mod: Any, _inp: Any, out: tuple[torch.Tensor, torch.Tensor]) -> None:
+        captured["out"] = (out[0].detach().clone(), out[1].detach().clone())
+
+    h_pre = router.register_forward_pre_hook(_patch_pre_hook)
+    h_fwd = router.register_forward_hook(_capture_hook)
+    try:
+        with torch.set_grad_enabled(grad_enabled):
+            _ = lm(input_ids=ids)
+    finally:
+        h_pre.remove()
+        h_fwd.remove()
+
+    assert len(patched_sources) == router.n_sources
+    assert "out" in captured
+    got_routed, got_weights = captured["out"]
+    with torch.set_grad_enabled(grad_enabled):
+        ref_routed, ref_weights = router(patched_sources, return_weights=True, source_inv_rms=None)
+
+    assert torch.allclose(got_weights, ref_weights, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(got_routed.float(), ref_routed.float(), atol=1e-5, rtol=1e-5)
+
+
+def test_hf_sprout_config_output_attentions_and_hidden_states() -> None:
+    """SproutModel/SproutForCausalLM resolve output_attentions & output_hidden_states from config."""
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(284)
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+        output_attentions=True,
+        output_hidden_states=True,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    ids = torch.randint(0, cfg.vocab_size, (2, 5))
+
+    with torch.no_grad():
+        out = lm(ids)
+        assert out.hidden_states is not None
+        assert len(out.hidden_states) == cfg.num_hidden_layers + 1
+        for h in out.hidden_states:
+            assert h.shape == (2, 5, cfg.hidden_size)
+
+        assert out.attentions is not None
+        assert len(out.attentions) == cfg.num_hidden_layers
+        assert out.attentions[0] is None and out.attentions[2] is None
+        assert out.attentions[1] is not None and out.attentions[1].shape == (2, 4, 5, 5)
+        assert out.attentions[3] is not None and out.attentions[3].shape == (2, 4, 5, 5)
+
+        # Explicit False kwargs still override True config defaults.
+        out_off = lm(ids, output_attentions=False, output_hidden_states=False)
+        assert out_off.attentions is None
+        assert out_off.hidden_states is None
+
+
+def test_dynamo_zero_graph_breaks_unhooked_sprout_and_hybrid() -> None:
+    """Hook-safety checks must introduce 0 graph breaks on unhooked SproutForCausalLM and HybridTransformer."""
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(285)
+    hf_cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(hf_cfg).eval()
+    ids = torch.randint(0, hf_cfg.vocab_size, (2, 6))
+    exp_lm = torch._dynamo.explain(lm)(input_ids=ids)
+    assert exp_lm.graph_break_count == 0, f"SproutForCausalLM graph breaks: {exp_lm.break_reasons}"
+
+    hyb_cfg = OrganismConfig(
+        arch="hybrid",
+        d_model=16,
+        n_layers=4,
+        n_heads=2,
+        mlp_dim=24,
+        n_blocks=2,
+        use_bar=True,
+        input_type="discrete",
+        vocab_size=17,
+        output_size=5,
+        seq_len=8,
+        causal=True,
+        pos_embed=True,
+        readout="all",
+    )
+    hyb = build_organism(hyb_cfg, seed=285).eval()
+    toks = torch.randint(0, 17, (2, 6))
+    exp_hyb = torch._dynamo.explain(hyb)(toks)
+    assert exp_hyb.graph_break_count == 0, f"HybridTransformer graph breaks: {exp_hyb.break_reasons}"
+
+
+@pytest.mark.parametrize(
+    "device_str",
+    [
+        "cpu",
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(
+                not torch.backends.mps.is_available(), reason="MPS not available"
+            ),
+        ),
+    ],
+)
+def test_inference_mode_mask_cache_does_not_poison_backward(device_str: str) -> None:
+    """Populating mask caches inside inference_mode() must not break subsequent autograd backward."""
+    from sprout import gdn_ops
+
+    dev = torch.device(device_str)
+    gdn_ops._GDN_TRIL_CACHE.clear()
+    gdn_ops._CAUSAL_MASK_CACHE.clear()
+
+    torch.manual_seed(286)
+    bgdn_cfg = OrganismConfig(
+        arch="bgdn",
+        d_model=16,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=24,
+        n_blocks=1,
+        use_bar=False,
+        vocab_size=17,
+        output_size=5,
+        seq_len=32,
+        causal=True,
+        readout="all",
+    )
+    btga_cfg = OrganismConfig(
+        arch="btga",
+        d_model=16,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=24,
+        n_blocks=1,
+        use_bar=False,
+        vocab_size=17,
+        output_size=5,
+        seq_len=32,
+        causal=True,
+        readout="all",
+    )
+    bgdn = build_organism(bgdn_cfg, seed=286).to(dev)
+    btga = build_organism(btga_cfg, seed=287).to(dev)
+    toks_large = torch.randint(0, 17, (2, 20), device=dev)
+    toks_train = torch.randint(0, 17, (2, 16), device=dev)
+
+    # First run inside inference_mode() at a larger T so both mask caches are populated there.
+    with torch.inference_mode():
+        _ = bgdn(toks_large)
+        _ = btga.forward_with_cache(toks_large)
+
+    assert len(gdn_ops._GDN_TRIL_CACHE) > 0
+    assert len(gdn_ops._CAUSAL_MASK_CACHE) > 0
+    for cached_t in gdn_ops._GDN_TRIL_CACHE.values():
+        assert not cached_t.is_inference()
+    for cached_c in gdn_ops._CAUSAL_MASK_CACHE.values():
+        assert not cached_c.is_inference()
+
+    # Now train with backward on both models (including cached causal_mask path on btga).
+    bgdn.zero_grad(set_to_none=True)
+    y_gdn = bgdn(toks_train)
+    y_gdn.square().mean().backward()
+    for name, p in bgdn.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"bgdn {name} grad invalid"
+
+    btga.zero_grad(set_to_none=True)
+    y_tga, _ = btga.forward_with_cache(toks_train)
+    y_tga.square().mean().backward()
+    for name, p in btga.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"btga {name} grad invalid"
+
+
+@pytest.mark.parametrize(
+    "device_str",
+    [
+        "cpu",
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(
+                not torch.backends.mps.is_available(), reason="MPS not available"
+            ),
+        ),
+    ],
+)
+def test_conv1d_hooks_custom_and_bias_parity_gdn_and_bgdn_mixer(device_str: str) -> None:
+    """Conv1d hooks/custom/bias guard fires and matches fast path on CPU & MPS."""
+    from sprout.blocks import BGDNMixer
+    from sprout.hf import SproutCache, SproutConfig, SproutGatedDeltaNet
+
+    dev = torch.device(device_str)
+    torch.manual_seed(288)
+    B, D, K = 2, 16, 4
+
+    # 1. SproutGatedDeltaNet.conv1d: T==1 and T>1, with & without conv_state and attention_mask.
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=D,
+        intermediate_size=24,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        linear_conv_kernel_dim=K,
+        routing_block_size=1,
+        dtype="float32",
+    )
+    gdn = SproutGatedDeltaNet(cfg, layer_idx=0).to(dev).eval()
+
+    cases: list[tuple[int, bool, torch.Tensor | None]] = [
+        (1, False, None),
+        (1, True, None),
+        (1, True, torch.tensor([[1], [0]], device=dev)),
+        (5, False, None),
+        (5, True, None),
+        (5, False, torch.tensor([[0, 1, 1, 0, 1], [1, 1, 0, 1, 1]], device=dev)),
+        (5, True, torch.tensor([[0, 1, 1, 0, 1], [1, 1, 0, 1, 1]], device=dev)),
+    ]
+    for T, has_state, attn_mask in cases:
+        x = torch.randn((B, T, D), device=dev)
+        init_conv = torch.randn((B, gdn.conv_dim, K), device=dev) if has_state else None
+        init_rec = (
+            torch.randn((B, gdn.num_v_heads, gdn.head_k_dim, gdn.head_v_dim), device=dev)
+            if has_state
+            else None
+        )
+
+        cache_ref = SproutCache(1)
+        cache_ref.conv_states[0] = None if init_conv is None else init_conv.clone()
+        cache_ref.recurrent_states[0] = None if init_rec is None else init_rec.clone()
+        with torch.no_grad():
+            y_ref = gdn(x, attention_mask=attn_mask, past_key_values=cache_ref)
+
+        pre_seen: list[tuple[int, ...]] = []
+        fwd_seen: list[tuple[int, ...]] = []
+        h_pre = gdn.conv1d.register_forward_pre_hook(
+            lambda _m, inp: pre_seen.append(tuple(inp[0].shape))
+        )
+        h_fwd = gdn.conv1d.register_forward_hook(
+            lambda _m, _inp, out: fwd_seen.append(tuple(out.shape))
+        )
+        cache_hook = SproutCache(1)
+        cache_hook.conv_states[0] = None if init_conv is None else init_conv.clone()
+        cache_hook.recurrent_states[0] = None if init_rec is None else init_rec.clone()
+        try:
+            with torch.no_grad():
+                y_hook = gdn(x, attention_mask=attn_mask, past_key_values=cache_hook)
+        finally:
+            h_pre.remove()
+            h_fwd.remove()
+
+        assert pre_seen == [(B, gdn.conv_dim, K - 1 + T)]
+        assert fwd_seen == [(B, gdn.conv_dim, T)]
+        assert torch.allclose(y_hook, y_ref, atol=1e-6, rtol=1e-6)
+        assert cache_ref.conv_states[0] is not None and cache_hook.conv_states[0] is not None
+        assert torch.equal(cache_hook.conv_states[0], cache_ref.conv_states[0])
+        assert (
+            cache_ref.recurrent_states[0] is not None
+            and cache_hook.recurrent_states[0] is not None
+        )
+        assert torch.allclose(
+            cache_hook.recurrent_states[0], cache_ref.recurrent_states[0], atol=1e-6, rtol=1e-6
+        )
+
+    # Full backward hook on SproutGatedDeltaNet.conv1d fires and matches unhooked gradients.
+    x_g_ref = torch.randn((B, 5, D), device=dev, requires_grad=True)
+    gdn.zero_grad(set_to_none=True)
+    gdn(x_g_ref).square().mean().backward()
+    assert x_g_ref.grad is not None and gdn.conv1d.weight.grad is not None
+    dx_ref = x_g_ref.grad.detach().clone()
+    dw_ref = gdn.conv1d.weight.grad.detach().clone()
+
+    bwd_seen: list[tuple[int, ...]] = []
+    h_bwd = gdn.conv1d.register_full_backward_hook(
+        lambda _m, _gi, go: bwd_seen.append(tuple(go[0].shape))
+    )
+    try:
+        x_g = x_g_ref.detach().clone().requires_grad_(True)
+        gdn.zero_grad(set_to_none=True)
+        gdn(x_g).square().mean().backward()
+    finally:
+        h_bwd.remove()
+    assert bwd_seen == [(B, gdn.conv_dim, 5)]
+    assert x_g.grad is not None and gdn.conv1d.weight.grad is not None
+    assert torch.allclose(x_g.grad, dx_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(gdn.conv1d.weight.grad, dw_ref, atol=1e-6, rtol=1e-6)
+
+    # Biased nn.Conv1d must take the module path and reflect bias.
+    x_bias = torch.randn((B, 4, D), device=dev)
+    with torch.no_grad():
+        y_nobias = gdn(x_bias)
+    orig_conv = gdn.conv1d
+    biased_conv = torch.nn.Conv1d(
+        gdn.conv_dim, gdn.conv_dim, K, groups=gdn.conv_dim, bias=True
+    ).to(dev)
+    with torch.no_grad():
+        biased_conv.weight.copy_(orig_conv.weight)
+        biased_conv.bias.fill_(0.5)  # type: ignore[union-attr]
+    gdn.conv1d = biased_conv
+    try:
+        with torch.no_grad():
+            y_biased = gdn(x_bias)
+        assert not torch.allclose(y_biased, y_nobias, atol=1e-3)
+    finally:
+        gdn.conv1d = orig_conv
+
+    # 2. BGDNMixer.{q_conv, k_conv, v_conv}: fast, last_only, return_cache; T==1 and T>1.
+    mixer = BGDNMixer(
+        d_model=D, n_heads=2, n_v_heads=4, head_dim=8, v_head_dim=4, conv_size=K
+    ).to(dev).eval()
+    for T in (1, 5):
+        xm = torch.randn((B, T, D), device=dev)
+        for kwargs in ({}, {"last_only": True}, {"return_cache": True}):
+            with torch.no_grad():
+                ref_out = mixer(xm, **kwargs)
+                ref_t = ref_out[0] if isinstance(ref_out, tuple) else ref_out
+            for name, c_dim in (
+                ("q_conv", mixer.key_dim),
+                ("k_conv", mixer.key_dim),
+                ("v_conv", mixer.value_dim),
+            ):
+                m_pre: list[tuple[int, ...]] = []
+                m_fwd: list[tuple[int, ...]] = []
+                mod = getattr(mixer, name)
+                hp = mod.register_forward_pre_hook(
+                    lambda _m, inp: m_pre.append(tuple(inp[0].shape))
+                )
+                hf = mod.register_forward_hook(
+                    lambda _m, _inp, out: m_fwd.append(tuple(out.shape))
+                )
+                try:
+                    with torch.no_grad():
+                        got_out = mixer(xm, **kwargs)
+                        got_t = got_out[0] if isinstance(got_out, tuple) else got_out
+                finally:
+                    hp.remove()
+                    hf.remove()
+                assert m_pre == [(B, c_dim, K - 1 + T)]
+                assert m_fwd == [(B, c_dim, T)]
+                assert torch.allclose(got_t, ref_t, atol=1e-6, rtol=1e-6)
+
+    # Full backward hook on BGDNMixer.q_conv fires and matches unhooked gradients.
+    xm_ref = torch.randn((B, 5, D), device=dev, requires_grad=True)
+    mixer.zero_grad(set_to_none=True)
+    mixer(xm_ref).square().mean().backward()
+    assert xm_ref.grad is not None and mixer.q_conv.weight.grad is not None
+    dxm_ref = xm_ref.grad.detach().clone()
+    dqw_ref = mixer.q_conv.weight.grad.detach().clone()
+
+    mbwd_seen: list[tuple[int, ...]] = []
+    hb = mixer.q_conv.register_full_backward_hook(
+        lambda _m, _gi, go: mbwd_seen.append(tuple(go[0].shape))
+    )
+    try:
+        xm_h = xm_ref.detach().clone().requires_grad_(True)
+        mixer.zero_grad(set_to_none=True)
+        mixer(xm_h).square().mean().backward()
+    finally:
+        hb.remove()
+    assert mbwd_seen == [(B, mixer.key_dim, 5)]
+    assert xm_h.grad is not None and mixer.q_conv.weight.grad is not None
+    assert torch.allclose(xm_h.grad, dxm_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(mixer.q_conv.weight.grad, dqw_ref, atol=1e-6, rtol=1e-6)
+
+
+def test_sprout_cache_multistep_cached_autograd_backward() -> None:
+    """Multi-step cached forward + backward on SproutForCausalLM must not hit in-place version errors."""
+    from sprout.hf import SproutCache, SproutConfig, SproutDecoderLayer, SproutForCausalLM
+
+    torch.manual_seed(289)
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).train()
+    e1 = torch.randn((2, 4, cfg.hidden_size), requires_grad=True)
+    e2 = torch.randn((2, 3, cfg.hidden_size), requires_grad=True)
+
+    out1 = lm(inputs_embeds=e1, use_cache=True)
+    cache = cast(SproutCache, out1.past_key_values)
+    assert cache._k_bufs[1] is None and cache._v_bufs[1] is None
+
+    out2 = lm(inputs_embeds=e2, past_key_values=cache, use_cache=True)
+    assert cache._k_bufs[1] is None and cache._v_bufs[1] is None
+    assert cache.get_seq_length() == 7
+
+    loss = cast(torch.Tensor, out1.logits).square().mean() + cast(torch.Tensor, out2.logits).square().mean()
+    loss.backward()
+    assert e1.grad is not None and torch.isfinite(e1.grad).all()
+    assert e2.grad is not None and torch.isfinite(e2.grad).all()
+    attn1 = cast(SproutDecoderLayer, lm.model.layers[1]).self_attn
+    assert attn1.k_proj.weight.grad is not None and torch.isfinite(attn1.k_proj.weight.grad).all()
+    assert attn1.v_proj.weight.grad is not None and torch.isfinite(attn1.v_proj.weight.grad).all()
+
+    # no_grad decoding still uses O(1) in-place backing buffers.
+    lm.eval()
+    ids1 = torch.randint(0, cfg.vocab_size, (2, 4))
+    ids2 = torch.randint(0, cfg.vocab_size, (2, 1))
+    with torch.no_grad():
+        d1 = lm(input_ids=ids1, use_cache=True)
+        dcache = cast(SproutCache, d1.past_key_values)
+        k_buf1 = dcache._k_bufs[1]
+        assert k_buf1 is not None
+        ptr1 = k_buf1.data_ptr()
+        _ = lm(input_ids=ids2, past_key_values=dcache, use_cache=True)
+        assert dcache._k_bufs[1] is not None and dcache._k_bufs[1].data_ptr() == ptr1
+
+
+def test_inplace_pre_hook_on_bank_does_not_corrupt_downstream_layers() -> None:
+    """In-place mutation of bank/banks list in a layer pre-hook must not corrupt later layers."""
+    from sprout.hf import SproutConfig, SproutDecoderLayer, SproutForCausalLM
+
+    torch.manual_seed(290)
+    # 1. SproutForCausalLM (layer 2 has dec.opens=True with len(bank)==2).
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    ids = torch.randint(0, cfg.vocab_size, (2, 5))
+
+    orig_x = lm.model.embed_tokens(ids).detach().clone()
+    seen_layer3_bank0: list[torch.Tensor] = []
+    seen_readout_bank0: list[torch.Tensor] = []
+
+    def _corrupt_bank_inplace(_mod: Any, args: tuple[Any, ...]) -> None:
+        args[0][0] = torch.full_like(args[0][0], 999.0)
+
+    def _record_layer3(_mod: Any, args: tuple[Any, ...]) -> None:
+        seen_layer3_bank0.append(args[0][0].detach().clone())
+
+    def _record_readout(_mod: Any, args: tuple[Any, ...]) -> None:
+        seen_readout_bank0.append(args[0][0].detach().clone())
+
+    h2 = cast(SproutDecoderLayer, lm.model.layers[2]).register_forward_pre_hook(
+        _corrupt_bank_inplace
+    )
+    h3 = cast(SproutDecoderLayer, lm.model.layers[3]).register_forward_pre_hook(_record_layer3)
+    hr = lm.model.readout_router.register_forward_pre_hook(_record_readout)
+    try:
+        with torch.no_grad():
+            _ = lm(input_ids=ids)
+    finally:
+        h2.remove()
+        h3.remove()
+        hr.remove()
+
+    assert len(seen_layer3_bank0) == 1 and torch.equal(seen_layer3_bank0[0], orig_x)
+    assert len(seen_readout_bank0) == 1 and torch.equal(seen_readout_bank0[0], orig_x)
+
+    # 2. HybridTransformer forward and forward_with_cache.
+    org_cfg = OrganismConfig(
+        arch="hybrid",
+        d_model=16,
+        n_layers=4,
+        n_heads=2,
+        mlp_dim=24,
+        n_blocks=2,
+        use_bar=True,
+        vocab_size=17,
+        output_size=5,
+        seq_len=8,
+        causal=True,
+        readout="all",
+    )
+    hyb = build_organism(org_cfg, seed=290).eval()
+    toks = torch.randint(0, 17, (2, 5))
+    orig_h = hyb._embed_inputs(toks).detach().clone()
+
+    hyb_l3: list[torch.Tensor] = []
+    hyb_ro: list[torch.Tensor] = []
+    hb2 = hyb.blocks[2].register_forward_pre_hook(_corrupt_bank_inplace)
+    hb3 = hyb.blocks[3].register_forward_pre_hook(
+        lambda _m, args: hyb_l3.append(args[0][0].detach().clone())
+    )
+    assert hyb.readout_router is not None
+    hbr = hyb.readout_router.register_forward_pre_hook(
+        lambda _m, args: hyb_ro.append(args[0][0].detach().clone())
+    )
+    try:
+        with torch.no_grad():
+            _ = hyb(toks)
+            _ = hyb.forward_with_cache(toks)
+    finally:
+        hb2.remove()
+        hb3.remove()
+        hbr.remove()
+
+    assert len(hyb_l3) == 2 and all(torch.equal(t, orig_h) for t in hyb_l3)
+    assert len(hyb_ro) == 2 and all(torch.equal(t, orig_h) for t in hyb_ro)
+
+
+@pytest.mark.parametrize("n_sources", [2, 3])
+def test_block_router_functorch_jvp_vmap_jacrev_bf16_and_large_fp32(n_sources: int) -> None:
+    """BlockRouter falls back cleanly under torch.func.{jvp, vmap, jacrev} on BF16 and large FP32."""
+    from sprout.blocks import _route_impl, compute_router_inv_rms
+
+    torch.manual_seed(291 + n_sources)
+    D = 8
+    router = BlockRouter(d_model=D, n_sources=n_sources, default_return_weights=True)
+    with torch.no_grad():
+        router.query.copy_(torch.randn(D))
+        router.bias.copy_(torch.randn(n_sources))
+
+    # 1. BF16 inputs: jvp (with and without source_inv_rms), vmap, jacrev.
+    srcs_bf16 = tuple(torch.randn((2, 4, D), dtype=torch.bfloat16) for _ in range(n_sources))
+    tans_bf16 = tuple(torch.randn((2, 4, D), dtype=torch.bfloat16) for _ in range(n_sources))
+    cached_inv = [compute_router_inv_rms(s, router.eps) for s in srcs_bf16]
+
+    def f_router(*ss: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return router(list(ss), return_weights=True, source_inv_rms=cached_inv)
+
+    def f_ref(*ss: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return _route_impl(router.query.float(), router.bias.float(), router.eps, *ss)
+
+    (out_p, w_p), (out_t, w_t) = cast(
+        tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        torch.func.jvp(f_router, srcs_bf16, tans_bf16),
+    )
+    (ref_p, rw_p), (ref_t, rw_t) = cast(
+        tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        torch.func.jvp(f_ref, srcs_bf16, tans_bf16),
+    )
+    assert torch.allclose(out_p, ref_p, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_p, rw_p, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_t, ref_t, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(w_t, rw_t, atol=1e-4, rtol=1e-4)
+
+    # vmap over batch axis on BF16.
+    batched_srcs = tuple(torch.randn((3, 4, D), dtype=torch.bfloat16) for _ in range(n_sources))
+    v_out, v_w = torch.func.vmap(
+        lambda *ss: router(list(ss), return_weights=True)
+    )(*batched_srcs)
+    for b in range(3):
+        b_srcs = [s[b] for s in batched_srcs]
+        ref_b_out, ref_b_w = _route_impl(router.query.float(), router.bias.float(), router.eps, *b_srcs)
+        assert torch.allclose(v_out[b], ref_b_out, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(v_w[b], ref_b_w, atol=1e-5, rtol=1e-5)
+        r_out, r_w = router(b_srcs, return_weights=True)
+        # _BlockRouterFn uses addcmul_ (FMA) vs _route_impl mul+add: within 1 BF16 ULP.
+        assert torch.allclose(v_out[b].float(), r_out.float(), atol=2e-2, rtol=2e-2)
+        assert torch.allclose(v_w[b], r_w, atol=1e-5, rtol=1e-5)
+
+    # jacrev on BF16.
+    small_srcs = tuple(torch.randn((2, D), dtype=torch.bfloat16) for _ in range(n_sources))
+    jac_got = torch.func.jacrev(
+        lambda s0: router([s0, *small_srcs[1:]], return_weights=False).float().sum()
+    )(small_srcs[0])
+    jac_ref = torch.func.jacrev(
+        lambda s0: _route_impl(
+            router.query.float(), router.bias.float(), router.eps, s0, *small_srcs[1:]
+        )[0].float().sum()
+    )(small_srcs[0])
+    assert torch.allclose(jac_got.float(), jac_ref.float(), atol=1e-4, rtol=1e-4)
+
+    # 2. Large FP32 exceeding _STACKED_ROUTER_MAX_ELEMENTS (512 * 1024).
+    # n_sources * (1 * 32769 * 8) = n_sources * 262152 > 524288.
+    large_srcs = tuple(torch.randn((1, 32769, D), dtype=torch.float32) for _ in range(n_sources))
+    large_tans = tuple(torch.randn((1, 32769, D), dtype=torch.float32) for _ in range(n_sources))
+    (lp, lw), (lt, lwt) = cast(
+        tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        torch.func.jvp(
+            lambda *ss: router(list(ss), return_weights=True), large_srcs, large_tans
+        ),
+    )
+    (rlp, rlw), (rlt, rlwt) = cast(
+        tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        torch.func.jvp(f_ref, large_srcs, large_tans),
+    )
+    assert torch.allclose(lp, rlp, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(lw, rlw, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(lt, rlt, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(lwt, rlwt, atol=1e-5, rtol=1e-5)
+
+
+def test_dynamo_zero_graph_breaks_after_cache_clear_and_bf16() -> None:
+    """Fresh mask caches and BF16 BlockRouter still produce 0 Dynamo graph breaks."""
+    from sprout import gdn_ops
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    gdn_ops._GDN_TRIL_CACHE.clear()
+    gdn_ops._CAUSAL_MASK_CACHE.clear()
+    torch.manual_seed(295)
+    hf_cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="bfloat16",
+    )
+    lm = SproutForCausalLM(hf_cfg)
+    torch.nn.Module.to(lm, dtype=torch.bfloat16)
+    lm.eval()
+    ids = torch.randint(0, hf_cfg.vocab_size, (2, 6))
+    exp_lm = torch._dynamo.explain(lm)(input_ids=ids)
+    assert exp_lm.graph_break_count == 0, f"BF16 SproutForCausalLM graph breaks: {exp_lm.break_reasons}"
+
+
+@pytest.mark.parametrize(
+    "layer_types",
+    [
+        ["linear_attention", "linear_attention"],
+        ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+    ],
+)
+def test_multistep_cached_autograd_exact_prefix_grad_parity(layer_types: list[str]) -> None:
+    """Multi-step cached autograd preserves GDN + KV gradients matching single-pass forward+backward."""
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(310)
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        layer_types=layer_types,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    e_full = torch.randn(1, 7, 16, requires_grad=True)
+    y_full = cast(torch.Tensor, lm(inputs_embeds=e_full).logits)
+    y_full[:, 4:, :].sum().backward()
+    assert e_full.grad is not None
+    g_full = e_full.grad.detach().clone()
+
+    e1 = e_full.detach()[:, :4, :].clone().requires_grad_(True)
+    e2 = e_full.detach()[:, 4:, :].clone().requires_grad_(True)
+    o1 = lm(inputs_embeds=e1, use_cache=True)
+    o2 = lm(inputs_embeds=e2, cache=o1.cache, use_cache=True)
+    assert torch.allclose(cast(torch.Tensor, o2.logits), y_full[:, 4:, :], atol=1e-5, rtol=1e-5)
+    cast(torch.Tensor, o2.logits).sum().backward()
+    assert e1.grad is not None and e2.grad is not None
+    assert torch.allclose(e1.grad, g_full[:, :4, :], atol=1e-4, rtol=1e-4)
+    assert torch.allclose(e2.grad, g_full[:, 4:, :], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("suffix_len", [1, 3])
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_inference_mode_cache_to_enable_grad_suffix_backward(
+    suffix_len: int, use_cache: bool
+) -> None:
+    """Continuing an inference_mode() SproutCache under enable_grad() backprops cleanly."""
+    from sprout.gdn_ops import gdn_wy_precompute, gdn_wy_query
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(311)
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    ids = torch.randint(0, 32, (1, 4))
+    with torch.inference_mode():
+        o1 = lm(input_ids=ids, use_cache=True)
+    e2 = torch.randn(1, suffix_len, 16, requires_grad=True)
+    o2 = lm(inputs_embeds=e2, cache=o1.cache, use_cache=use_cache)
+    cast(torch.Tensor, o2.logits).sum().backward()
+    assert e2.grad is not None and torch.isfinite(e2.grad).all()
+
+    if suffix_len == 1 and not use_cache:
+        with torch.inference_mode():
+            st_inf = torch.randn(1, 2, 4, 4)
+        q = torch.randn(1, 2, 3, 4, requires_grad=True)
+        k = torch.randn(1, 2, 3, 4, requires_grad=True)
+        v = torch.randn(1, 2, 3, 4, requires_grad=True)
+        g = -torch.rand(1, 2, 3) * 0.2
+        b = torch.rand(1, 2, 3)
+        chunks = gdn_wy_precompute(k, v, g, b, initial_state=st_inf)
+        gdn_wy_query(q, chunks).sum().backward()
+        assert q.grad is not None and torch.isfinite(q.grad).all()
+
+
+def test_functorch_transforms_across_chunked_ce_l2norm_and_downstream_vmap() -> None:
+    """torch.func.{grad, vmap, jacrev} work across chunked CE, MPS l2norm, and BF16 BlockRouter."""
+    from sprout.gdn_ops import l2norm
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(312)
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="bfloat16",
+    )
+    lm = SproutForCausalLM(cfg)
+    torch.nn.Module.to(lm, dtype=torch.bfloat16)
+    lm.eval()
+    ids = torch.randint(0, 32, (2, 5))
+
+    # 1. torch.func.grad through SproutForCausalLM(..., labels=...) (_ChunkedShiftedCrossEntropyFn).
+    params: dict[str, torch.Tensor] = dict(lm.named_parameters())
+
+    def _loss_fn(p: dict[str, torch.Tensor]) -> torch.Tensor:
+        out = torch.func.functional_call(lm, p, (ids,), {"labels": ids})
+        return cast(torch.Tensor, out.loss)
+
+    grads = torch.func.grad(_loss_fn)(params)
+    assert all(torch.isfinite(g).all() for g in grads.values())
+
+    # 2. torch.func.vmap wrapping downstream weight while upstream BF16 BlockRouter sees plain tensors.
+    w_batch = torch.randn(3, 32)
+    vm = torch.func.vmap(lambda w: (cast(torch.Tensor, lm(ids).logits).float() @ w).sum())(w_batch)
+    assert vm.shape == (3,) and torch.isfinite(vm).all()
+
+    # 3. torch.func.jacrev through l2norm on CPU and MPS.
+    devs = [torch.device("cpu")]
+    if torch.backends.mps.is_available():
+        devs.append(torch.device("mps"))
+    for dev in devs:
+        t = torch.randn(2, 4, 8, device=dev)
+        j = torch.func.jacrev(lambda z: l2norm(z).sum())(t)
+        assert j.shape == t.shape and torch.isfinite(j).all()
+
+    # 4. torch.func.vmap with 2D attention_mask + int32 labels + MPS RMSNorm jvp.
+    ee = torch.randn(3, 1, 5, 16, dtype=torch.bfloat16)
+    mk = torch.ones(3, 1, 5, dtype=torch.long)
+    vm_mask = torch.func.vmap(
+        lambda e_i, m_i: cast(
+            torch.Tensor,
+            torch.func.functional_call(lm, params, (), {"inputs_embeds": e_i, "attention_mask": m_i}).logits,
+        )
+    )(ee, mk)
+    assert vm_mask.shape == (3, 1, 5, 32) and torch.isfinite(vm_mask).all()
+
+    labels_i32 = ids.to(torch.int32)
+    g_i32 = torch.func.grad(
+        lambda p: cast(
+            torch.Tensor,
+            torch.func.functional_call(lm, p, (ids,), {"labels": labels_i32}).loss,
+        )
+    )(params)
+    assert all(torch.isfinite(g).all() for g in g_i32.values())
+
+    if torch.backends.mps.is_available():
+        from sprout.blocks import RMSNorm
+
+        rn = RMSNorm(16).to("mps")
+        x_m = torch.randn(2, 4, 16, device="mps")
+        dx_m = torch.randn_like(x_m)
+        y_m, dy_m = cast(tuple[torch.Tensor, torch.Tensor], torch.func.jvp(rn, (x_m,), (dx_m,)))
+        assert torch.isfinite(y_m).all() and torch.isfinite(dy_m).all()
+
+
+def test_once_differentiable_and_frozen_kv_multistep_cache_autograd() -> None:
+    """Custom autograd.Functions reject create_graph=True cleanly, and frozen-KV cached backward works."""
+    from sprout.blocks import _BlockRouterFn
+    from sprout.hf import SproutCache, SproutConfig, SproutForCausalLM, _chunked_shifted_cross_entropy
+
+    torch.manual_seed(313)
+    # 1. @once_differentiable fails loudly on create_graph=True instead of silently returning wrong 2nd grads.
+    q = torch.randn(8, dtype=torch.float64, requires_grad=True)
+    b = torch.randn(2, dtype=torch.float64, requires_grad=True)
+    s0 = torch.randn(2, 4, 8, dtype=torch.float64, requires_grad=True)
+    s1 = torch.randn(2, 4, 8, dtype=torch.float64, requires_grad=True)
+    out_r, _ = cast(tuple[torch.Tensor, torch.Tensor], _BlockRouterFn.apply(q, b, 1e-6, s0, s1))
+    (g_s0,) = torch.autograd.grad(out_r.sum(), (s0,), create_graph=True)
+    assert not g_s0.requires_grad
+
+    logits = torch.randn(2, 5, 8, requires_grad=True)
+    labels = torch.randint(0, 8, (2, 5))
+    loss = _chunked_shifted_cross_entropy(logits, labels)
+    (g_l,) = torch.autograd.grad(loss, (logits,), create_graph=True)
+    assert not g_l.requires_grad
+
+    # 2. Multi-step cached autograd when K/V are frozen (requires_grad=False) and only Q is trainable.
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        layer_types=["full_attention", "full_attention"],
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    for p in lm.parameters():
+        p.requires_grad_(False)
+    layer0 = cast(Any, lm.model.layers[0])
+    layer0.self_attn.q_proj.weight.requires_grad_(True)
+
+    ids = torch.randint(0, 32, (2, 6))
+    c = SproutCache(2)
+    o1 = lm(input_ids=ids[:, :3], cache=c, use_cache=True)
+    o2 = lm(input_ids=ids[:, 3:], cache=c, use_cache=True)
+    (cast(torch.Tensor, o1.logits).sum() + cast(torch.Tensor, o2.logits).sum()).backward()
+    assert layer0.self_attn.q_proj.weight.grad is not None
+    assert torch.isfinite(layer0.self_attn.q_proj.weight.grad).all()
+
+
+
+
+

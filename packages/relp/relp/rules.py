@@ -53,6 +53,23 @@ _INV_SQRT2: float = 0.5**0.5
 _CHECKED_NORMS: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDictionary()
 _CHECKED_NORMS_LOCK = threading.Lock()
 
+
+def _is_forward_ad_active(*tensors: torch.Tensor | None) -> bool:
+    """Whether forward-mode AD (``fwAD`` dual) or a ``torch.func``/functorch transform is active."""
+    if torch.compiler.is_compiling():
+        return False
+    ft = cast(Any, torch._C)._functorch
+    if ft.peek_interpreter_stack() is not None:
+        return True
+    for t in tensors:
+        if t is None:
+            continue
+        if torch.autograd.forward_ad.unpack_dual(t)[1] is not None:
+            return True
+        if ft.is_gradtrackingtensor(t) or ft.is_batchedtensor(t):
+            return True
+    return False
+
 Rules = Literal["relp", "standard"]
 RULES: tuple[Rules, ...] = ("relp", "standard")
 
@@ -351,9 +368,11 @@ def check_layer(layer: nn.Module) -> None:
                 norms.append(cand)
 
     ref = next(layer.parameters(), None)
-    if ref is not None:
-        for norm in norms:
-            _check_norm(norm, ref)
+    if ref is None:
+        ref = next(layer.buffers(), None)
+    ref_t = ref if ref is not None else torch.empty(0)
+    for norm in norms:
+        _check_norm(norm, ref_t)
 
 
 # --------------------------------------------------------------- module-level RelP patches
@@ -372,8 +391,7 @@ def _hf_helper(mod: nn.Module, name: str) -> Any:
     return getattr(sys.modules.get(type(mod).__module__), name, None)
 
 
-def _norm_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
-    y = cast(torch.Tensor, self._rules_orig_forward(x))
+def _norm_patch_with_primal(self: Any, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     work = promote_work_dtype(x.dtype)
     xf = x.to(work)
     if is_centred(self):
@@ -384,9 +402,15 @@ def _norm_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
     return y.detach() + (lin - lin.detach())
 
 
+def _norm_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
+    y = cast(torch.Tensor, self._rules_orig_forward(x))
+    return _norm_patch_with_primal(self, x, y)
+
+
 def _scores_norm_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
-    self._scores_in = self._rules_orig_forward(x)
-    return _norm_patch(self, x)
+    y = cast(torch.Tensor, self._rules_orig_forward(x))
+    self.__dict__["_scores_in"] = y
+    return _norm_patch_with_primal(self, x, y)
 
 
 def _qkv_scores_patch(self: Any, x: torch.Tensor) -> torch.Tensor:
@@ -495,7 +519,7 @@ def _delta_rule_inline(
     dv = vf.shape[-1]
     if T == 0:
         return vf.new_zeros(B, 0, Hv, dv)
-    if T > 16:
+    if T > 16 and not _is_forward_ad_active(qf, kf, vf, gf, bf):
         from relp.ops import _ChunkedDeltaRuleFn
 
         o_h = cast(
@@ -746,7 +770,12 @@ def _moe_patch(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
         inv_order[order] = torch.arange(order.numel(), device=order.device)
         x_ord = x[order // k]
         w_ord = w.reshape(-1)[order].to(x.dtype)
-        if _grouped_mm_compatible(x, ex.gate_up_proj, ex.down_proj):
+        if (
+            not _is_forward_ad_active(x_ord, w_ord, ex.gate_up_proj, ex.down_proj)
+            and ex.gate_up_proj.dtype == work
+            and ex.down_proj.dtype == work
+            and _grouped_mm_compatible(x, ex.gate_up_proj, ex.down_proj)
+        ):
             offs = torch.bincount(flat_idx, minlength=E).cumsum(0).to(torch.int32)
             gu = cast(torch.Tensor, _GroupedLinearWorkFn.apply(x_ord, ex.gate_up_proj, offs, work))
             gate, up = gu.chunk(2, dim=-1)
@@ -808,19 +837,36 @@ def relp_rules(
     stack = decoder_stack(model)
     cfg = _resolve_config(model, stack)
     layers = get_layers(model)
-    patched: list[tuple[nn.Module, Any]] = []
+    patched_map: dict[int, tuple[nn.Module, Any]] = {}
+    staged_attrs: dict[int, tuple[nn.Module, dict[str, Any]]] = {}
+
+    def _stage_patch(mod: nn.Module, fn: Any) -> None:
+        mid = id(mod)
+        prev = patched_map.get(mid)
+        if prev is not None and prev[1] is _scores_norm_patch and fn is _norm_patch:
+            return
+        patched_map[mid] = (mod, fn)
+
+    def _stage_attr(mod: nn.Module, name: str, value: Any) -> None:
+        mid = id(mod)
+        entry = staged_attrs.get(mid)
+        if entry is None:
+            staged_attrs[mid] = (mod, {name: value})
+        else:
+            entry[1][name] = value
+
     for layer in layers:
         check_layer(layer)
         p = parts(layer)
         for norm in residual_norms(layer):
-            patched.append((norm, _norm_patch))
+            _stage_patch(norm, _norm_patch)
         if p.deltanet:
             la = cast(nn.Module, module(layer, p.mixer))
             n1 = cast(nn.Module | None, module(layer, p.n1))
             if n1 is not None:
-                patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm_patch)]
-                setattr(la, "_scores_norm", n1)
-            patched.append((la, _delta_patch))
+                _stage_patch(n1, _scores_norm_patch)
+                _stage_attr(la, "_scores_norm", n1)
+            _stage_patch(la, _delta_patch)
         elif p.mixer is not None:
             at = cast(nn.Module, module(layer, p.mixer))
             use_attn_patch = (
@@ -840,21 +886,21 @@ def relp_rules(
                     or getattr(at, "k_norm", None) is None
                 )
                 if n1 is not None and need_scores:
-                    patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm_patch)]
-                    setattr(at, "_scores_norm", n1)
+                    _stage_patch(n1, _scores_norm_patch)
+                    _stage_attr(at, "_scores_norm", n1)
                 sig_params = inspect.signature(at.forward).parameters
-                setattr(at, "_returns_tuple", "attention_mask" in sig_params or "past_key_values" in sig_params)
-                patched.append((at, _gated_attn_patch))
+                _stage_attr(at, "_returns_tuple", "attention_mask" in sig_params or "past_key_values" in sig_params)
+                _stage_patch(at, _gated_attn_patch)
             elif getattr(at, "q_norm", None) is None or getattr(at, "k_norm", None) is None:
                 n1 = cast(nn.Module | None, module(layer, p.n1))
                 if n1 is not None:
-                    patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm_patch)]
+                    _stage_patch(n1, _scores_norm_patch)
                     fused = getattr(at, "query_key_value", getattr(at, "c_attn", None))
                     if isinstance(fused, nn.Module):
-                        setattr(fused, "_scores_norm", n1)
-                        setattr(fused, "_qkv_layout", "chunked" if hasattr(at, "c_attn") else "interleaved")
-                        setattr(fused, "_q_uses_scores", getattr(at, "q_norm", None) is None)
-                        setattr(fused, "_k_uses_scores", getattr(at, "k_norm", None) is None)
+                        _stage_attr(fused, "_scores_norm", n1)
+                        _stage_attr(fused, "_qkv_layout", "chunked" if hasattr(at, "c_attn") else "interleaved")
+                        _stage_attr(fused, "_q_uses_scores", getattr(at, "q_norm", None) is None)
+                        _stage_attr(fused, "_k_uses_scores", getattr(at, "k_norm", None) is None)
                         out_mod = cast(nn.Module, module(layer, p.out))
                         hd_raw = getattr(at, "head_dim", getattr(at, "head_size", None))
                         if hd_raw is None:
@@ -873,55 +919,68 @@ def relp_rules(
                             hd = int(proj_weight(out_mod).shape[1]) // int(num_heads_attr)
                         else:
                             hd = int(hd_raw)
-                        setattr(fused, "_heads", int(proj_weight(out_mod).shape[1]) // hd)
-                        patched.append((fused, _qkv_scores_patch))
+                        _stage_attr(fused, "_heads", int(proj_weight(out_mod).shape[1]) // hd)
+                        _stage_patch(fused, _qkv_scores_patch)
                     else:
                         if getattr(at, "q_norm", None) is None and hasattr(at, "q_proj"):
                             qp = cast(nn.Module, getattr(at, "q_proj"))
-                            setattr(qp, "_scores_norm", n1)
-                            patched.append((qp, _proj_scores_patch))
+                            _stage_attr(qp, "_scores_norm", n1)
+                            _stage_patch(qp, _proj_scores_patch)
                         if getattr(at, "k_norm", None) is None and hasattr(at, "k_proj"):
                             kp = cast(nn.Module, getattr(at, "k_proj"))
-                            setattr(kp, "_scores_norm", n1)
-                            patched.append((kp, _proj_scores_patch))
+                            _stage_attr(kp, "_scores_norm", n1)
+                            _stage_patch(kp, _proj_scores_patch)
 
         mlp = module(layer, "mlp")
         if isinstance(mlp, nn.Module):
             if p.sparse:
                 n2 = cast(nn.Module | None, module(layer, p.n2))
                 if n2 is not None:
-                    patched = [(m, f) for m, f in patched if m is not n2] + [(n2, _scores_norm_patch)]
-                    setattr(mlp, "_scores_norm", n2)
-                patched.append((mlp, _moe_patch))
+                    _stage_patch(n2, _scores_norm_patch)
+                    _stage_attr(mlp, "_scores_norm", n2)
+                _stage_patch(mlp, _moe_patch)
                 shared = getattr(mlp, "shared_expert", None)
                 if isinstance(shared, nn.Module):
-                    patched.append((shared, _gated_mlp_patch if hasattr(shared, "gate_proj") else _dense_mlp_patch))
+                    _stage_patch(shared, _gated_mlp_patch if hasattr(shared, "gate_proj") else _dense_mlp_patch)
             else:
-                patched.append((mlp, _gated_mlp_patch if hasattr(mlp, "gate_proj") else _dense_mlp_patch))
+                _stage_patch(mlp, _gated_mlp_patch if hasattr(mlp, "gate_proj") else _dense_mlp_patch)
 
     if patch_final_norm:
-        stack = decoder_stack(model)
         ref = next(model.parameters(), None)
         for extra_norm in (embed_norm(stack), final_norm(stack)):
             if extra_norm is not None:
                 if ref is not None:
                     _check_norm(extra_norm, ref)
-                patched.append((extra_norm, _norm_patch))
+                _stage_patch(extra_norm, _norm_patch)
 
+    patched = list(patched_map.values())
     for mod, _ in patched:
         if "forward" in mod.__dict__:
             raise ValueError(f"{type(mod).__name__} already has an instance-level forward")
-    for mod, fn in patched:
-        setattr(mod, "_rules_orig_forward", mod.forward)
-        mod.forward = types.MethodType(fn, mod)
+
+    applied_attrs: list[tuple[nn.Module, list[str]]] = []
+    applied_forwards: list[nn.Module] = []
     try:
+        for mod, attrs in staged_attrs.values():
+            keys: list[str] = []
+            applied_attrs.append((mod, keys))
+            for k, v in attrs.items():
+                mod.__dict__[k] = v
+                keys.append(k)
+        for mod, fn in patched:
+            orig_forward = mod.forward
+            applied_forwards.append(mod)
+            mod.__dict__["_rules_orig_forward"] = orig_forward
+            mod.__dict__["forward"] = types.MethodType(fn, mod)
         yield
     finally:
-        for mod, _ in patched:
-            delattr(mod, "forward")
-            delattr(mod, "_rules_orig_forward")
-            for attr in ("_scores_norm", "_scores_in", "_heads", "_qkv_layout", "_q_uses_scores", "_k_uses_scores", "_returns_tuple"):
-                mod.__dict__.pop(attr, None)
+        for mod in reversed(applied_forwards):
+            mod.__dict__.pop("forward", None)
+            mod.__dict__.pop("_rules_orig_forward", None)
+            mod.__dict__.pop("_scores_in", None)
+        for mod, keys in reversed(applied_attrs):
+            for k in keys:
+                mod.__dict__.pop(k, None)
 
 
 norm_patch = _norm_patch

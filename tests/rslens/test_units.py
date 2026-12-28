@@ -382,3 +382,63 @@ def test_null_subspace_fp64_ill_conditioned_and_centre_nullspace() -> None:
     nb_c = null_subspace(W_U_32, k_null=1, centre=True, chunk=19)
     ones = torch.ones(d, dtype=torch.float32) / (d**0.5)
     assert float((nb_c[:, 0] @ ones).abs().item()) > 1.0 - 1e-6
+
+
+def test_embedding_stats_chan_merge_adversarial_chunks() -> None:
+    """P2 regression: EmbeddingStats.build uses Chan's parallel chunk-mean merge, staying exact
+    on adversarial sorted/offset FP32 chunks where first-chunk m0 shifting catastrophically cancels."""
+    g = torch.Generator().manual_seed(2031)
+    d = 8
+    n0, n1 = 32, 64
+    # Chunk 0 lives near 0; subsequent chunks live at +1e4 along dim 0 with tiny 1e-2 variance along dims 1..d-1.
+    # Under first-chunk m0 shifting in FP32, shifted^T @ shifted ~ 1e8 wipes out the 1e-4 variance in dims 1..d-1.
+    c0 = torch.randn(n0, d, generator=g, dtype=torch.float32) * 1e-2
+    c1 = torch.randn(n1, d, generator=g, dtype=torch.float32) * 1e-2
+    c1[:, 0] += 1.0e4
+    c1[:, 1] += 5.0e3
+    emb32 = torch.cat((c0, c1), dim=0)
+    scale = 2.5
+
+    # Exact FP64 reference
+    emb64 = emb32.double() * scale
+    mean_ref = emb64.mean(dim=0)
+    centered = emb64 - mean_ref
+    cov_ref = (centered.T @ centered) / float(emb64.shape[0])
+
+    for chunk in (7, 16, 32, 128):
+        stats = EmbeddingStats.build(emb32, scale=scale, chunk=chunk)
+        assert stats.mean.dtype == torch.float32 and stats.cov.dtype == torch.float32
+        assert torch.allclose(stats.mean.double(), mean_ref, atol=1e-3, rtol=1e-6)
+        assert torch.allclose(stats.cov.double(), cov_ref, atol=1e-4, rtol=1e-5)
+        # Small-variance orthogonal block (dims 2..d-1) must stay positive and accurate to <1% rel error
+        orth_got = stats.cov[2:, 2:].double()
+        orth_ref = cov_ref[2:, 2:]
+        assert (orth_got.diagonal() > 0).all()
+        assert torch.allclose(orth_got, orth_ref, atol=1e-6, rtol=1e-3)
+
+    # Also verify keep mask + MPS when available
+    keep = torch.ones(n0 + n1, dtype=torch.bool)
+    keep[3:10] = False
+    emb64_k = emb32[keep].double() * scale
+    mean_k_ref = emb64_k.mean(dim=0)
+    ck = emb64_k - mean_k_ref
+    cov_k_ref = (ck.T @ ck) / float(emb64_k.shape[0])
+    stats_k = EmbeddingStats.build(emb32, keep=keep, scale=scale, chunk=11)
+    assert torch.allclose(stats_k.mean.double(), mean_k_ref, atol=1e-3, rtol=1e-6)
+    assert torch.allclose(stats_k.cov[2:, 2:].double(), cov_k_ref[2:, 2:], atol=1e-6, rtol=1e-3)
+
+    if torch.backends.mps.is_available():
+        stats_mps = EmbeddingStats.build(emb32.to("mps"), scale=scale, chunk=16)
+        assert stats_mps.cov.device.type == "mps"
+        assert torch.allclose(stats_mps.cov[2:, 2:].cpu().double(), cov_ref[2:, 2:], atol=1e-6, rtol=1e-3)
+
+
+def test_footprint_z_empty_covectors() -> None:
+    """footprint_z handles empty [0, d] covectors cleanly when cov_chunk is None or set."""
+    torch.manual_seed(42)
+    W_E = torch.randn(32, 8, dtype=torch.float32)
+    out_none = footprint_z(torch.empty(0, 8), W_E)
+    assert out_none.shape == (0, 32)
+    out_chunked = footprint_z(torch.empty(0, 8), W_E, cov_chunk=4)
+    assert out_chunked.shape == (0, 32)
+

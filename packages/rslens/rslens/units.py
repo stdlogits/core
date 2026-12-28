@@ -71,7 +71,7 @@ class EmbeddingStats:
         scale: float = 1.0,
         chunk: int = _VOCAB_CHUNK,
     ) -> EmbeddingStats:
-        """Compute exact mean and covariance of ``scale * embeddings[keep]`` in two chunked passes."""
+        """Compute exact mean and covariance of ``scale * embeddings[keep]`` in a single chunked pass."""
         dev = embeddings.device
         V, d = int(embeddings.shape[0]), int(embeddings.shape[1])
         if keep is None:
@@ -88,29 +88,41 @@ class EmbeddingStats:
             raise ValueError(f"token mask must keep at least 2 tokens, got {n_kept}")
 
         calc_dt = torch.float64 if (embeddings.dtype == torch.float64 and dev.type != "mps") else torch.float32
+        acc_dev = f64_device(dev)
         sc = float(scale)
         step = max(1, int(chunk))
-        # Shifted single-pass covariance: subtracting the first chunk's mean prevents catastrophic
-        # cancellation while halving passes over large embedding tables (especially on MPS/CUDA).
-        m0: torch.Tensor | None = None
-        delta_sum = torch.zeros(d, dtype=calc_dt, device=dev)
-        xx = torch.zeros(d, d, dtype=calc_dt, device=dev)
-        for s in range(0, n_kept, step):
-            e = min(n_kept, s + step)
-            rows = (
-                embeddings[s:e].detach().to(calc_dt)
-                if kept_idx is None
-                else embeddings.index_select(0, kept_idx[s:e]).detach().to(calc_dt)
-            )
-            if m0 is None:
-                m0 = rows.mean(dim=0)
-            shifted = rows - m0
-            delta_sum.add_(shifted.sum(dim=0))
-            xx.add_(shifted.T @ shifted)
-        assert m0 is not None
-        delta_mean = delta_sum / float(n_kept)
-        mean = (m0 + delta_mean) * sc
-        cov = (xx / float(n_kept) - torch.outer(delta_mean, delta_mean)) * (sc * sc)
+        # Chan's parallel chunk-mean merge: single-pass and immune to adversarial sorted/offset chunks.
+        mean_acc = torch.zeros(d, dtype=torch.float64, device=acc_dev)
+        m2_acc = torch.zeros(d, d, dtype=torch.float64, device=acc_dev)
+        n_acc = 0
+        with no_tf32():
+            for s in range(0, n_kept, step):
+                e = min(n_kept, s + step)
+                n_c = e - s
+                rows = (
+                    embeddings[s:e].detach().to(calc_dt)
+                    if kept_idx is None
+                    else embeddings.index_select(0, kept_idx[s:e]).detach().to(calc_dt)
+                )
+                mu_c = rows.mean(dim=0)
+                rc = rows - mu_c
+                m2_c = rc.T @ rc
+                mu_c64 = _safe_to(mu_c, acc_dev, torch.float64)
+                m2_c64 = _safe_to(m2_c, acc_dev, torch.float64)
+                if n_acc == 0:
+                    mean_acc.copy_(mu_c64)
+                    m2_acc.copy_(m2_c64)
+                    n_acc = n_c
+                else:
+                    n_new = n_acc + n_c
+                    delta = mu_c64 - mean_acc
+                    m2_acc.add_(m2_c64)
+                    m2_acc.add_(torch.outer(delta, delta), alpha=float(n_acc * n_c) / float(n_new))
+                    mean_acc.add_(delta, alpha=float(n_c) / float(n_new))
+                    n_acc = n_new
+        mean = _safe_to(mean_acc * sc, dev, calc_dt)
+        cov64 = (m2_acc / float(n_kept)) * (sc * sc)
+        cov = _safe_to(0.5 * (cov64 + cov64.T), dev, calc_dt)
         return cls(weight=embeddings, scale=sc, keep=mask, mean=mean, cov=cov, n_kept=n_kept)
 
 
@@ -811,6 +823,8 @@ def footprint_z(
 
     V = int(stats.weight.shape[0])
     offset = u @ stats.mean
+    if n_cov == 0:
+        return torch.empty((0, V), dtype=calc_dt, device=dev)
     out = torch.empty((n_cov, V), dtype=calc_dt, device=dev)
     v_step = max(1, int(chunk))
     c_step = n_cov if cov_chunk is None else max(1, int(cov_chunk))

@@ -253,6 +253,7 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
         self._owned_grams: set[tuple[str, int]] = set()
         self._full_ns: dict[tuple[str, int], int] = {}
         self._positions: dict[tuple[str, int], torch.Tensor] = {}
+        self._positions_cpu: dict[tuple[str, int], torch.Tensor] = {}
         self._kernels: dict[tuple[str, int], torch.Tensor | None] | None = None
 
     def _resolve_positions(self, key: tuple[str, int], N: int) -> torch.Tensor | None:
@@ -272,6 +273,7 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
         W: torch.Tensor | None,
         *,
         positions: torch.Tensor | None = None,
+        positions_cpu: torch.Tensor | None = None,
     ) -> None:
         self._grams.pop(key, None)
         self._eig_grams.pop(key, None)
@@ -279,8 +281,13 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
         self._full_ns.pop(key, None)
         if positions is not None and W is not None:
             self._positions[key] = positions
+            if positions_cpu is not None:
+                self._positions_cpu[key] = positions_cpu
+            else:
+                self._positions_cpu.pop(key, None)
         else:
             self._positions.pop(key, None)
+            self._positions_cpu.pop(key, None)
         if self._kernels is None:
             self._kernels = {}
         self._kernels[key] = W
@@ -294,6 +301,7 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
         _owned: bool = False,
         _full_n: int | None = None,
         _positions: torch.Tensor | None = None,
+        _positions_cpu: torch.Tensor | None = None,
     ) -> None:
         self._grams[key] = K
         if eig_gram is not None and K is not None:
@@ -310,8 +318,13 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
             self._full_ns.pop(key, None)
         if _positions is not None and K is not None:
             self._positions[key] = _positions
+            if _positions_cpu is not None:
+                self._positions_cpu[key] = _positions_cpu
+            else:
+                self._positions_cpu.pop(key, None)
         else:
             self._positions.pop(key, None)
+            self._positions_cpu.pop(key, None)
         if self._kernels is not None:
             self._kernels.pop(key, None)
 
@@ -336,7 +349,7 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
                     K_sub = xs_sub @ xs_sub.T
                 K_sub = (0.5 * (K_sub + K_sub.T)).float()
                 W = _gram_to_kernel(K_sub, lam1, full_n=N, inplace=True)
-                self._put_ready(key, W, positions=pos_dev)
+                self._put_ready(key, W, positions=pos_dev, positions_cpu=pos_cpu)
             else:
                 with no_tf32():
                     K = xs @ xs.T
@@ -353,7 +366,15 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
                 G_eig = (xs.T @ xs) if N > d else (xs @ xs.T)
             K_sub = (0.5 * (K_sub + K_sub.T)).float()
             eig_g = (0.5 * (G_eig + G_eig.T)).float()
-            self.put_gram(key, K_sub, eig_gram=eig_g, _owned=True, _full_n=N, _positions=pos_dev)
+            self.put_gram(
+                key,
+                K_sub,
+                eig_gram=eig_g,
+                _owned=True,
+                _full_n=N,
+                _positions=pos_dev,
+                _positions_cpu=pos_cpu,
+            )
         else:
             with no_tf32():
                 K = xs @ xs.T
@@ -367,6 +388,19 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
         """Return sorted global position indices for a compact sub-kernel, or ``None`` if full ``[N, N]``."""
         self.prepare()
         return self._positions.get(key)
+
+    def positions_cpu(self, key: tuple[str, int]) -> torch.Tensor | None:
+        """Return CPU ``long`` global position indices for a compact sub-kernel (zero GPU sync)."""
+        self.prepare()
+        pos_c = self._positions_cpu.get(key)
+        if pos_c is not None:
+            return pos_c
+        pos_d = self._positions.get(key)
+        if pos_d is None:
+            return None
+        pos_c = pos_d.detach().to(device="cpu", dtype=torch.long)
+        self._positions_cpu[key] = pos_c
+        return pos_c
 
     def prepare(self) -> None:
         if not self._grams and self._kernels is not None:
@@ -576,22 +610,53 @@ def doc_hessian(
         M_eff = int(idx.numel())
         if M_eff < 2:
             return torch.zeros(d, d, device=dev, dtype=work), torch.zeros(d_in, d_in, device=dev, dtype=work)
-        idx_dev = idx if (idx.device == dev and idx.dtype == torch.long) else idx.to(device=dev, dtype=torch.long)
         scale = float(N * (N - 1)) / float(M_eff * (M_eff - 1))
         if w_positions is not None:
-            w_pos_dev = (
-                w_positions
-                if (w_positions.device == dev and w_positions.dtype == torch.long)
-                else w_positions.to(device=dev, dtype=torch.long)
-            )
-            w_loc = torch.searchsorted(w_pos_dev, idx_dev)
-            if dev.type == "cpu":
-                if not bool((w_loc < w_pos_dev.numel()).all() and (w_pos_dev.index_select(0, w_loc) == idx_dev).all()):
+            w_pos_1d = w_positions.detach().reshape(-1)
+            n_w_pos = int(w_pos_1d.numel())
+            if n_w_pos == 0:
+                raise ValueError("w_positions is empty and does not cover requested idx entries")
+            if int(W.shape[0]) != n_w_pos or int(W.shape[1]) != n_w_pos:
+                raise ValueError(
+                    f"Kernel W shape {tuple(W.shape)} does not match w_positions length {n_w_pos}"
+                )
+            if idx.device.type == "cpu" and w_pos_1d.device.type == "cpu":
+                idx_cpu = idx.detach().to(dtype=torch.long).reshape(-1)
+                w_pos_cpu = w_pos_1d.to(dtype=torch.long)
+                w_loc_cpu = torch.searchsorted(w_pos_cpu, idx_cpu)
+                in_bounds = w_loc_cpu < n_w_pos
+                safe_loc = w_loc_cpu.clamp_max(n_w_pos - 1)
+                if not bool((in_bounds & (w_pos_cpu.index_select(0, safe_loc) == idx_cpu)).all()):
                     raise ValueError("w_positions does not cover all requested idx entries")
+                if dev.type == "cpu":
+                    idx_dev = idx_cpu
+                    w_loc = w_loc_cpu
+                else:
+                    packed = torch.stack((idx_cpu, w_loc_cpu), dim=0).to(device=dev, dtype=torch.long)
+                    idx_dev, w_loc = packed[0], packed[1]
             else:
-                w_loc = w_loc.clamp_max(max(0, int(w_pos_dev.numel()) - 1))
+                idx_dev = (
+                    idx.detach().reshape(-1)
+                    if (idx.device == dev and idx.dtype == torch.long and idx.ndim == 1)
+                    else idx.detach().to(device=dev, dtype=torch.long).reshape(-1)
+                )
+                w_pos_dev = (
+                    w_pos_1d
+                    if (w_pos_1d.device == dev and w_pos_1d.dtype == torch.long)
+                    else w_pos_1d.to(device=dev, dtype=torch.long)
+                )
+                w_loc = torch.searchsorted(w_pos_dev, idx_dev)
+                in_bounds = w_loc < n_w_pos
+                safe_loc = w_loc.clamp_max(n_w_pos - 1)
+                if not bool((in_bounds & (w_pos_dev.index_select(0, safe_loc) == idx_dev)).all().item()):
+                    raise ValueError("w_positions does not cover all requested idx entries")
             W_f = (_safe_to(W, dev, work).index_select(0, w_loc).index_select(1, w_loc) * scale).to(fast_dt)
         else:
+            idx_dev = (
+                idx.detach().reshape(-1)
+                if (idx.device == dev and idx.dtype == torch.long and idx.ndim == 1)
+                else idx.detach().to(device=dev, dtype=torch.long).reshape(-1)
+            )
             W_f = (_safe_to(W, dev, work).index_select(0, idx_dev).index_select(1, idx_dev) * scale).to(fast_dt)
         sub_bytes = 2 * d * M_eff * d_in * fast_elem_b
         if sub_bytes <= int(avail_bytes * 0.65):
@@ -840,7 +905,12 @@ class HessianAccumulator:
         want_mid = ("mid" in tgts) or ("attn" in tgts)
         want_in = ("in" in tgts) or ("out" in tgts) or ("mid" in tgts)  # parallel layers use ("in", l) for "mid"
 
-        can_subsample = all(acc.max_positions is not None for acc, _did, _a_tgts in acc_specs)
+        # Legacy multi-accumulator callers using extra_targets without extra_accumulators cannot
+        # know the other accumulator's doc_id / max_positions, so retain full [N, N] kernels.
+        can_subsample = (
+            (not extra_tgts_set or bool(extra_acc_list))
+            and all(acc.max_positions is not None for acc, _did, _a_tgts in acc_specs)
+        )
 
         def _resolve_indices(key: tuple[str, int], N: int) -> torch.Tensor | None:
             k_point, k_layer = key

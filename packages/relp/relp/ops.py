@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from relp._device import _cuda_sm_major, promote_work_dtype
 from relp.layers.deltanet import _decays, _unit_tril_inv
 from relp.layers.norms import CHUNK
-from relp.rules import HALF_RULE_BETA, RULES, Rules, act_factor, apply_act, infer_act_name
+from relp.rules import HALF_RULE_BETA, RULES, Rules, _is_forward_ad_active, act_factor, apply_act, infer_act_name
 from relp.spec import (
     AttentionSpec,
     DeltaNetSpec,
@@ -313,8 +313,15 @@ def relp_act(
 ) -> torch.Tensor:
     """Apply ``act(x)`` with RelP identity rule (``x * phi(x).detach()``) when ``rules='relp'``."""
     _check_rules(rules)
-    if rules == "relp" and torch.is_grad_enabled() and x.requires_grad:
-        return cast(torch.Tensor, _RelpActFn.apply(x, act))
+    if rules == "relp":
+        if _is_forward_ad_active(x):
+            work = promote_work_dtype(x.dtype)
+            xf = x.to(work)
+            y_val, phi = _act_and_factor(act, xf)
+            y_lin = xf * phi.detach()
+            return (y_val.detach() + (y_lin - y_lin.detach())).to(x.dtype)
+        if torch.is_grad_enabled() and x.requires_grad:
+            return cast(torch.Tensor, _RelpActFn.apply(x, act))
     work = promote_work_dtype(x.dtype)
     return apply_act(act, x.to(work)).to(x.dtype)
 
@@ -335,11 +342,33 @@ def relp_half(
 ) -> torch.Tensor:
     """Elementwise product ``a * b`` with RelP half rule when ``rules='relp'``."""
     _check_rules(rules)
-    if rules == "standard" or not (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad)):
+    if rules == "standard":
         return a * b
     ba = beta if beta_a is None else beta_a
     bb = beta if beta_b is None else beta_b
+    if _is_forward_ad_active(a, b):
+        da = a - a.detach()
+        db = b - b.detach()
+        return (a * b).detach() + ba * (da * b.detach()) + bb * (a.detach() * db)
+    if not (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad)):
+        return a * b
     return cast(torch.Tensor, _RelpHalfFn.apply(a, b, ba, bb))
+
+
+def _relp_gated_half(
+    g: torch.Tensor,
+    u: torch.Tensor,
+    act_name: str,
+    work: torch.dtype,
+    rules: Rules,
+) -> torch.Tensor:
+    if rules != "relp":
+        return apply_act(act_name, g) * u
+    if _is_forward_ad_active(g, u):
+        return relp_half(relp_act(g, act_name, rules="relp"), u, rules="relp")
+    if torch.is_grad_enabled() and (g.requires_grad or u.requires_grad):
+        return cast(torch.Tensor, _RelpGatedHalfFn.apply(g, u, act_name, work))
+    return apply_act(act_name, g) * u
 
 
 def relp_bar_router(
@@ -445,7 +474,11 @@ def _linear_work(
     b: torch.Tensor | None,
     work: torch.dtype,
 ) -> torch.Tensor:
-    if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad or (b is not None and b.requires_grad)):
+    if (
+        torch.is_grad_enabled()
+        and (x.requires_grad or w.requires_grad or (b is not None and b.requires_grad))
+        and not _is_forward_ad_active(x, w, b)
+    ):
         return cast(torch.Tensor, _LinearWorkFn.apply(x, w, b, work))
     x_w = x if x.dtype == work else x.to(work)
     w_w = w if w.dtype == work else w.to(work)
@@ -609,6 +642,8 @@ def relp_attention(
                 m_use = m_use.unsqueeze(2) if m_use.shape[1] == 1 else m_use.view(m_use.shape[0], Hk, g, T, T)
             elif m_use.ndim == 3:
                 m_use = m_use[:, None, None]
+        elif m_use.ndim == 3:
+            m_use = m_use[:, None]
         if m_use.dtype == torch.bool:
             scores = scores.masked_fill(~m_use, float("-inf"))
         else:
@@ -859,7 +894,7 @@ def relp_deltanet(
 
     if T == 0:
         o = v.new_zeros((B, 0, hv, dv))
-    elif T > _DELTA_CHUNK_THRESHOLD:
+    elif T > _DELTA_CHUNK_THRESHOLD and not _is_forward_ad_active(q_rep, k_rep, v, g, beta):
         o_h = cast(
             torch.Tensor,
             _ChunkedDeltaRuleFn.apply(
@@ -911,10 +946,7 @@ def relp_swiglu(
         h = relp_act(g, spec.act_name, rules=rules)
     else:
         u = _linear_work(x, spec.wu, spec.bu, work)
-        if rules == "relp" and torch.is_grad_enabled() and (g.requires_grad or u.requires_grad):
-            h = cast(torch.Tensor, _RelpGatedHalfFn.apply(g, u, spec.act_name, work))
-        else:
-            h = apply_act(spec.act_name, g) * u
+        h = _relp_gated_half(g, u, spec.act_name, work, rules)
     return _linear_work(h, spec.wd, spec.bd, work).to(x.dtype)
 
 
@@ -953,14 +985,16 @@ def relp_moe(
         inv_order[order] = torch.arange(order.numel(), device=order.device)
         x_ord = xf[order // k]
         w_ord = top_w.reshape(-1)[order]
-        if _grouped_mm_compatible(xf, spec.gate_up_proj, spec.down_proj):
+        if (
+            not _is_forward_ad_active(x_ord, w_ord, spec.gate_up_proj, spec.down_proj)
+            and spec.gate_up_proj.dtype == work
+            and spec.down_proj.dtype == work
+            and _grouped_mm_compatible(xf, spec.gate_up_proj, spec.down_proj)
+        ):
             offs = torch.bincount(flat_idx, minlength=E).cumsum(0).to(torch.int32)
             gu = cast(torch.Tensor, _GroupedLinearWorkFn.apply(x_ord, spec.gate_up_proj, offs, work))
             gate, up = gu.chunk(2, dim=-1)
-            if rules == "relp" and torch.is_grad_enabled() and (gate.requires_grad or up.requires_grad):
-                h = cast(torch.Tensor, _RelpGatedHalfFn.apply(gate, up, spec.act_name, work))
-            else:
-                h = apply_act(spec.act_name, gate) * up
+            h = _relp_gated_half(gate, up, spec.act_name, work, rules)
             eo = cast(torch.Tensor, _GroupedLinearWorkFn.apply(h, spec.down_proj, offs, work))
             out = (eo * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
         else:
@@ -977,10 +1011,7 @@ def relp_moe(
                 start = end
             gu = torch.cat(gu_parts, dim=0)
             gate, up = gu.chunk(2, dim=-1)
-            if rules == "relp" and torch.is_grad_enabled() and (gate.requires_grad or up.requires_grad):
-                h = cast(torch.Tensor, _RelpGatedHalfFn.apply(gate, up, spec.act_name, work))
-            else:
-                h = apply_act(spec.act_name, gate) * up
+            h = _relp_gated_half(gate, up, spec.act_name, work, rules)
             eo_parts = [_linear_work(h[s:e_end], spec.down_proj[e], None, work) for e, s, e_end in active]
             out = (torch.cat(eo_parts, dim=0) * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
 

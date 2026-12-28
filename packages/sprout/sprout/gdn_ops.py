@@ -15,7 +15,7 @@ from typing import Any, cast
 import torch
 import torch.nn.functional as F
 
-from ._device import solve_triangular_lower_unit, work_dtype
+from ._device import is_functorch_or_forward_ad, solve_triangular_lower_unit, work_dtype
 
 GDN_WY_CHUNK_SIZE = 64
 
@@ -200,7 +200,10 @@ def gdn_tril_mask(
     key = (device, dtype)
     cached = _GDN_TRIL_CACHE.get(key)
     if cached is None or cached.shape[0] < size:
-        cached = torch.tril(torch.ones((size, size), dtype=dtype, device=device), diagonal=0)
+        with torch.inference_mode(False), torch.no_grad():
+            cached = torch.tril(
+                torch.ones((size, size), dtype=dtype, device=device), diagonal=0
+            )
         _GDN_TRIL_CACHE[key] = cached
     return cached if cached.shape[0] == size else cached[:size, :size]
 
@@ -209,9 +212,10 @@ def causal_mask(size: int, device: torch.device) -> torch.Tensor:
     """Cached strict upper-triangular boolean causal mask ``[size, size]``."""
     cached = _CAUSAL_MASK_CACHE.get(device)
     if cached is None or cached.shape[0] < size:
-        cached = torch.triu(
-            torch.ones((size, size), dtype=torch.bool, device=device), diagonal=1
-        )
+        with torch.inference_mode(False), torch.no_grad():
+            cached = torch.triu(
+                torch.ones((size, size), dtype=torch.bool, device=device), diagonal=1
+            )
         _CAUSAL_MASK_CACHE[device] = cached
     return cached if cached.shape[0] == size else cached[:size, :size]
 
@@ -232,7 +236,8 @@ class _L2NormFn(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, None]:
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, None]:  # type: ignore[override]
         dy = grad_outputs[0]
         y, inv = ctx.saved_tensors
         dx = inv * (dy - y * (dy * y).sum(dim=-1, keepdim=True))
@@ -243,7 +248,12 @@ def l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Per-head L2 normalization along the last axis (computed in at least FP32)."""
     w_dt = work_dtype(x.dtype)
     xw = x.to(w_dt) if x.dtype != w_dt else x
-    if xw.requires_grad and torch.is_grad_enabled() and xw.device.type == "mps":
+    if (
+        xw.requires_grad
+        and torch.is_grad_enabled()
+        and xw.device.type == "mps"
+        and not is_functorch_or_forward_ad(xw)
+    ):
         out = cast(torch.Tensor, _L2NormFn.apply(xw, eps))
     else:
         out = xw * torch.rsqrt(xw.square().sum(dim=-1, keepdim=True) + eps)
@@ -291,6 +301,7 @@ def causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     if (
         x.device.type == "cuda"
         and x.dtype != torch.float64
+        and not is_functorch_or_forward_ad(x, w2)
         and should_use_fla_conv(x.device, T, K, head_dim=x.shape[-1], fused_l2norm=False)
     ):
         return cast(torch.Tensor, _fla_conv_call(x, w2.to(x.dtype)))
@@ -302,7 +313,10 @@ def causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             groups=x.shape[-1],
         )[:, :, :T].transpose(1, 2)
     w_t = w2.to(x.dtype)
-    if not (torch.is_grad_enabled() and (x.requires_grad or w2.requires_grad)):
+    if (
+        not (torch.is_grad_enabled() and (x.requires_grad or w2.requires_grad))
+        and not is_functorch_or_forward_ad(x, w2)
+    ):
         out = x * w_t[:, K - 1]
         for lag in range(1, min(K, T)):
             out[:, lag:].addcmul_(x[:, : T - lag], w_t[:, K - 1 - lag])
@@ -342,9 +356,11 @@ def causal_depthwise_conv_stateful(
         new_state: torch.Tensor | None = None
         if update_state:
             if combined.shape[-1] >= K:
-                new_state = combined[:, :, -K:].detach()
+                new_state = combined[:, :, -K:]
             else:
-                new_state = F.pad(combined, (K - combined.shape[-1], 0)).detach()
+                new_state = F.pad(combined, (K - combined.shape[-1], 0))
+            if not torch.is_grad_enabled():
+                new_state = new_state.detach()
         return out, new_state
 
     if x.device.type == "cpu":
@@ -355,9 +371,11 @@ def causal_depthwise_conv_stateful(
             new_state = None
             if update_state:
                 if T >= 1:
-                    new_state = x[:, -1:, :].transpose(1, 2).contiguous().detach()
+                    new_state = x[:, -1:, :].transpose(1, 2).contiguous()
                 else:
-                    new_state = x.new_zeros((x.shape[0], C, 1)).detach()
+                    new_state = x.new_zeros((x.shape[0], C, 1))
+                if not torch.is_grad_enabled():
+                    new_state = new_state.detach()
             return out, new_state
         if conv_state is not None:
             hist_t = conv_state[:, :, -(K - 1) :].transpose(1, 2).to(x.dtype)
@@ -366,11 +384,14 @@ def causal_depthwise_conv_stateful(
             xp = F.pad(x, (0, 0, K - 1, 0))
         xp_w = xp if xp.dtype == w_dt else xp.to(w_dt)
         w_t = w2.to(w_dt)
-        need_grad = torch.is_grad_enabled() and (
-            x.requires_grad
-            or w2.requires_grad
-            or (conv_state is not None and conv_state.requires_grad)
-        )
+        need_grad = (
+            torch.is_grad_enabled()
+            and (
+                x.requires_grad
+                or w2.requires_grad
+                or (conv_state is not None and conv_state.requires_grad)
+            )
+        ) or is_functorch_or_forward_ad(x, w2, conv_state)
         if not need_grad:
             out_w = xp_w[:, K - 1 :] * w_t[:, K - 1]
             for lag in range(1, K):
@@ -383,9 +404,11 @@ def causal_depthwise_conv_stateful(
         new_state = None
         if update_state:
             if xp.shape[1] >= K:
-                new_state = xp[:, -K:, :].transpose(1, 2).contiguous().detach()
+                new_state = xp[:, -K:, :].transpose(1, 2).contiguous()
             else:
-                new_state = F.pad(xp.transpose(1, 2), (K - xp.shape[1], 0)).contiguous().detach()
+                new_state = F.pad(xp.transpose(1, 2), (K - xp.shape[1], 0)).contiguous()
+            if not torch.is_grad_enabled():
+                new_state = new_state.detach()
         return out, new_state
 
     w3 = w.unsqueeze(1) if w.ndim == 2 else w
@@ -404,9 +427,11 @@ def causal_depthwise_conv_stateful(
     new_state = None
     if update_state:
         if combined.shape[-1] >= K:
-            new_state = combined[:, :, -K:].detach()
+            new_state = combined[:, :, -K:]
         else:
-            new_state = F.pad(combined, (K - combined.shape[-1], 0)).detach()
+            new_state = F.pad(combined, (K - combined.shape[-1], 0))
+        if not torch.is_grad_enabled():
+            new_state = new_state.detach()
     return out, new_state
 
 
@@ -443,6 +468,7 @@ def fused_qkv_conv_silu_l2norm(
         d_v % head_dim == 0
         and qkv.device.type == "cuda"
         and qkv.dtype != torch.float64
+        and not is_functorch_or_forward_ad(qkv, w2)
         and should_use_fla_conv(qkv.device, T, K, head_dim, fused_l2norm=True)
     ):
         q_f, k_f, v_f = _fla_conv_call(
@@ -491,6 +517,7 @@ def gdn_decay(raw_a: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor) -
         and raw_a.dtype != torch.float64
         and raw_a.ndim == 3
         and not torch.compiler.is_compiling()
+        and not is_functorch_or_forward_ad(raw_a, A_log, dt_bias)
     ):
         _ensure_fla_loaded()
         if _fla_fused_gdn_gate is not None:
@@ -584,7 +611,10 @@ def fla_gdn_recurrence(
     if initial_state is not None:
         if "initial_state" not in fn_params:
             raise ValueError("Selected FLA GDN kernel does not support initial_state")
-        kwargs["initial_state"] = initial_state.contiguous()
+        st_in = initial_state.contiguous()
+        if st_in.is_inference() and not torch.is_inference_mode_enabled():
+            st_in = st_in.clone()
+        kwargs["initial_state"] = st_in
     elif "initial_state" in fn_params:
         kwargs["initial_state"] = None
     if output_final_state:
@@ -693,7 +723,10 @@ def gdn_recurrence_sequential(
                 res = v1 - torch.bmm(k1, state)
                 state.baddbmm_(bk1, res)
             else:
-                state = initial_state.to(device=k_w.device, dtype=w_dt).reshape(BH, D_k, D_v) * a1
+                st_in = initial_state.to(device=k_w.device, dtype=w_dt)
+                if st_in.is_inference() and not torch.is_inference_mode_enabled():
+                    st_in = st_in.clone()
+                state = st_in.reshape(BH, D_k, D_v) * a1
                 res = v1 - torch.bmm(k1, state)
                 state = state + torch.bmm(bk1, res)
             out = torch.bmm(q1, state).view(B, H_v, 1, D_v)
@@ -732,9 +765,10 @@ def gdn_recurrence_sequential(
                 bk1_g.reshape(BH, D_k, 1), res_g.reshape(BH, 1, D_v)
             )
         else:
-            state_g = (
-                initial_state.to(device=k_w.device, dtype=w_dt).reshape(B, H_k, rep, D_k, D_v) * a1_g
-            )
+            st_in = initial_state.to(device=k_w.device, dtype=w_dt)
+            if st_in.is_inference() and not torch.is_inference_mode_enabled():
+                st_in = st_in.clone()
+            state_g = st_in.reshape(B, H_k, rep, D_k, D_v) * a1_g
             res_g = v1_g - torch.matmul(k1_g, state_g)
             state_g = state_g + torch.matmul(bk1_g, res_g)
         out = torch.matmul(q1_g, state_g).reshape(B, H_v, 1, D_v)
@@ -860,6 +894,8 @@ def gdn_wy_precompute(
     state: torch.Tensor | None = (
         initial_state.to(device=k_w.device, dtype=w_dt) if initial_state is not None else None
     )
+    if state is not None and state.is_inference() and not torch.is_inference_mode_enabled():
+        state = state.clone()
     chunks: list[
         tuple[
             torch.Tensor,
@@ -1100,6 +1136,8 @@ def gdn_recurrence_wy(
     state: torch.Tensor | None = (
         initial_state.to(device=k_w.device, dtype=w_dt) if initial_state is not None else None
     )
+    if state is not None and state.is_inference() and not torch.is_inference_mode_enabled():
+        state = state.clone()
     if state is not None:
         state = state.reshape(BH, D_k, D_v) if rep == 1 else state.reshape(B, H_k, rep, D_k, D_v)
     chunks_out: list[torch.Tensor] = []
@@ -1255,6 +1293,7 @@ def gdn_recurrence(
         allow_fla
         and not last_only
         and k_h.dtype != torch.float64
+        and not is_functorch_or_forward_ad(q_h, k_h, v_h, alpha_h, beta_h, decay_h, b_logits, raw_decay, initial_state)
         and should_use_fla_gdn(k_h.device, T, D)
         and (
             decay_h is not None

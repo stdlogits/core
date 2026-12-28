@@ -1006,3 +1006,545 @@ def test_transport_r2_inject_resid_seq_fp8_validation_compile_cache_and_input_re
     monkeypatch.setattr(tr, "_res_prefetch", lambda _t, layer: prefetched.append(layer))
     input_reads_doc(spec, ids_batch[0], _randn((2, d), _gen(97), 1.0), [1, 0], first=1, drop_last=True, compile_steps=False)
     assert prefetched == [0]
+
+
+def _make_bidir_stack(seed: int = 200, *, bar: bool = False) -> StackSpec:
+    g = _gen(seed)
+    d, T_max, V = 6, 16, 24
+    emb = _randn((V, d), g, 0.5)
+    blocks: list[BlockSpec] = []
+    for l in range(2):
+        attn_c = _make_attn(d, 2, 2, 3, T_max, g, btga=True)
+        attn = AttentionSpec(
+            wo=attn_c.wo,
+            n_heads=attn_c.n_heads,
+            n_kv_heads=attn_c.n_kv_heads,
+            head_dim=attn_c.head_dim,
+            scaling=attn_c.scaling,
+            wq=attn_c.wq,
+            wk=attn_c.wk,
+            wv=attn_c.wv,
+            w_gate=attn_c.w_gate,
+            q_norm=attn_c.q_norm,
+            k_norm=attn_c.k_norm,
+            qk_silu=attn_c.qk_silu,
+            B=attn_c.B,
+            causal=False,
+        )
+        attn_r = RouterSpec(query=_randn((d,), g, 0.3), bias=_randn((2,), g, 0.2)) if (bar and l == 1) else None
+        mlp_r = RouterSpec(query=_randn((d,), g, 0.3), bias=_randn((2,), g, 0.2)) if bar else None
+        blocks.append(
+            BlockSpec(
+                layer_idx=l,
+                mixer=attn,
+                mlp=_make_dense_mlp(d, 8, g),
+                n1=_make_norm(d, g),
+                n2=_make_norm(d, g),
+                attn_router=attn_r,
+                mlp_router=mlp_r,
+                opens_cell=(bar and l == 0),
+                closes_cell=(bar and l == 1),
+            )
+        )
+    readout_r = RouterSpec(query=_randn((d,), g, 0.3), bias=_randn((2,), g, 0.2)) if bar else None
+    return StackSpec(
+        blocks=tuple(blocks),
+        d_model=d,
+        embed_weight=emb,
+        final_norm=_make_norm(d, g),
+        readout_router=readout_r,
+    )
+
+
+@pytest.mark.parametrize("rules", ["relp", "standard"])
+def test_bidirectional_skip_first_exact_fp64_parity(rules: Rules) -> None:
+    """P0 regression: skip_first > 0 on causal=False stacks preserves indirect paths through 0..S-1
+    and matches brute-force FP64 Jacobians, Hessians, and covariances over S..T-1."""
+    from rslens.hessian import HessianAccumulator, doc_hessian, doc_kernel
+
+    spec = _make_bidir_stack(seed=211, bar=False)
+    ids = torch.tensor([1, 5, 3, 9, 2, 7, 4, 8], dtype=torch.long)  # drop_last=True -> T_eff=7, skip_first=2 -> N_kept=5
+    skip = 2
+    L, d = spec.n_layers, spec.d_model
+    T_eff = int(ids.shape[0]) - 1
+    N_kept = T_eff - skip
+
+    s_ref, r_ref = _brute_force_s_r(spec, ids, skip_first=skip, drop_last=True, rules=rules)
+
+    # Brute-force per-position Jacobians, covariances, and within-doc U-statistic Hessians over [skip, T_eff)
+    assert spec.embed_weight is not None
+    h0_base = spec.embed_weight[ids[:-1]].unsqueeze(0).detach()
+    h_final_base, sites_base = _forward_with_site_probes(spec, h0_base, rules=rules)
+    sites_base[("in", L)] = h_final_base
+
+    # Covariances over kept positions [skip, T_eff)
+    def _ref_cov(h_site: torch.Tensor) -> torch.Tensor:
+        x = h_site[0, skip:]
+        v = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True).clamp_min(1e-12))
+        m = v.mean(dim=0)
+        c = (v.T @ v) / float(N_kept) - torch.outer(m, m)
+        return 0.5 * (c + c.T)
+
+    cov_in_ref = torch.stack([_ref_cov(sites_base[("in", l)]) for l in range(L + 1)], dim=0)
+    cov_mid_ref = torch.stack([_ref_cov(sites_base[("mid", l)]) for l in range(L)], dim=0)
+
+    # Per-position S-lens Jacobian X_s[c_in, t_kept, c_out] and R-lens Jacobian G_r[c_out, t_kept, c_in]
+    hs_out_ref: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for kind in ("mid", "out"):
+        so_list: list[torch.Tensor] = []
+        si_list: list[torch.Tensor] = []
+        for l in range(L):
+            X_pos = torch.zeros(d, N_kept, d, dtype=DTYPE)
+            for t_rel in range(N_kept):
+                for c_out in range(d):
+                    h0 = h0_base.clone().requires_grad_(True)
+                    _, st = _forward_with_site_probes(spec, h0, rules=rules)
+                    (gr,) = torch.autograd.grad(st[(kind, l)][0, skip + t_rel, c_out], h0)
+                    X_pos[:, t_rel, c_out] = gr[0, skip:].sum(dim=0)
+            W_s = doc_kernel(sites_base[("mid", l) if kind == "mid" else ("in", l + 1)][0, skip:])
+            assert W_s is not None
+            Si_r, So_r = doc_hessian(X_pos, X_pos.mean(dim=1), W_s)
+            so_list.append(So_r)
+            si_list.append(Si_r)
+        hs_out_ref[kind] = (torch.stack(so_list, dim=0), torch.stack(si_list, dim=0))
+
+    hr_out_ref: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for kind in ("mid", "in"):
+        so_list = []
+        si_list = []
+        for l in range(L):
+            G_pos = torch.zeros(d, N_kept, d, dtype=DTYPE)
+            for c_out in range(d):
+                delta = torch.zeros_like(h0_base, requires_grad=True)
+                hf, _ = _forward_with_site_probes(spec, h0_base, rules=rules, deltas={(kind, l): delta})
+                (gr,) = torch.autograd.grad(hf[0, skip:, c_out].sum(), delta)
+                G_pos[c_out] = gr[0, skip:]
+            W_r = doc_kernel(sites_base[(kind, l)][0, skip:])
+            assert W_r is not None
+            So_r, Si_r = doc_hessian(G_pos, G_pos.mean(dim=1), W_r)
+            so_list.append(So_r)
+            si_list.append(Si_r)
+        hr_out_ref[kind] = (torch.stack(so_list, dim=0), torch.stack(si_list, dim=0))
+
+    # 1. Standalone s_lens_doc and r_lens_doc with acc_hess (both full and tiled)
+    for max_outer in (None, 3):
+        acc_s = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+        acc_hs = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=None)
+        s_lens_doc(
+            spec, ids, acc_s, 0, skip_first=skip, drop_last=True, rules=rules,
+            compile_steps=False, _max_outer_dirs=max_outer, acc_hess=acc_hs,
+        )
+        assert torch.allclose(acc_s.mean("mid"), s_ref["mid"], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_s.mean("out"), s_ref["out"], atol=1e-10, rtol=1e-9)
+        for kind in ("mid", "out"):
+            assert torch.allclose(acc_hs.mean(kind, "out"), hs_out_ref[kind][0], atol=1e-10, rtol=1e-9)
+            assert torch.allclose(acc_hs.mean(kind, "in"), hs_out_ref[kind][1], atol=1e-10, rtol=1e-9)
+
+        acc_r = Accumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE)
+        acc_hr = HessianAccumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE, max_positions=None)
+        r_lens_doc(
+            spec, ids, acc_r, 0, skip_first=skip, drop_last=True, rules=rules,
+            compile_steps=False, _max_outer_dirs=max_outer, acc_hess=acc_hr,
+        )
+        assert torch.allclose(acc_r.mean("mid"), r_ref["mid"], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_r.mean("in"), r_ref["in"], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_r.mean("out"), r_ref["out"], atol=1e-10, rtol=1e-9)
+        for kind in ("mid", "in"):
+            assert torch.allclose(acc_hr.mean(kind, "out"), hr_out_ref[kind][0], atol=1e-10, rtol=1e-9)
+            assert torch.allclose(acc_hr.mean(kind, "in"), hr_out_ref[kind][1], atol=1e-10, rtol=1e-9)
+
+    # 2. joint_doc with acc_r, acc_s, acc_cov, acc_r_hess, acc_s_hess
+    acc_rj = Accumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE)
+    acc_sj = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+    acc_covj = Sums(L, d, dtype=DTYPE)
+    acc_hrj = HessianAccumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE, max_positions=None)
+    acc_hsj = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=None)
+    joint_doc(
+        spec, ids, 0,
+        acc_r=acc_rj, acc_s=acc_sj, acc_cov=acc_covj, acc_r_hess=acc_hrj, acc_s_hess=acc_hsj,
+        skip_first=skip, drop_last=True, rules=rules, compile_steps=False,
+    )
+    assert torch.allclose(acc_sj.mean("mid"), s_ref["mid"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(acc_sj.mean("out"), s_ref["out"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(acc_rj.mean("mid"), r_ref["mid"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(acc_rj.mean("in"), r_ref["in"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(acc_rj.mean("out"), r_ref["out"], atol=1e-10, rtol=1e-9)
+    covs_j = acc_covj.cov()
+    assert torch.allclose(covs_j["in"], cov_in_ref, atol=1e-10, rtol=1e-9)
+    assert torch.allclose(covs_j["mid"], cov_mid_ref, atol=1e-10, rtol=1e-9)
+    assert float(acc_covj.sums["n"].sum().item()) == float(N_kept)
+    for kind in ("mid", "out"):
+        assert torch.allclose(acc_hsj.mean(kind, "out"), hs_out_ref[kind][0], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_hsj.mean(kind, "in"), hs_out_ref[kind][1], atol=1e-10, rtol=1e-9)
+    for kind in ("mid", "in"):
+        assert torch.allclose(acc_hrj.mean(kind, "out"), hr_out_ref[kind][0], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_hrj.mean(kind, "in"), hr_out_ref[kind][1], atol=1e-10, rtol=1e-9)
+
+    # 3. input_reads_doc matches c @ S_mid[l]
+    covs = _randn((4, d), _gen(212), 1.0)
+    l_idx = [0, 1, 1, 0]
+    reads = input_reads_doc(spec, ids, covs, l_idx, skip_first=skip, drop_last=True, rules=rules, compile_steps=False)
+    expected_reads = torch.stack([covs[i] @ s_ref["mid"][l_idx[i]] for i in range(4)], dim=0)
+    assert torch.allclose(reads, expected_reads, atol=1e-10, rtol=1e-9)
+
+    # 4. fit_rs_lenses matches brute-force means, covariances, and Hessians
+    lenses = fit_rs_lenses(spec, ids, rules=rules, skip_first=skip, drop_last=True, penultimate_r=False, compile_steps=False)
+    assert torch.allclose(lenses.S_mid, s_ref["mid"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.S_out, s_ref["out"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.R_mid, r_ref["mid"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.R_out[0], r_ref["out"][0], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.cov_in, cov_in_ref, atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.cov_mid, cov_mid_ref, atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.HS_mid_out, hs_out_ref["mid"][0], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.HS_mid_in, hs_out_ref["mid"][1], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.HR_mid_out, hr_out_ref["mid"][0], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses.HR_mid_in, hr_out_ref["mid"][1], atol=1e-10, rtol=1e-9)
+
+
+def test_bidirectional_skip_first_masks_bar_and_sprout_module() -> None:
+    """Bidirectional skip_first > 0 supports kept-length & full-length masks, BAR stacks,
+    subsampled Hessians, invalid-skip errors, and causal=False Sprout nn.Module."""
+    from rslens.hessian import HessianAccumulator
+
+    spec = _make_bidir_stack(seed=220, bar=False)
+    ids = torch.tensor([2, 6, 1, 8, 4, 3, 7, 5], dtype=torch.long)  # T_eff=7, skip=2 -> N_kept=5
+    skip = 2
+    L, d = spec.n_layers, spec.d_model
+
+    # Caller masks of length N_kept (5) and length N_full (7) produce identical results
+    mask_kept = torch.tensor([1.0, 0.0, 1.0, 1.0, 0.0], dtype=DTYPE)
+    mask_full = torch.tensor([1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0], dtype=DTYPE)
+    acc_sk = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+    acc_sf = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+    s_lens_doc(spec, ids, acc_sk, 0, target_rows=mask_kept, skip_first=skip, compile_steps=False)
+    s_lens_doc(spec, ids, acc_sf, 0, target_rows=mask_full, skip_first=skip, compile_steps=False)
+    assert torch.allclose(acc_sk.mean("mid"), acc_sf.mean("mid"), atol=1e-12)
+    assert torch.allclose(acc_sk.mean("out"), acc_sf.mean("out"), atol=1e-12)
+
+    acc_rk = Accumulator({"mid": L, "in": L}, d, dtype=DTYPE)
+    acc_rf = Accumulator({"mid": L, "in": L}, d, dtype=DTYPE)
+    r_lens_doc(spec, ids, acc_rk, 0, read_rows=mask_kept, skip_first=skip, compile_steps=False)
+    r_lens_doc(spec, ids, acc_rf, 0, read_rows=mask_full, skip_first=skip, compile_steps=False)
+    assert torch.allclose(acc_rk.mean("mid"), acc_rf.mean("mid"), atol=1e-12)
+
+    # Invalid skip_first >= T_eff raises ValueError
+    with pytest.raises(ValueError, match="outside"):
+        s_lens_doc(spec, ids, Accumulator({"mid": L}, d, dtype=DTYPE), 0, skip_first=7, compile_steps=False)
+    # Invalid mask length raises ValueError
+    with pytest.raises(ValueError, match="Row mask length"):
+        s_lens_doc(spec, ids, Accumulator({"mid": L}, d, dtype=DTYPE), 0, target_rows=torch.ones(3), skip_first=skip, compile_steps=False)
+
+    # Subsampled Hessian (max_positions < N_kept) works cleanly on bidirectional skip_first > 0
+    acc_hs_sub = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=3)
+    acc_hr_sub = HessianAccumulator({"mid": L, "in": L}, d, dtype=DTYPE, max_positions=3)
+    joint_doc(
+        spec, ids, 0,
+        acc_r=Accumulator({"mid": L, "in": L}, d, dtype=DTYPE),
+        acc_s=Accumulator({"mid": L, "out": L}, d, dtype=DTYPE),
+        acc_r_hess=acc_hr_sub, acc_s_hess=acc_hs_sub, skip_first=skip, compile_steps=False,
+    )
+    assert torch.isfinite(acc_hs_sub.mean("mid", "out")).all()
+    assert torch.isfinite(acc_hr_sub.mean("in", "out")).all()
+
+    # Bidirectional BAR stack exact parity with skip_first=2
+    spec_bar = _make_bidir_stack(seed=225, bar=True)
+    s_bar_ref, r_bar_ref = _brute_force_s_r(spec_bar, ids, skip_first=skip, drop_last=True, rules="relp")
+    lenses_bar = fit_rs_lenses(spec_bar, ids, skip_first=skip, drop_last=True, compile_steps=False)
+    assert torch.allclose(lenses_bar.S_mid, s_bar_ref["mid"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses_bar.S_out, s_bar_ref["out"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses_bar.R_mid, r_bar_ref["mid"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(lenses_bar.R_out, r_bar_ref["out"], atol=1e-10, rtol=1e-9)
+    assert lenses_bar.R_attn is not None and torch.allclose(lenses_bar.R_attn, r_bar_ref["attn"], atol=1e-10, rtol=1e-9)
+    assert torch.isfinite(lenses_bar.HR_mid_out).all() and float(lenses_bar.HR_mid_out.abs().max().item()) > 0.0
+
+    # Downstream Sprout BTGATransformer with causal=False + skip_first > 0
+    cfg = OrganismConfig(
+        arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=12,
+        vocab_size=24, output_size=24, seq_len=16, causal=False,
+    )
+    mod = BTGATransformer(cfg).double().eval()
+    lenses_mod = fit_rs_lenses(mod, ids, skip_first=2, drop_last=False, compile_steps=False)
+    assert lenses_mod.S_mid.shape == (2, 8, 8)
+    assert torch.isfinite(lenses_mod.S_mid).all() and torch.isfinite(lenses_mod.HR_mid_out).all()
+    assert float(lenses_mod.HS_mid_out.abs().max().item()) > 0.0
+
+
+def _make_3layer_stack(*, parallel: bool, seed: int) -> StackSpec:
+    g = _gen(seed)
+    d, T_max, V = 8, 16, 24
+    emb = _randn((V, d), g, 0.5)
+    blocks = tuple(
+        BlockSpec(
+            layer_idx=l,
+            mixer=_make_attn(d, 2, 2, 4, T_max, g, rope=not parallel),
+            mlp=_make_dense_mlp(d, 10, g, gated=not parallel),
+            n1=_make_norm(d, g, centred=parallel),
+            n2=_make_norm(d, g, centred=parallel),
+            parallel=parallel,
+        )
+        for l in range(3)
+    )
+    return StackSpec(
+        blocks=blocks,
+        d_model=d,
+        embed_weight=emb,
+        final_norm=_make_norm(d, g, centred=parallel),
+    )
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_s_lens_source_gt_zero_hessian_exact_fp64_parity(
+    parallel: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source > 0 accumulates exact FP64 S-Hessians for layers >= source (leaving 0..source-1 zero)
+    across contracted, tiled, non-contracted, subsampled, sequential/parallel, and joint_doc paths."""
+    import rslens.transport as tr
+    from rslens.hessian import HessianAccumulator, doc_hessian, doc_kernel
+
+    spec = _make_3layer_stack(parallel=parallel, seed=301 + int(parallel))
+    ids = torch.tensor([1, 4, 2, 7, 5, 3, 8, 6], dtype=torch.long)  # T_eff=7, skip=1 -> N=6
+    skip = 1
+    source = 1
+    L, d = spec.n_layers, spec.d_model
+    T_eff = int(ids.shape[0]) - 1
+    N = T_eff - skip
+    assert spec.embed_weight is not None
+
+    h0_base = spec.embed_weight[ids[:-1]].unsqueeze(0).detach()
+    h_final_base, sites_base = _forward_with_site_probes(spec, h0_base, rules="relp")
+    sites_base[("in", L)] = h_final_base
+
+    # Brute-force per-position S-lens Jacobian from ("in", source) to ("mid", l) / ("out", l) for l >= source
+    X_pos_map: dict[tuple[str, int], torch.Tensor] = {}
+    W_map: dict[tuple[str, int], torch.Tensor] = {}
+    s_ref: dict[str, torch.Tensor] = {
+        "mid": torch.zeros(L, d, d, dtype=DTYPE),
+        "out": torch.zeros(L, d, d, dtype=DTYPE),
+    }
+    hs_ref_full: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
+        "mid": (torch.zeros(L, d, d, dtype=DTYPE), torch.zeros(L, d, d, dtype=DTYPE)),
+        "out": (torch.zeros(L, d, d, dtype=DTYPE), torch.zeros(L, d, d, dtype=DTYPE)),
+    }
+
+    for l in range(source, L):
+        for kind in ("mid", "out"):
+            X_pos = torch.zeros(d, N, d, dtype=DTYPE)
+            for t_rel in range(N):
+                for c_out in range(d):
+                    delta = torch.zeros_like(h0_base, requires_grad=True)
+                    _, st = _forward_with_site_probes(spec, h0_base, rules="relp", deltas={("in", source): delta})
+                    (gr,) = torch.autograd.grad(st[(kind, l)][0, skip + t_rel, c_out], delta, allow_unused=True)
+                    if gr is not None:
+                        X_pos[:, t_rel, c_out] = gr[0, skip:].sum(dim=0)
+            X_pos_map[(kind, l)] = X_pos
+            s_ref[kind][l] = X_pos.mean(dim=1).T
+            if kind == "mid":
+                k_key = ("in", l) if parallel else ("mid", l)
+            else:
+                k_key = ("in", l + 1)
+            W_s = doc_kernel(sites_base[k_key][0, skip:])
+            assert W_s is not None
+            W_map[(kind, l)] = W_s
+            Si_r, So_r = doc_hessian(X_pos, X_pos.mean(dim=1), W_s)
+            hs_ref_full[kind][0][l] = So_r
+            hs_ref_full[kind][1][l] = Si_r
+
+    # Sanity check: source..L-1 Hessians are genuinely non-zero (except parallel ("mid", source) == I)
+    assert float(hs_ref_full["out"][0][source:].abs().max().item()) > 1e-6
+    assert float(hs_ref_full["out"][1][source:].abs().max().item()) > 1e-6
+    if not parallel:
+        assert float(hs_ref_full["mid"][0][source].abs().max().item()) > 1e-6
+    else:
+        assert torch.allclose(hs_ref_full["mid"][0][source], torch.zeros(d, d, dtype=DTYPE), atol=1e-12)
+        assert float(hs_ref_full["mid"][0][source + 1].abs().max().item()) > 1e-6
+
+    def _assert_matches_full(acc_s: Accumulator, acc_hs: HessianAccumulator) -> None:
+        assert acc_hs.n_docs == [1, 0]
+        for kind in ("mid", "out"):
+            assert torch.allclose(acc_s.mean(kind), s_ref[kind], atol=1e-10, rtol=1e-9)
+            got_o = acc_hs.mean(kind, "out")
+            got_i = acc_hs.mean(kind, "in")
+            assert torch.equal(got_o[:source], torch.zeros(source, d, d, dtype=DTYPE))
+            assert torch.equal(got_i[:source], torch.zeros(source, d, d, dtype=DTYPE))
+            assert torch.allclose(got_o, hs_ref_full[kind][0], atol=1e-10, rtol=1e-9)
+            assert torch.allclose(got_i, hs_ref_full[kind][1], atol=1e-10, rtol=1e-9)
+
+    # 1. Contracted (full) and tiled (_max_outer_dirs=3) s_lens_doc
+    for max_outer in (None, 3):
+        acc_s = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+        acc_hs = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=None)
+        s_lens_doc(
+            spec,
+            ids,
+            acc_s,
+            0,
+            source=source,
+            skip_first=skip,
+            drop_last=True,
+            compile_steps=False,
+            _max_outer_dirs=max_outer,
+            acc_hess=acc_hs,
+        )
+        _assert_matches_full(acc_s, acc_hs)
+
+    # 2. Non-contracted s_lens_doc path
+    with monkeypatch.context() as mp:
+        mp.setattr(tr, "_contracts", lambda *_a, **_kw: False)
+        acc_s_nc = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+        acc_hs_nc = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=None)
+        s_lens_doc(
+            spec,
+            ids,
+            acc_s_nc,
+            0,
+            source=source,
+            dim_batch=3,
+            skip_first=skip,
+            drop_last=True,
+            compile_steps=False,
+            acc_hess=acc_hs_nc,
+        )
+        _assert_matches_full(acc_s_nc, acc_hs_nc)
+
+    # 3. joint_doc with source=1, acc_r + acc_s + acc_r_hess + acc_s_hess
+    acc_rj = Accumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE)
+    acc_sj = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+    acc_hrj = HessianAccumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE, max_positions=None)
+    acc_hsj = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=None)
+    joint_doc(
+        spec,
+        ids,
+        0,
+        acc_r=acc_rj,
+        acc_s=acc_sj,
+        acc_r_hess=acc_hrj,
+        acc_s_hess=acc_hsj,
+        source=source,
+        skip_first=skip,
+        drop_last=True,
+        compile_steps=False,
+    )
+    _assert_matches_full(acc_sj, acc_hsj)
+    assert acc_hrj.n_docs == [1, 0] and float(acc_hrj.mean("mid", "out").abs().max().item()) > 1e-6
+
+    # 4. Subsampled (max_positions=4 < N=6) for both s_lens_doc (full + tiled) and joint_doc
+    probe_acc = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=4)
+    hs_ref_sub: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
+        "mid": (torch.zeros(L, d, d, dtype=DTYPE), torch.zeros(L, d, d, dtype=DTYPE)),
+        "out": (torch.zeros(L, d, d, dtype=DTYPE), torch.zeros(L, d, d, dtype=DTYPE)),
+    }
+    for l in range(source, L):
+        for kind in ("mid", "out"):
+            if parallel and kind == "mid" and l > source:
+                ix = probe_acc.sample_positions(N, l - 1, "out", doc_id=0)
+            else:
+                ix = probe_acc.sample_positions(N, l, kind, doc_id=0)
+            X_pos = X_pos_map[(kind, l)]
+            Si_r, So_r = doc_hessian(X_pos, X_pos.mean(dim=1), W_map[(kind, l)], idx=ix)
+            hs_ref_sub[kind][0][l] = So_r
+            hs_ref_sub[kind][1][l] = Si_r
+
+    for max_outer in (None, 3):
+        acc_ss = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+        acc_hss = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=4)
+        s_lens_doc(
+            spec,
+            ids,
+            acc_ss,
+            0,
+            source=source,
+            skip_first=skip,
+            drop_last=True,
+            compile_steps=False,
+            _max_outer_dirs=max_outer,
+            acc_hess=acc_hss,
+        )
+        atol, rtol = (1e-10, 1e-9) if max_outer is None else (1e-7, 1e-6)
+        for kind in ("mid", "out"):
+            assert torch.equal(acc_hss.mean(kind, "out")[:source], torch.zeros(source, d, d, dtype=DTYPE))
+            assert torch.allclose(acc_hss.mean(kind, "out"), hs_ref_sub[kind][0], atol=atol, rtol=rtol)
+            assert torch.allclose(acc_hss.mean(kind, "in"), hs_ref_sub[kind][1], atol=atol, rtol=rtol)
+
+    acc_rjs = Accumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE)
+    acc_sjs = Accumulator({"mid": L, "out": L}, d, dtype=DTYPE)
+    acc_hrjs = HessianAccumulator({"out": L - 1, "mid": L, "in": L}, d, dtype=DTYPE, max_positions=4)
+    acc_hsjs = HessianAccumulator({"mid": L, "out": L}, d, dtype=DTYPE, max_positions=4)
+    joint_doc(
+        spec,
+        ids,
+        0,
+        acc_r=acc_rjs,
+        acc_s=acc_sjs,
+        acc_r_hess=acc_hrjs,
+        acc_s_hess=acc_hsjs,
+        source=source,
+        skip_first=skip,
+        drop_last=True,
+        compile_steps=False,
+    )
+    for kind in ("mid", "out"):
+        assert torch.equal(acc_hsjs.mean(kind, "out")[:source], torch.zeros(source, d, d, dtype=DTYPE))
+        assert torch.allclose(acc_hsjs.mean(kind, "out"), hs_ref_sub[kind][0], atol=1e-10, rtol=1e-9)
+        assert torch.allclose(acc_hsjs.mean(kind, "in"), hs_ref_sub[kind][1], atol=1e-10, rtol=1e-9)
+
+
+def test_has_bidirectional_attn_custom_mixer_attr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_has_bidirectional_attn inspects _layer_module(layer, _layer_parts(layer).mixer) with graceful fallback."""
+    from relp.adapters import Parts
+
+    import rslens.transport as tr
+
+    class _Mixer(torch.nn.Module):
+        def __init__(self, *, causal: bool | None = None, is_causal: bool | None = None) -> None:
+            super().__init__()
+            if causal is not None:
+                self.causal = causal
+            if is_causal is not None:
+                self.is_causal = is_causal
+
+    class _Block(torch.nn.Module):
+        def __init__(self, attr: str, mixer: torch.nn.Module) -> None:
+            super().__init__()
+            setattr(self, attr, mixer)
+
+    class _Stack(torch.nn.Module):
+        def __init__(self, attr: str, mixer: torch.nn.Module) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_Block(attr, mixer)])
+
+    # 1. GPT-NeoX / Pythia style `attention` attribute discovered via _layer_parts(layer).mixer
+    assert tr._has_bidirectional_attn(_Stack("attention", _Mixer(causal=False))) is True
+    assert tr._has_bidirectional_attn(_Stack("attention", _Mixer(causal=True))) is False
+
+    # 2. Arbitrary custom mixer attribute resolved through _layer_parts(layer).mixer
+    custom_bidir = _Stack("custom_mixer", _Mixer(is_causal=False))
+    custom_causal = _Stack("custom_mixer", _Mixer(is_causal=True))
+    custom_parts = Parts(
+        n1=None,
+        post1=None,
+        n2=None,
+        post2=None,
+        mixer="custom_mixer",
+        deltanet=False,
+        out=None,
+        sparse=False,
+        gate=None,
+        up=None,
+        down=None,
+        scalar=None,
+        parallel=False,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(tr, "_layer_parts", lambda _layer: custom_parts)
+        assert tr._has_bidirectional_attn(custom_bidir) is True
+        assert tr._has_bidirectional_attn(custom_causal) is False
+
+    # 3. Graceful fallback when _layer_parts raises
+    def _boom(_layer: object) -> Parts:
+        raise RuntimeError("unsupported layer layout")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tr, "_layer_parts", _boom)
+        assert tr._has_bidirectional_attn(_Stack("attention", _Mixer(causal=False))) is True
+        assert tr._has_bidirectional_attn(_Stack("self_attn", _Mixer(is_causal=False))) is True
+        assert tr._has_bidirectional_attn(_Stack("attn", _Mixer(causal=True))) is False

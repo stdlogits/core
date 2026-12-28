@@ -1209,6 +1209,94 @@ def test_subsampled_kernel_bank_end_to_end_parity() -> None:
             assert torch.allclose(acc_hbar_s.mean(tgt, side), acc_hbar_s_ref.mean(tgt, side), atol=1e-6, rtol=1e-5)
 
 
+def test_doc_hessian_w_positions_validation_and_legacy_extra_targets() -> None:
+    """P1 regression: doc_hessian validates w_positions on all devices without silent clamping,
+    KernelBank.positions_cpu exposes CPU indices, and legacy extra_targets disables subsampling."""
+    from relp.layers import linearize
+    from rslens.hessian import KernelBank
+
+    g = torch.Generator().manual_seed(2029)
+    N, d = 24, 6
+    x = torch.randn(N, 12, generator=g, dtype=torch.float32)
+    u_sel = torch.tensor([2, 5, 10, 15, 20], dtype=torch.long)
+    bank = KernelBank(sampled_indices=lambda _k, _n: u_sel)
+    bank.put_states(("in", 0), x)
+    W_sub = bank[("in", 0)]
+    pos_cpu = bank.positions_cpu(("in", 0))
+    assert W_sub is not None and pos_cpu is not None
+    assert pos_cpu.device.type == "cpu" and torch.equal(pos_cpu, u_sel)
+
+    G_cpu = torch.randn(d, N, d, generator=g, dtype=torch.float32) * 0.2
+    Jd_cpu = G_cpu.mean(dim=1)
+    W_full = doc_kernel(x)
+    assert W_full is not None
+
+    # Validate error paths on CPU and on MPS/CUDA when available (never silently clamping out-of-range idx)
+    devs: list[torch.device] = [torch.device("cpu")]
+    if torch.backends.mps.is_available():
+        devs.append(torch.device("mps"))
+    if torch.cuda.is_available():
+        devs.append(torch.device("cuda"))
+
+    idx_good = torch.tensor([2, 10, 20], dtype=torch.long)
+    So_ref, Si_ref = doc_hessian(G_cpu, Jd_cpu, W_full, idx=idx_good)
+    for dev in devs:
+        G_d = G_cpu.to(dev)
+        Jd_d = Jd_cpu.to(dev)
+        W_d = W_sub.to(dev)
+        # Valid CPU idx + CPU w_positions (hot path: zero GPU syncs) AND device tensors both match reference
+        So_c, Si_c = doc_hessian(G_d, Jd_d, W_d, idx=idx_good, w_positions=pos_cpu)
+        So_g, Si_g = doc_hessian(G_d, Jd_d, W_d, idx=idx_good.to(dev), w_positions=pos_cpu.to(dev))
+        assert torch.allclose(So_c.cpu(), So_ref, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(Si_c.cpu(), Si_ref, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(So_g.cpu(), So_ref, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(Si_g.cpu(), Si_ref, atol=1e-5, rtol=1e-5)
+
+        # Out-of-range (> max(w_positions)), missing interior, empty w_positions, and shape mismatch all raise ValueError
+        for bad_idx, bad_pos in (
+            (torch.tensor([2, 23], dtype=torch.long, device=dev), pos_cpu.to(dev)),
+            (torch.tensor([2, 7, 20], dtype=torch.long, device=dev), pos_cpu.to(dev)),
+            (torch.tensor([2, 23], dtype=torch.long), pos_cpu),
+            (torch.tensor([2, 10], dtype=torch.long, device=dev), torch.empty(0, dtype=torch.long, device=dev)),
+        ):
+            with pytest.raises(ValueError, match="does not cover"):
+                doc_hessian(G_d, Jd_d, W_d, idx=bad_idx, w_positions=bad_pos)
+        with pytest.raises(ValueError, match="does not match w_positions length"):
+            doc_hessian(G_d, Jd_d, W_d, idx=idx_good.to(dev), w_positions=pos_cpu[:3].to(dev))
+
+    # Legacy extra_targets without extra_accumulators disables subsampling so a second accumulator
+    # with different n_docs / max_positions works cleanly without error or corruption
+    spec = _make_stack(L=2, d=10, parallel=False, seed=2030)
+    ids = (torch.arange(35, dtype=torch.long) * 5 + 1) % 32  # skip_first=2, drop_last=True -> N = 32
+    h1 = HessianAccumulator({"mid": 2, "out": 2}, 10, dtype=DTYPE, max_positions=6)
+    h2 = HessianAccumulator({"mid": 2, "in": 2, "out": 1}, 10, dtype=DTYPE, max_positions=8)
+    h2.n_docs = [5, 4]  # distinct doc_id from h1 -> distinct sampled positions
+    cb, legacy_bank = h1.kernel_callback(extra_targets=h2.targets)
+    maps = linearize(spec, ids, skip_first=2, cov_callback=cb)
+    legacy_bank.prepare()
+    for key in legacy_bank:
+        W_k = legacy_bank[key]
+        assert W_k is not None and W_k.shape == (32, 32)
+        assert legacy_bank.positions(key) is None
+        assert legacy_bank.positions_cpu(key) is None
+
+    # Both h1 and h2 succeed against legacy_bank and match full-kernel reference
+    h2_ref = HessianAccumulator({"mid": 2, "in": 2, "out": 1}, 10, dtype=DTYPE, max_positions=8)
+    h2_ref.n_docs = [5, 4]
+    r_lens_doc(
+        spec, ids, Accumulator({"mid": 2, "in": 2, "out": 1}, 10, dtype=DTYPE), 0,
+        maps=list(maps), consume=False, skip_first=2, compile_steps=False,
+        acc_hess=h2, kernels=legacy_bank,
+    )
+    r_lens_doc(
+        spec, ids, Accumulator({"mid": 2, "in": 2, "out": 1}, 10, dtype=DTYPE), 0,
+        skip_first=2, compile_steps=False, acc_hess=h2_ref,
+    )
+    for tgt in ("mid", "in", "out"):
+        for side in ("out", "in"):
+            assert torch.allclose(h2.mean(tgt, side), h2_ref.mean(tgt, side), atol=1e-10, rtol=1e-9)
+
+
 
 
 

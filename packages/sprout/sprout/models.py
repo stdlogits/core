@@ -23,6 +23,8 @@ from .blocks import (
     HeadRMSNorm,
     RMSNorm,
     SwiGLUMLP,
+    _has_pre_hooks,
+    _module_has_hooks,
     compute_router_inv_rms,
     should_cache_router_inv_rms,
 )
@@ -425,6 +427,8 @@ class OrganismBlock(nn.Module):
         last_only: bool = False,
         bank_inv_rms: list[torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, LayerCache]:
+        if bank_inv_rms is not None and _has_pre_hooks(self):
+            bank_inv_rms = None
         a_scale = self.branch_scale * self.attn_scale
 
         if not self.use_bar:
@@ -453,7 +457,7 @@ class OrganismBlock(nn.Module):
 
         attn_inv_rms: list[torch.Tensor | None] | None
         if opens:
-            attn_sources = banks
+            attn_sources = list(banks)
             attn_inv_rms = None if bank_inv_rms is None else list(bank_inv_rms)
         else:
             assert cell_partial is not None
@@ -598,7 +602,11 @@ class _TrunkBase(nn.Module):
                 raise ValueError(
                     f"Sequence length {seq_len} exceeds pos_embed size {self.pos_embed.num_embeddings}"
                 )
-            h = h + self.pos_embed.weight[:seq_len].unsqueeze(0)
+            if _module_has_hooks(self.pos_embed) or type(self.pos_embed) is not nn.Embedding:
+                pos = self.pos_embed(torch.arange(seq_len, device=h.device))
+            else:
+                pos = self.pos_embed.weight[:seq_len]
+            h = h + pos.unsqueeze(0)
         return h
 
     def _readout_logits(self, h_top: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -629,7 +637,11 @@ class _TrunkBase(nn.Module):
             is_last = (self.cfg.readout != "all") and (l == n_layers - 1)
             opens = (l % k_blk) == 0
             partial = block(
-                banks, partial, opens=opens, last_only=is_last, bank_inv_rms=bank_inv_rms
+                list(banks),
+                partial,
+                opens=opens,
+                last_only=is_last,
+                bank_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms),
             )
             if (l + 1) % k_blk == 0 or l == n_layers - 1:
                 assert partial is not None
@@ -639,7 +651,7 @@ class _TrunkBase(nn.Module):
                 partial = None
         if self.cfg.readout == "all":
             h_top = self.readout_router(
-                banks, source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
+                list(banks), source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
             )
         else:
             ro_sources = [s[:, -1:] if s.shape[1] > 1 else s for s in banks]
@@ -674,7 +686,11 @@ class _TrunkBase(nn.Module):
         for l, block in enumerate(self.blocks):
             opens = (l % k_blk) == 0
             partial, lc = block(
-                banks, partial, opens=opens, return_cache=True, bank_inv_rms=bank_inv_rms
+                list(banks),
+                partial,
+                opens=opens,
+                return_cache=True,
+                bank_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms),
             )
             layer_caches.append(lc)
             if (l + 1) % k_blk == 0 or l == n_layers - 1:
@@ -684,7 +700,7 @@ class _TrunkBase(nn.Module):
                     bank_inv_rms.append(compute_router_inv_rms(partial, self.cfg.eps))
                 partial = None
         h_all = self.readout_router(
-            banks, source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
+            list(banks), source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
         )
         h_top = h_all if self.cfg.readout == "all" else h_all[:, -1]
         out, final_h = self._readout_logits(h_top)

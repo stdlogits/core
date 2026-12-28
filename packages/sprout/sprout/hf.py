@@ -16,12 +16,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ._device import work_dtype
+from ._device import is_functorch_or_forward_ad, work_dtype
 from .blocks import (
     BlockRouter,
     HeadRMSNorm,
     RMSNorm,
     SwiGLUMLP,
+    _can_fuse_conv1d,
+    _has_pre_hooks,
     compute_router_inv_rms,
     init_gdn_decay_parameters,
     should_cache_router_inv_rms,
@@ -335,6 +337,8 @@ def _is_all_ones_mask_2d(
     kv_len: int,
 ) -> bool:
     """Host check for all-ones 2D attention masks (hoisted outside compiled trunk)."""
+    if is_functorch_or_forward_ad(attention_mask):
+        return False
     return bool(attention_mask[:, :kv_len].bool().all().item())
 
 
@@ -384,6 +388,7 @@ class _ChunkedShiftedCrossEntropyFn(torch.autograd.Function):
         return loss_sum / total_valid.to(w_dt)
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_loss: torch.Tensor,
@@ -436,6 +441,16 @@ def _chunked_shifted_cross_entropy(
     ignore_index: int = -100,
     chunk_size: int = _CE_CHUNK_TOKENS,
 ) -> torch.Tensor:
+    if is_functorch_or_forward_ad(logits, labels):
+        B, T, V = logits.shape
+        w_dt = work_dtype(logits.dtype)
+        if B == 0 or T <= 1:
+            return torch.full((), float("nan"), dtype=w_dt, device=logits.device)
+        return F.cross_entropy(
+            logits[:, :-1, :].to(w_dt).reshape(-1, V),
+            labels[:, 1:].to(device=logits.device, dtype=torch.long).reshape(-1),
+            ignore_index=ignore_index,
+        )
     return cast(
         torch.Tensor,
         _ChunkedShiftedCrossEntropyFn.apply(logits, labels, ignore_index, chunk_size),
@@ -588,6 +603,27 @@ class SproutCache:
                 torch.cat((prev_v, value_states), dim=-2),
             )
 
+        if torch.is_grad_enabled():
+            prev_k = self.key_cache[layer_idx]
+            prev_v = self.value_cache[layer_idx]
+            if (
+                key_states.requires_grad
+                or value_states.requires_grad
+                or (prev_k is not None and prev_k.requires_grad)
+                or (prev_v is not None and prev_v.requires_grad)
+            ):
+                if prev_k is None or prev_v is None or prev_k.shape[-2] == 0:
+                    new_k, new_v = key_states, value_states
+                else:
+                    new_k = torch.cat((prev_k, key_states), dim=-2)
+                    new_v = torch.cat((prev_v, value_states), dim=-2)
+                self._k_bufs[layer_idx] = None
+                self._v_bufs[layer_idx] = None
+                self._layer_lens[layer_idx] = int(new_k.shape[-2])
+                self.key_cache[layer_idx] = new_k
+                self.value_cache[layer_idx] = new_v
+                return new_k, new_v
+
         k_buf, v_buf, prev = self._sync_layer(layer_idx)
         ext_k = self.key_cache[layer_idx] if (k_buf is None and prev > 0) else None
         ext_v = self.value_cache[layer_idx] if (v_buf is None and prev > 0) else None
@@ -712,6 +748,11 @@ class SproutAttention(nn.Module):
         v = v.transpose(1, 2)  # [B, H, T, hd]
         if past_key_values is not None:
             k, v = past_key_values.update(k, v, self.layer_idx)
+            if torch.is_grad_enabled() and q.requires_grad:
+                if not k.requires_grad:
+                    k = k.clone()
+                if not v.requires_grad:
+                    v = v.clone()
         kv_len = k.shape[2]
         gqa = self.num_key_value_groups > 1
 
@@ -816,6 +857,34 @@ class SproutGatedDeltaNet(nn.Module):
         )
         init_gdn_decay_parameters(self.A_log, self.dt_bias)
 
+    def _conv1d_stateful(
+        self,
+        seq: torch.Tensor,
+        conv_state: torch.Tensor | None = None,
+        *,
+        update_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        K = self.conv_kernel_size
+        xt = seq.transpose(1, 2)
+        if K > 1:
+            if conv_state is not None:
+                hist = conv_state[:, :, -(K - 1) :].to(xt.dtype)
+                combined = torch.cat((hist, xt), dim=-1)
+            else:
+                combined = F.pad(xt, (K - 1, 0))
+        else:
+            combined = xt
+        out = self.conv1d(combined).transpose(1, 2)
+        new_state: torch.Tensor | None = None
+        if update_state:
+            if combined.shape[-1] >= K:
+                new_state = combined[:, :, -K:].contiguous()
+            else:
+                new_state = F.pad(combined, (K - combined.shape[-1], 0)).contiguous()
+            if not torch.is_grad_enabled():
+                new_state = new_state.detach()
+        return out, new_state
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -838,8 +907,9 @@ class SproutGatedDeltaNet(nn.Module):
         prev_conv = past_key_values.conv_states[self.layer_idx] if use_cache else None
         prev_state = past_key_values.recurrent_states[self.layer_idx] if use_cache else None
         new_conv: torch.Tensor | None = None
+        use_conv_module = not _can_fuse_conv1d(self.conv1d)
 
-        if mask_2d is None and prev_conv is None and x.device.type == "cuda":
+        if not use_conv_module and mask_2d is None and prev_conv is None and x.device.type == "cuda":
             q, k, v = fused_qkv_conv_silu_l2norm(
                 qkv,
                 self.conv1d.weight,
@@ -852,26 +922,38 @@ class SproutGatedDeltaNet(nn.Module):
             if write_cache:
                 K = self.conv_kernel_size
                 if T >= K:
-                    new_conv = qkv[:, -K:, :].transpose(1, 2).contiguous().detach()
+                    new_conv = qkv[:, -K:, :].transpose(1, 2).contiguous()
                 else:
-                    new_conv = F.pad(qkv.transpose(1, 2), (K - T, 0)).contiguous().detach()
+                    new_conv = F.pad(qkv.transpose(1, 2), (K - T, 0)).contiguous()
+                if not torch.is_grad_enabled():
+                    new_conv = new_conv.detach()
         else:
             if mask_2d is None:
-                qkv_conv, new_conv = causal_depthwise_conv_stateful(
-                    qkv,
-                    self.conv1d.weight,
-                    conv_state=prev_conv,
-                    update_state=write_cache,
-                    contiguous=False,
-                )
+                if use_conv_module:
+                    qkv_conv, new_conv = self._conv1d_stateful(
+                        qkv, conv_state=prev_conv, update_state=write_cache
+                    )
+                else:
+                    qkv_conv, new_conv = causal_depthwise_conv_stateful(
+                        qkv,
+                        self.conv1d.weight,
+                        conv_state=prev_conv,
+                        update_state=write_cache,
+                        contiguous=False,
+                    )
             elif T == 1:
-                qkv_conv, new_conv = causal_depthwise_conv_stateful(
-                    qkv,
-                    self.conv1d.weight,
-                    conv_state=prev_conv,
-                    update_state=write_cache,
-                    contiguous=False,
-                )
+                if use_conv_module:
+                    qkv_conv, new_conv = self._conv1d_stateful(
+                        qkv, conv_state=prev_conv, update_state=write_cache
+                    )
+                else:
+                    qkv_conv, new_conv = causal_depthwise_conv_stateful(
+                        qkv,
+                        self.conv1d.weight,
+                        conv_state=prev_conv,
+                        update_state=write_cache,
+                        contiguous=False,
+                    )
                 qkv_conv = qkv_conv.masked_fill(~mask_2d.unsqueeze(-1), 0.0)
                 if write_cache and new_conv is not None:
                     fallback_conv = (
@@ -889,13 +971,20 @@ class SproutGatedDeltaNet(nn.Module):
                 valid_pos = mask_2d.long().cumsum(dim=1)
                 dst_idx = torch.where(mask_2d, (K - 1) + valid_pos, K + T)
                 comp = comp.scatter(1, dst_idx.unsqueeze(-1).expand(-1, -1, C), qkv)
-                comp_conv, _ = causal_depthwise_conv_stateful(
-                    comp[:, K : K + T, :],
-                    self.conv1d.weight,
-                    conv_state=comp[:, :K, :].transpose(1, 2),
-                    update_state=False,
-                    contiguous=False,
-                )
+                if use_conv_module:
+                    comp_conv, _ = self._conv1d_stateful(
+                        comp[:, K : K + T, :],
+                        conv_state=comp[:, :K, :].transpose(1, 2),
+                        update_state=False,
+                    )
+                else:
+                    comp_conv, _ = causal_depthwise_conv_stateful(
+                        comp[:, K : K + T, :],
+                        self.conv1d.weight,
+                        conv_state=comp[:, :K, :].transpose(1, 2),
+                        update_state=False,
+                        contiguous=False,
+                    )
                 src_idx = (valid_pos - 1).clamp_min(0)
                 qkv_conv = comp_conv.gather(1, src_idx.unsqueeze(-1).expand(-1, -1, C))
                 qkv_conv = qkv_conv.masked_fill(~mask_2d.unsqueeze(-1), 0.0)
@@ -905,8 +994,9 @@ class SproutGatedDeltaNet(nn.Module):
                         comp.gather(1, state_idx.unsqueeze(-1).expand(-1, -1, C))
                         .transpose(1, 2)
                         .contiguous()
-                        .detach()
                     )
+                    if not torch.is_grad_enabled():
+                        new_conv = new_conv.detach()
             qkv_act = F.silu(qkv_conv.to(w_dt))
             qk_act, v_raw = qkv_act.split((2 * self.key_dim, self.value_dim), dim=-1)
             qk_norm = l2norm(
@@ -968,7 +1058,7 @@ class SproutGatedDeltaNet(nn.Module):
         if write_cache and past_key_values is not None:
             past_key_values.conv_states[self.layer_idx] = new_conv
             past_key_values.recurrent_states[self.layer_idx] = (
-                new_state.detach() if new_state is not None else None
+                new_state if (new_state is None or torch.is_grad_enabled()) else new_state.detach()
             )
 
         mixed = self.o_norm(out) * torch.sigmoid(g_logits.to(w_dt)).to(out.dtype)
@@ -1035,10 +1125,15 @@ class SproutDecoderLayer(nn.Module):
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         del kwargs
+        if source_inv_rms is not None and _has_pre_hooks(self):
+            source_inv_rms = None
         if self.attn_router is None:
             x_a = sources[0]
         else:
-            x_a, _ = self.attn_router(sources, source_inv_rms=source_inv_rms)
+            x_a, _ = self.attn_router(
+                list(sources),
+                source_inv_rms=None if source_inv_rms is None else list(source_inv_rms),
+            )
         h_a = self.input_layernorm(x_a)
         attn_weights: torch.Tensor | None = None
         if self.layer_type == "linear_attention":
@@ -1214,6 +1309,16 @@ class SproutModel(SproutPreTrainedModel):
         use_return_dict = (
             bool(self.config.return_dict) if return_dict is None else bool(return_dict)
         )
+        want_attentions = (
+            bool(self.config.output_attentions)
+            if output_attentions is None
+            else bool(output_attentions)
+        )
+        want_hidden_states = (
+            bool(self.config.output_hidden_states)
+            if output_hidden_states is None
+            else bool(output_hidden_states)
+        )
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("Either input_ids or inputs_embeds must be provided")
@@ -1289,8 +1394,8 @@ class SproutModel(SproutPreTrainedModel):
             [compute_router_inv_rms(x, self.config.rms_norm_eps)] if cache_inv_rms else None
         )
         partial: torch.Tensor | None = None
-        all_hidden: tuple[torch.Tensor, ...] | None = () if output_hidden_states else None
-        all_attns: tuple[torch.Tensor | None, ...] | None = () if output_attentions else None
+        all_hidden: tuple[torch.Tensor, ...] | None = () if want_hidden_states else None
+        all_attns: tuple[torch.Tensor | None, ...] | None = () if want_attentions else None
 
         for i, layer in enumerate(self.layers):
             dec = cast(SproutDecoderLayer, layer)
@@ -1298,7 +1403,7 @@ class SproutModel(SproutPreTrainedModel):
                 all_hidden = (*all_hidden, bank[-1] if partial is None else partial)
             srcs_inv_rms: list[torch.Tensor | None] | None
             if dec.opens:
-                srcs = bank
+                srcs = list(bank)
                 srcs_inv_rms = None if bank_inv_rms is None else list(bank_inv_rms)
             else:
                 assert partial is not None
@@ -1309,7 +1414,7 @@ class SproutModel(SproutPreTrainedModel):
                 srcs,
                 attention_mask=mask_i,
                 past_key_values=pkv,
-                output_attentions=bool(output_attentions),
+                output_attentions=want_attentions,
                 source_inv_rms=srcs_inv_rms,
             )
             if all_attns is not None:
@@ -1322,7 +1427,7 @@ class SproutModel(SproutPreTrainedModel):
                 partial = None
 
         top, _ = self.readout_router(
-            bank, source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
+            list(bank), source_inv_rms=None if bank_inv_rms is None else list(bank_inv_rms)
         )
         hidden = self.norm(top)
         if all_hidden is not None:

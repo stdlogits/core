@@ -1344,7 +1344,7 @@ def _conservative_mlp(
         order = torch.empty(0, dtype=torch.long, device=x.device)
         inv_order = order
         h_ord: torch.Tensor | None = None
-        h_slots: torch.Tensor | None = xf.new_zeros((0, k, I))
+        h_slots: torch.Tensor | None = xf.sum(dim=-1).reshape(0, 1, 1).expand(0, k, I)
     else:
         flat_idx = top_idx.reshape(-1)
         order = torch.argsort(flat_idx, stable=True)
@@ -1430,9 +1430,21 @@ def _conservative_mlp(
     # View as [B, T, w_act] BEFORE down_proj so retaining grad / registering hook captures exact active relevances.
     w_act = h_active_2d.shape[-1]
     h_active_3d = h_active_2d.view(B, T, w_act)
+    if hook_store is not None:
+        if h_active_3d.requires_grad:
+            h_active_3d.register_hook(
+                _make_rel_hook(
+                    hook_store,
+                    hook_idx,
+                    h_active_3d.detach(),
+                    [False] if release_flag is None else release_flag,
+                )
+            )
+        elif BT == 0:
+            hook_store[hook_idx] = h_active_3d.detach().new_zeros((B, T, w_act))
     h_active_flat = h_active_3d.reshape(BT, w_act)
     if BT == 0:
-        out = xf.new_zeros((0, D))
+        out = h_active_flat[:, : k * I].sum(dim=-1, keepdim=True).expand(0, D)
     elif use_gmm:
         assert offs is not None
         h_routed_ord = h_active_flat[:, : k * I].reshape(BT * k, I)[order]
@@ -1580,16 +1592,16 @@ class TraceSession:
         if self._resid_hook_rels is not None:
             for i in range(len(self._resid_hook_rels)):
                 self._resid_hook_rels[i] = None
-        else:
-            for cut in self.resid_cuts:
-                for t in cut:
+        for cut in self.resid_cuts:
+            for t in cut:
+                if t.retains_grad or t.is_leaf:
                     t.grad = None
         if self.capture_grads:
             for m in self.mlp_caps:
-                if m is not None:
+                if m is not None and (m.retains_grad or m.is_leaf):
                     m.grad = None
             for o in self.ov_caps:
-                if o is not None:
+                if o is not None and (o.retains_grad or o.is_leaf):
                     o.grad = None
         else:
             if self._mlp_hook_rels is not None:
@@ -1599,9 +1611,11 @@ class TraceSession:
                 for i in range(len(self._ov_hook_rels)):
                     self._ov_hook_rels[i] = None
         for q in self.qh_caps.values():
-            q.grad = None
+            if q.retains_grad or q.is_leaf:
+                q.grad = None
         for k in self.kh_caps.values():
-            k.grad = None
+            if k.retains_grad or k.is_leaf:
+                k.grad = None
 
     def backward(
         self,
@@ -1971,7 +1985,7 @@ def begin_trace(
         need_grads = capture_grads or capture_internals
         release_hooks: list[bool] = [False]
         resid_cuts: list[list[torch.Tensor]] = []
-        resid_hook_rels: list[torch.Tensor | None] = []
+        resid_hook_rels: list[torch.Tensor | None] | None = None if need_grads else []
         mlp_caps: list[torch.Tensor | None] = []
         ov_caps: list[torch.Tensor | None] = []
         mlp_hook_rels: list[torch.Tensor | None] | None = None if need_grads else []
@@ -1985,31 +1999,41 @@ def begin_trace(
         )
 
         for blk in spec.blocks[:n_run]:
-            cut_idx = len(resid_hook_rels)
-            resid_hook_rels.append(None)
+            cut_idx = -1
+            if resid_hook_rels is not None:
+                cut_idx = len(resid_hook_rels)
+                resid_hook_rels.append(None)
             if is_bar:
                 # Zero-copy pass-through isolates each active bank (+ partial) node for layer `blk.layer_idx`.
                 new_bank: list[torch.Tensor] = []
                 cut_nodes: list[torch.Tensor] = []
                 for s in bank:
                     s_cut = cast(torch.Tensor, _ResidCutFn.apply(s))
-                    if s_cut.requires_grad:
-                        s_cut.register_hook(
-                            _make_resid_rel_hook(resid_hook_rels, cut_idx, s_cut.detach(), release_hooks)
-                        )
-                    new_bank.append(s_cut)
                     if need_grads:
+                        if s_cut.requires_grad:
+                            s_cut.retain_grad()
                         cut_nodes.append(s_cut)
+                    else:
+                        assert resid_hook_rels is not None
+                        if s_cut.requires_grad:
+                            s_cut.register_hook(
+                                _make_resid_rel_hook(resid_hook_rels, cut_idx, s_cut.detach(), release_hooks)
+                            )
+                    new_bank.append(s_cut)
                 bank = new_bank
                 if not blk.opens_cell and partial is not None:
                     p_cut = cast(torch.Tensor, _ResidCutFn.apply(partial))
-                    if p_cut.requires_grad:
-                        p_cut.register_hook(
-                            _make_resid_rel_hook(resid_hook_rels, cut_idx, p_cut.detach(), release_hooks)
-                        )
-                    partial = p_cut
                     if need_grads:
+                        if p_cut.requires_grad:
+                            p_cut.retain_grad()
                         cut_nodes.append(p_cut)
+                    else:
+                        assert resid_hook_rels is not None
+                        if p_cut.requires_grad:
+                            p_cut.register_hook(
+                                _make_resid_rel_hook(resid_hook_rels, cut_idx, p_cut.detach(), release_hooks)
+                            )
+                    partial = p_cut
                 if need_grads:
                     resid_cuts.append(cut_nodes)
                 attn_srcs = bank if (blk.opens_cell or partial is None) else [*bank, partial]
@@ -2020,10 +2044,14 @@ def begin_trace(
                 )
             else:
                 h_a = cast(torch.Tensor, _ResidCutFn.apply(h))
-                if h_a.requires_grad:
-                    h_a.register_hook(_make_resid_rel_hook(resid_hook_rels, cut_idx, h_a.detach(), release_hooks))
                 if need_grads:
+                    if h_a.requires_grad:
+                        h_a.retain_grad()
                     resid_cuts.append([h_a])
+                else:
+                    assert resid_hook_rels is not None
+                    if h_a.requires_grad:
+                        h_a.register_hook(_make_resid_rel_hook(resid_hook_rels, cut_idx, h_a.detach(), release_hooks))
                 h = h_a
 
             if blk.mixer is not None:
@@ -2149,21 +2177,25 @@ def begin_trace(
                 else final_srcs[-1]
             )
 
-        final_cut_idx = len(resid_hook_rels)
-        resid_hook_rels.append(None)
         h_final_cut = cast(torch.Tensor, _ResidCutFn.apply(h))
-        if h_final_cut.requires_grad:
-            h_final_cut.register_hook(
-                _make_resid_rel_hook(resid_hook_rels, final_cut_idx, h_final_cut.detach(), release_hooks)
-            )
-        if capture_internals:
-            h_final_cut.retain_grad()
-        h = h_final_cut
         if need_grads:
-            resid_cuts.append([h])
+            if h_final_cut.requires_grad:
+                h_final_cut.retain_grad()
+            resid_cuts.append([h_final_cut])
+        else:
+            assert resid_hook_rels is not None
+            final_cut_idx = len(resid_hook_rels)
+            resid_hook_rels.append(None)
+            if h_final_cut.requires_grad:
+                h_final_cut.register_hook(
+                    _make_resid_rel_hook(resid_hook_rels, final_cut_idx, h_final_cut.detach(), release_hooks)
+                )
+        h = h_final_cut
 
         do_final_norm = apply_final_norm and target_layer is None and spec.final_norm is not None
         hf = relp_norm(h, spec.final_norm, rules="relp") if do_final_norm else h
+        if need_grads and hf is not h and hf.requires_grad:
+            hf.retain_grad()
 
     return TraceSession(
         spec=spec,

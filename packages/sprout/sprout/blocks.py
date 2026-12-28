@@ -17,8 +17,9 @@ from typing import Any, Literal, cast, overload
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.modules import module as _nn_module
 
-from ._device import work_dtype
+from ._device import is_functorch_or_forward_ad as _is_functorch_or_forward_ad, work_dtype
 from .gdn_ops import (
     causal_depthwise_conv,
     causal_mask,
@@ -32,6 +33,60 @@ from .gdn_ops import (
 DECAY_STEP_RANGE: tuple[float, float] = (1e-3, 1e-1)
 _FUSE_LINEAR_MAX_DIM: int = 128
 _STACKED_ROUTER_MAX_ELEMENTS: int = 512 * 1024
+
+
+def _has_global_hooks() -> bool:
+    return bool(
+        _nn_module._global_forward_hooks
+        or _nn_module._global_forward_pre_hooks
+        or _nn_module._global_backward_hooks
+        or _nn_module._global_backward_pre_hooks
+    )
+
+
+def _has_pre_hooks(mod: nn.Module) -> bool:
+    return bool(mod._forward_pre_hooks or _nn_module._global_forward_pre_hooks)
+
+
+def _module_has_hooks(mod: nn.Module) -> bool:
+    return _has_global_hooks() or bool(
+        mod._forward_hooks
+        or mod._forward_pre_hooks
+        or mod._backward_hooks
+        or mod._backward_pre_hooks
+    )
+
+
+def _can_fuse_linears(*mods: nn.Module) -> bool:
+    if _has_global_hooks():
+        return False
+    for mod in mods:
+        if (
+            type(mod) is not nn.Linear
+            or mod.bias is not None
+            or mod._forward_hooks
+            or mod._forward_pre_hooks
+            or mod._backward_hooks
+            or mod._backward_pre_hooks
+        ):
+            return False
+    return True
+
+
+def _can_fuse_conv1d(*mods: nn.Module) -> bool:
+    if _has_global_hooks():
+        return False
+    for mod in mods:
+        if (
+            type(mod) is not nn.Conv1d
+            or mod.bias is not None
+            or mod._forward_hooks
+            or mod._forward_pre_hooks
+            or mod._backward_hooks
+            or mod._backward_pre_hooks
+        ):
+            return False
+    return True
 
 
 @torch.no_grad()
@@ -76,9 +131,17 @@ class RMSNorm(nn.Module):
         return self.eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.weight is None or self.weight.dtype == x.dtype:
+        if self.weight is None:
+            return F.rms_norm(x, (self.dim,), None, self.eps)
+        if self.weight.dtype == x.dtype:
+            if x.device.type == "mps" and _is_functorch_or_forward_ad(x):
+                return F.rms_norm(x, (self.dim,), None, self.eps) * self.weight
             return F.rms_norm(x, (self.dim,), self.weight, self.eps)
         w_dt = work_dtype(x.dtype)
+        if x.device.type == "mps" and _is_functorch_or_forward_ad(x):
+            return (F.rms_norm(x.to(w_dt), (self.dim,), None, self.eps) * self.weight.to(w_dt)).to(
+                x.dtype
+            )
         return F.rms_norm(x.to(w_dt), (self.dim,), self.weight.to(w_dt), self.eps).to(x.dtype)
 
 
@@ -115,6 +178,8 @@ def compute_router_inv_rms(s: torch.Tensor, eps: float) -> torch.Tensor:
 
 def should_cache_router_inv_rms(x: torch.Tensor, max_sources: int) -> bool:
     """Whether precomputing per-bank ``inv_rms`` avoids redundant norms in :class:`BlockRouter`."""
+    if _is_functorch_or_forward_ad(x):
+        return False
     if x.ndim >= 2 and x.shape[-2] == 1:
         return False
     if x.is_cuda and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
@@ -381,6 +446,7 @@ class _BlockRouterFn(torch.autograd.Function):
         return _block_router_fwd_core(ctx, query, bias, eps, sources, None)
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_out: torch.Tensor | None,
@@ -408,6 +474,7 @@ class _BlockRouterCachedFn(torch.autograd.Function):
         return _block_router_fwd_core(ctx, query, bias, eps, sources, cached_inv_rms)
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_out: torch.Tensor | None,
@@ -484,9 +551,16 @@ class BlockRouter(nn.Module):
             raise ValueError(
                 f"BlockRouter expected {self.n_sources} source_inv_rms entries, got {len(source_inv_rms)}"
             )
+        if source_inv_rms is not None and _has_pre_hooks(self):
+            source_inv_rms = None
         want_weights = self.default_return_weights if return_weights is None else return_weights
         s0 = sources[0]
-        if (
+        if _is_functorch_or_forward_ad(self.query, self.bias, *sources):
+            w_dt = work_dtype(s0.dtype)
+            qw = self.query if self.query.dtype == w_dt else self.query.to(w_dt)
+            bw = self.bias if self.bias.dtype == w_dt else self.bias.to(w_dt)
+            out, weights = _route_impl(qw, bw, self.eps, *sources)
+        elif (
             s0.is_cuda
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
@@ -629,7 +703,9 @@ class BTGAAttention(nn.Module):
         kv_dim = self.kv_dim
         w_dt = work_dtype(x.dtype)
 
-        fuse_projs = self.d_model <= _FUSE_LINEAR_MAX_DIM
+        fuse_projs = self.d_model <= _FUSE_LINEAR_MAX_DIM and _can_fuse_linears(
+            self.q_proj, self.k_proj, self.v_proj, self.gate_proj
+        )
 
         if last_only:
             if fuse_projs:
@@ -890,7 +966,18 @@ class BGDNMixer(nn.Module):
     def reset_recurrence_parameters(self) -> None:
         init_gdn_decay_parameters(self.A_log, self.dt_bias)
 
+    def _causal_conv_via_modules(self, qkv: torch.Tensor) -> torch.Tensor:
+        qkv_t = qkv.transpose(1, 2)
+        if self.conv_size > 1:
+            qkv_t = F.pad(qkv_t, (self.conv_size - 1, 0))
+        q_t, k_t, v_t = qkv_t.split((self.key_dim, self.key_dim, self.value_dim), dim=1)
+        return torch.cat(
+            (self.q_conv(q_t), self.k_conv(k_t), self.v_conv(v_t)), dim=1
+        ).transpose(1, 2)
+
     def _fused_causal_conv(self, qkv: torch.Tensor) -> torch.Tensor:
+        if not _can_fuse_conv1d(self.q_conv, self.k_conv, self.v_conv):
+            return self._causal_conv_via_modules(qkv)
         w_cat = torch.cat(
             (self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0
         ).squeeze(1)
@@ -934,7 +1021,14 @@ class BGDNMixer(nn.Module):
         w_dt = work_dtype(x.dtype)
         fast_last = last_only
 
-        fuse_projs = self.d_model <= _FUSE_LINEAR_MAX_DIM
+        fuse_projs = self.d_model <= _FUSE_LINEAR_MAX_DIM and _can_fuse_linears(
+            self.q_proj,
+            self.k_proj,
+            self.v_proj,
+            self.a_proj,
+            self.b_proj,
+            self.g_proj,
+        )
 
         if fast_last:
             if fuse_projs:
@@ -982,7 +1076,7 @@ class BGDNMixer(nn.Module):
                 b_logits = self.b_proj(x)
                 gate_logits = self.g_proj(x)
 
-        if not return_cache:
+        if not return_cache and _can_fuse_conv1d(self.q_conv, self.k_conv, self.v_conv):
             w_qkv = torch.cat(
                 (self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0
             ).squeeze(1)
@@ -1099,7 +1193,9 @@ class SwiGLUMLP(nn.Module):
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        if self.d_model <= _FUSE_LINEAR_MAX_DIM:
+        if self.d_model <= _FUSE_LINEAR_MAX_DIM and _can_fuse_linears(
+            self.gate_proj, self.up_proj
+        ):
             gate, up = F.linear(
                 x, torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
             ).chunk(2, dim=-1)

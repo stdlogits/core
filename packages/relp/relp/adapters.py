@@ -441,6 +441,8 @@ def probe_norm_kind(norm: nn.Module) -> tuple[bool, float]:
     """
     if isinstance(norm, nn.LayerNorm):
         return True, 0.0
+    if next(norm.children(), None) is not None:
+        return False, 0.0
 
     with _NORM_KIND_LOCK:
         cached = _NORM_KIND_CACHE.get(norm)
@@ -482,7 +484,8 @@ def probe_norm_kind(norm: nn.Module) -> tuple[bool, float]:
     x_dev = x_cpu.to(device=dev, dtype=dt)
     try:
         with torch.no_grad():
-            y = cast(torch.Tensor, norm.forward(x_dev)).float().cpu()
+            fwd = getattr(norm, "_rules_orig_forward", norm.forward)
+            y = cast(torch.Tensor, fwd(x_dev)).float().cpu()
     except Exception:
         res = (has_bias, 1.0 if type(norm).__name__ in _META_ZERO_CENTRED else 0.0)
         with _NORM_KIND_LOCK:

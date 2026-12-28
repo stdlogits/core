@@ -563,8 +563,10 @@ def offload(model: nn.Module, device: torch.device | str, keep: int) -> nn.Modul
             layer.to(dev)
             continue
         ts: list[torch.Tensor] = [*layer.parameters(), *layer.buffers()]
-        if dev.type == "cuda":
-            for t in ts:
+        for t in ts:
+            if t.data.device.type != "cpu":
+                t.data = t.data.to("cpu")
+            if dev.type == "cuda":
                 t.data = t.data.pin_memory()
         host[i] = [(t, t.data) for t in ts]
         c_entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
