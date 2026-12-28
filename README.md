@@ -8,7 +8,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Typed](https://img.shields.io/badge/typing-typed-brightgreen.svg)](https://typing.python.org/en/latest/spec/distributing.html)
 
-Shared pure-PyTorch interpretability, architecture, and numerical core for [Standard Logits](https://standardlogits.com) — powering [neuron-lens](https://github.com/stdlogits/neuron-lens), [drowse](https://github.com/stdlogits/drowse), [tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment), and [tga-retrofit-experiment](https://github.com/stdlogits/tga-retrofit-experiment).
+Shared pure-PyTorch interpretability, architecture, and numerical core for [Standard Logits](https://standardlogits.com) — powering [neuron-lens](https://github.com/stdlogits/neuron-lens), [drowse.ai](https://github.com/stdlogits/drowse.ai), [tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment), and [tga-retrofit-experiment](https://github.com/stdlogits/tga-retrofit-experiment).
 
 ## Packages
 
