@@ -702,8 +702,8 @@ class SproutAttention(nn.Module):
         else:
             q_w = q.to(w_dt)
             k_w = k.to(w_dt)
-        q_w = F.rms_norm(q_w, (self.head_dim,), None, self.q_norm.eps) * self.q_norm.weight.to(w_dt)
-        k_w = F.rms_norm(k_w, (self.head_dim,), None, self.k_norm.eps)
+        q_w = self.q_norm(q_w)
+        k_w = self.k_norm(k_w)
         q_w = q_w.transpose(1, 2)
         if self.qk_bilinear is not None:
             q_w = torch.matmul(q_w, self.qk_bilinear.to(w_dt))

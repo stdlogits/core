@@ -654,13 +654,13 @@ class BTGAAttention(nn.Module):
 
             q_act = F.silu(q_pre.to(w_dt)) if self.qk_silu else q_pre.to(w_dt)
             k_act = F.silu(k_pre.to(w_dt)) if self.qk_silu else k_pre.to(w_dt)
-            q = F.rms_norm(q_act, (D_h,), None, self.eps) * self.q_norm.weight.to(w_dt)
+            q = self.q_norm(q_act)
             q_scaled = q.transpose(1, 2) * (D_h**-0.5)
             if self.qk_bilinear is not None:
                 q_h = torch.matmul(q_scaled, self.qk_bilinear.to(w_dt))
             else:
                 q_h = q_scaled
-            k = F.rms_norm(k_act, (D_h,), None, self.eps)
+            k = self.k_norm(k_act)
 
             k_h = k.transpose(1, 2)
             v_h = v.transpose(1, 2).to(w_dt)
@@ -710,11 +710,8 @@ class BTGAAttention(nn.Module):
         if not return_cache:
             q_act = F.silu(q_pre_f.to(w_dt)) if self.qk_silu else q_pre_f.to(w_dt)
             k_act = F.silu(k_pre_f.to(w_dt)) if self.qk_silu else k_pre_f.to(w_dt)
-            q = (
-                F.rms_norm(q_act.view(B, T, H, D_h), (D_h,), None, self.eps)
-                * self.q_norm.weight.to(w_dt)
-            )
-            k = F.rms_norm(k_act.view(B, T, H_kv, D_h), (D_h,), None, self.eps)
+            q = self.q_norm(q_act.view(B, T, H, D_h))
+            k = self.k_norm(k_act.view(B, T, H_kv, D_h))
             if self.qk_bilinear is not None:
                 q_h = torch.matmul(q.transpose(1, 2), self.qk_bilinear.to(w_dt)).to(x.dtype)
             else:
@@ -773,10 +770,10 @@ class BTGAAttention(nn.Module):
         v = v_f.view(B, T, H_kv, D_h)
 
         q_act = F.silu(q_pre.to(w_dt)) if self.qk_silu else q_pre.to(w_dt)
-        q = (F.rms_norm(q_act, (D_h,), None, self.eps) * self.q_norm.weight.to(w_dt)).to(x.dtype)
+        q = self.q_norm(q_act).to(x.dtype)
         q_routed = self._route_q(q)
         k_act = F.silu(k_pre.to(w_dt)) if self.qk_silu else k_pre.to(w_dt)
-        k = F.rms_norm(k_act, (D_h,), None, self.eps).to(x.dtype)
+        k = self.k_norm(k_act).to(x.dtype)
         attn_gate = torch.sigmoid(g_pre.to(w_dt)).to(x.dtype)
 
         if self.kv_repeat > 1:

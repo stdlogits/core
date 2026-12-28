@@ -2036,3 +2036,84 @@ def test_hf_sprout_cache_inference_mode_to_no_grad_continuation(layer_types: lis
     for st in cache.recurrent_states:
         if st is not None:
             assert not st.is_inference()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sprout_attention_and_btga_qk_norm_forward_hooks_fire(dtype: torch.dtype) -> None:
+    """Forward hooks attached to q_norm and k_norm must fire on both SproutAttention and BTGAAttention."""
+    from sprout.blocks import BTGAAttention
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(281)
+    # 1. HF SproutAttention inside SproutForCausalLM (hybrid GDN + full_attention).
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        routing_block_size=2,
+        dtype="bfloat16" if dtype == torch.bfloat16 else "float32",
+    )
+    lm = SproutForCausalLM(cfg)
+    torch.nn.Module.to(lm, dtype=dtype)
+    lm.eval()
+    layer1 = cast(Any, lm.model.layers[1])
+    at = layer1.self_attn
+    assert at is not None
+    fired: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+
+    def _cap(name: str):
+        def _hook(_mod: Any, inp: tuple[Any, ...], out: Any) -> None:
+            fired[name] = (tuple(inp[0].shape), tuple(out.shape))
+
+        return _hook
+
+    handles = [
+        at.q_norm.register_forward_hook(_cap("q_norm")),
+        at.k_norm.register_forward_hook(_cap("k_norm")),
+        at.q_proj.register_forward_hook(_cap("q_proj")),
+        at.k_proj.register_forward_hook(_cap("k_proj")),
+        at.v_proj.register_forward_hook(_cap("v_proj")),
+        at.attn_gate.register_forward_hook(_cap("attn_gate")),
+        at.o_proj.register_forward_hook(_cap("o_proj")),
+    ]
+    try:
+        ids = torch.randint(0, 32, (2, 5))
+        with torch.no_grad():
+            _ = lm(input_ids=ids)
+    finally:
+        for h in handles:
+            h.remove()
+    assert set(fired) == {"q_norm", "k_norm", "q_proj", "k_proj", "v_proj", "attn_gate", "o_proj"}
+    assert fired["q_norm"] == ((2, 5, 4, 4), (2, 5, 4, 4))
+    assert fired["k_norm"] == ((2, 5, 2, 4), (2, 5, 2, 4))
+
+    # 2. BTGAAttention across fast, last_only, and return_cache paths.
+    btga = BTGAAttention(d_model=16, n_heads=4, n_kv_heads=2, causal=True).to(dtype=dtype).eval()
+    x = torch.randn(2, 5, 16, dtype=dtype)
+    for kwargs, exp_q_t in (
+        ({}, 5),
+        ({"last_only": True}, 1),
+        ({"return_cache": True}, 5),
+    ):
+        seen: dict[str, tuple[int, ...]] = {}
+        hs = [
+            btga.q_norm.register_forward_hook(lambda _m, _i, o: seen.__setitem__("q_norm", tuple(o.shape))),
+            btga.k_norm.register_forward_hook(lambda _m, _i, o: seen.__setitem__("k_norm", tuple(o.shape))),
+        ]
+        try:
+            with torch.no_grad():
+                _ = btga(x, **kwargs)
+        finally:
+            for h in hs:
+                h.remove()
+        assert seen == {"q_norm": (2, exp_q_t, 4, 4), "k_norm": (2, 5, 2, 4)}
+
