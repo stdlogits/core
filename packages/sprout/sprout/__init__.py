@@ -1,4 +1,4 @@
-"""Pure-PyTorch reference implementation of bTGA, bGDN, BAR, NorMuonH/NAdam, and diagnostics.
+"""Pure-PyTorch reference implementation of bTGA, bGDN, bKDA, BAR, NorMuonH/NAdam, and diagnostics.
 
 Importing ``sprout`` has no optional-dependency imports (no ``transformers``, ``huggingface-hub``,
 or ``safetensors``) and no global side effects. Call :func:`register_auto` to opt into
@@ -10,17 +10,21 @@ from __future__ import annotations
 from .blocks import (
     DECAY_STEP_RANGE,
     BGDNMixer,
+    BKDAMixer,
     BlockRouter,
     BTGAAttention,
     HeadRMSNorm,
     RMSNorm,
     SwiGLUMLP,
     init_gdn_decay_parameters,
+    init_kda_decay_parameters,
 )
 from .diagnostics import (
     UnrolledBGDN,
+    UnrolledBKDA,
     bgdn_slot_to_ov_energy,
     bilinear_matrix_stats,
+    bkda_slot_to_ov_energy,
     btga_pair_credits,
     excess_kurtosis,
     participation_ratio,
@@ -30,6 +34,7 @@ from .diagnostics import (
     skewness,
     unit_cleanliness,
     unroll_bgdn,
+    unroll_bkda,
 )
 from .gdn_ops import (
     GDN_WY_CHUNK_SIZE,
@@ -51,13 +56,27 @@ from .gdn_ops import (
     should_use_fla_conv,
     should_use_fla_gdn,
 )
+from .kda_ops import (
+    KDA_WY_CHUNK_SIZE,
+    fla_kda_available,
+    fla_kda_recurrence,
+    kda_decay,
+    kda_recurrence,
+    kda_recurrence_sequential,
+    kda_recurrence_wy,
+    kda_wy_precompute,
+    kda_wy_query,
+    should_use_fla_kda,
+)
 from .models import (
     ArchType,
     BGDNTransformer,
+    BKDATransformer,
     BTGATransformer,
     HybridTransformer,
     InputType,
     LayerCache,
+    LinearMixerType,
     MixerType,
     ModelCache,
     OrganismBlock,
@@ -112,22 +131,37 @@ __all__ = [
     "rms_normalize",
     "should_use_fla_conv",
     "should_use_fla_gdn",
+    # kda_ops
+    "KDA_WY_CHUNK_SIZE",
+    "fla_kda_available",
+    "fla_kda_recurrence",
+    "kda_decay",
+    "kda_recurrence",
+    "kda_recurrence_sequential",
+    "kda_recurrence_wy",
+    "kda_wy_precompute",
+    "kda_wy_query",
+    "should_use_fla_kda",
     # blocks
     "DECAY_STEP_RANGE",
     "BGDNMixer",
+    "BKDAMixer",
     "BTGAAttention",
     "BlockRouter",
     "HeadRMSNorm",
     "RMSNorm",
     "SwiGLUMLP",
     "init_gdn_decay_parameters",
+    "init_kda_decay_parameters",
     # models
     "ArchType",
     "BGDNTransformer",
+    "BKDATransformer",
     "BTGATransformer",
     "HybridTransformer",
     "InputType",
     "LayerCache",
+    "LinearMixerType",
     "MixerType",
     "ModelCache",
     "OrganismBlock",
@@ -153,8 +187,10 @@ __all__ = [
     "is_hyperball_group",
     # diagnostics
     "UnrolledBGDN",
+    "UnrolledBKDA",
     "bgdn_slot_to_ov_energy",
     "bilinear_matrix_stats",
+    "bkda_slot_to_ov_energy",
     "btga_pair_credits",
     "excess_kurtosis",
     "participation_ratio",
@@ -164,6 +200,7 @@ __all__ = [
     "skewness",
     "unit_cleanliness",
     "unroll_bgdn",
+    "unroll_bkda",
     # hf opt-in wrapper
     "register_auto",
 ]

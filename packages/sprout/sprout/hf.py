@@ -26,6 +26,7 @@ from .blocks import (
     _has_pre_hooks,
     compute_router_inv_rms,
     init_gdn_decay_parameters,
+    init_kda_decay_parameters,
     should_cache_router_inv_rms,
 )
 from .gdn_ops import (
@@ -35,6 +36,11 @@ from .gdn_ops import (
     gdn_recurrence,
     l2norm,
     should_use_fla_gdn,
+)
+from .kda_ops import (
+    kda_decay,
+    kda_recurrence,
+    should_use_fla_kda,
 )
 
 try:
@@ -233,6 +239,9 @@ class SproutConfig(PreTrainedConfig):
         linear_key_head_dim: int = 128,
         linear_value_head_dim: int | None = None,
         linear_conv_kernel_dim: int = 4,
+        linear_mixer: Literal["gdn", "kda"] = "gdn",
+        kda_decay_lower_bound: float | None = None,
+        kda_safe_gate: bool = False,
         routing_block_size: int = 4,
         qk_silu: bool = True,
         qk_bilinear: bool = True,
@@ -295,6 +304,15 @@ class SproutConfig(PreTrainedConfig):
                 f"linear_conv_kernel_dim must be >= 1, got {linear_conv_kernel_dim}"
             )
         self.linear_conv_kernel_dim = int(linear_conv_kernel_dim)
+        if linear_mixer not in ("gdn", "kda"):
+            raise ValueError(f"Unsupported linear_mixer {linear_mixer!r}; expected 'gdn' or 'kda'")
+        if kda_decay_lower_bound is not None and kda_decay_lower_bound >= 0.0:
+            raise ValueError(
+                f"kda_decay_lower_bound must be < 0 when provided, got {kda_decay_lower_bound}"
+            )
+        self.linear_mixer: Literal["gdn", "kda"] = linear_mixer
+        self.kda_decay_lower_bound = kda_decay_lower_bound
+        self.kda_safe_gate = bool(kda_safe_gate and kda_decay_lower_bound is not None)
         if int(routing_block_size) < 1:
             raise ValueError(f"routing_block_size must be >= 1, got {routing_block_size}")
         self.routing_block_size = int(routing_block_size)
@@ -1065,6 +1083,267 @@ class SproutGatedDeltaNet(nn.Module):
         return self.o_proj(mixed.reshape(B, T, -1))
 
 
+class SproutKimiDeltaAttention(nn.Module):
+    """(Bilinear) Kimi Delta Attention with full-rank ``f_proj``, negative eigenvalues, and HF keys."""
+
+    def __init__(self, config: SproutConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.hidden_size = config.hidden_size
+        self.num_k_heads = config.linear_num_key_heads
+        self.num_v_heads = config.linear_num_value_heads
+        self.head_k_dim = config.linear_key_head_dim
+        self.head_v_dim = config.linear_value_head_dim
+        self.key_dim = self.num_k_heads * self.head_k_dim
+        self.value_dim = self.num_v_heads * self.head_v_dim
+        self.gate_dim = self.num_v_heads * self.head_k_dim
+        self.conv_dim = 2 * self.key_dim + self.value_dim
+        self.conv_kernel_size = config.linear_conv_kernel_dim
+        self.allow_neg_eigval = True
+        self.activation = "silu"
+        self.gate_act = "sigmoid"
+        self.decay_lower_bound = config.kda_decay_lower_bound
+        self.safe_gate = bool(config.kda_safe_gate and config.kda_decay_lower_bound is not None)
+
+        self.q_proj = nn.Linear(self.hidden_size, self.key_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_size, self.key_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+        self.f_proj = nn.Linear(self.hidden_size, self.gate_dim, bias=False)
+        self.b_proj = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+        self.g_proj = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+        self.o_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
+        self.conv1d = nn.Conv1d(
+            self.conv_dim,
+            self.conv_dim,
+            self.conv_kernel_size,
+            groups=self.conv_dim,
+            bias=False,
+        )
+        self.A_log = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
+        self.dt_bias = nn.Parameter(torch.empty(self.gate_dim, dtype=torch.float32))
+        self.o_norm = RMSNorm(self.head_v_dim, config.rms_norm_eps)
+        self.qk_bilinear: nn.Parameter | None = (
+            nn.Parameter(
+                torch.eye(self.head_k_dim).unsqueeze(0).expand(self.num_k_heads, -1, -1).clone()
+            )
+            if config.gdn_qk_bilinear
+            else None
+        )
+        init_kda_decay_parameters(self.A_log, self.dt_bias, safe_gate=self.safe_gate)
+
+    def _conv1d_stateful(
+        self,
+        seq: torch.Tensor,
+        conv_state: torch.Tensor | None = None,
+        *,
+        update_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        K = self.conv_kernel_size
+        xt = seq.transpose(1, 2)
+        if K > 1:
+            if conv_state is not None:
+                hist = conv_state[:, :, -(K - 1) :].to(xt.dtype)
+                combined = torch.cat((hist, xt), dim=-1)
+            else:
+                combined = F.pad(xt, (K - 1, 0))
+        else:
+            combined = xt
+        out = self.conv1d(combined).transpose(1, 2)
+        new_state: torch.Tensor | None = None
+        if update_state:
+            if combined.shape[-1] >= K:
+                new_state = combined[:, :, -K:].contiguous()
+            else:
+                new_state = F.pad(combined, (K - combined.shape[-1], 0)).contiguous()
+            if not torch.is_grad_enabled():
+                new_state = new_state.detach()
+        return out, new_state
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values: SproutCache | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        del kwargs
+        B, T, _ = hidden_states.shape
+        x = hidden_states
+        w_dt = work_dtype(x.dtype)
+        mask_2d: torch.Tensor | None = None
+        if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[1] >= T:
+            mask_2d = attention_mask[:, -T:].bool()
+            x = x.masked_fill(~mask_2d.unsqueeze(-1), 0.0)
+
+        qkv = torch.cat((self.q_proj(x), self.k_proj(x), self.v_proj(x)), dim=-1)
+        use_cache = past_key_values is not None
+        write_cache = use_cache and not past_key_values.readonly
+        prev_conv = past_key_values.conv_states[self.layer_idx] if use_cache else None
+        prev_state = past_key_values.recurrent_states[self.layer_idx] if use_cache else None
+        new_conv: torch.Tensor | None = None
+        use_conv_module = not _can_fuse_conv1d(self.conv1d)
+
+        if not use_conv_module and mask_2d is None and prev_conv is None and x.device.type == "cuda":
+            q, k, v = fused_qkv_conv_silu_l2norm(
+                qkv,
+                self.conv1d.weight,
+                n_heads=self.num_k_heads,
+                head_dim=self.head_k_dim,
+                n_v_heads=self.num_v_heads,
+                v_head_dim=self.head_v_dim,
+                eps=self.config.rms_norm_eps,
+            )
+            if write_cache:
+                K = self.conv_kernel_size
+                if T >= K:
+                    new_conv = qkv[:, -K:, :].transpose(1, 2).contiguous()
+                else:
+                    new_conv = F.pad(qkv.transpose(1, 2), (K - T, 0)).contiguous()
+                if not torch.is_grad_enabled():
+                    new_conv = new_conv.detach()
+        else:
+            if mask_2d is None:
+                if use_conv_module:
+                    qkv_conv, new_conv = self._conv1d_stateful(
+                        qkv, conv_state=prev_conv, update_state=write_cache
+                    )
+                else:
+                    qkv_conv, new_conv = causal_depthwise_conv_stateful(
+                        qkv,
+                        self.conv1d.weight,
+                        conv_state=prev_conv,
+                        update_state=write_cache,
+                        contiguous=False,
+                    )
+            elif T == 1:
+                if use_conv_module:
+                    qkv_conv, new_conv = self._conv1d_stateful(
+                        qkv, conv_state=prev_conv, update_state=write_cache
+                    )
+                else:
+                    qkv_conv, new_conv = causal_depthwise_conv_stateful(
+                        qkv,
+                        self.conv1d.weight,
+                        conv_state=prev_conv,
+                        update_state=write_cache,
+                        contiguous=False,
+                    )
+                qkv_conv = qkv_conv.masked_fill(~mask_2d.unsqueeze(-1), 0.0)
+                if write_cache and new_conv is not None:
+                    fallback_conv = (
+                        torch.zeros_like(new_conv)
+                        if prev_conv is None
+                        else prev_conv.to(new_conv.dtype)
+                    )
+                    new_conv = torch.where(mask_2d[:, :, None], new_conv, fallback_conv)
+            else:
+                K = self.conv_kernel_size
+                C = self.conv_dim
+                comp = qkv.new_zeros((B, K + T + 1, C))
+                if prev_conv is not None:
+                    comp[:, :K, :] = prev_conv.transpose(1, 2).to(qkv.dtype)
+                valid_pos = mask_2d.long().cumsum(dim=1)
+                dst_idx = torch.where(mask_2d, (K - 1) + valid_pos, K + T)
+                comp = comp.scatter(1, dst_idx.unsqueeze(-1).expand(-1, -1, C), qkv)
+                if use_conv_module:
+                    comp_conv, _ = self._conv1d_stateful(
+                        comp[:, K : K + T, :],
+                        conv_state=comp[:, :K, :].transpose(1, 2),
+                        update_state=False,
+                    )
+                else:
+                    comp_conv, _ = causal_depthwise_conv_stateful(
+                        comp[:, K : K + T, :],
+                        self.conv1d.weight,
+                        conv_state=comp[:, :K, :].transpose(1, 2),
+                        update_state=False,
+                        contiguous=False,
+                    )
+                src_idx = (valid_pos - 1).clamp_min(0)
+                qkv_conv = comp_conv.gather(1, src_idx.unsqueeze(-1).expand(-1, -1, C))
+                qkv_conv = qkv_conv.masked_fill(~mask_2d.unsqueeze(-1), 0.0)
+                if write_cache:
+                    state_idx = valid_pos[:, -1:] + torch.arange(K, device=x.device)[None, :]
+                    new_conv = (
+                        comp.gather(1, state_idx.unsqueeze(-1).expand(-1, -1, C))
+                        .transpose(1, 2)
+                        .contiguous()
+                    )
+                    if not torch.is_grad_enabled():
+                        new_conv = new_conv.detach()
+            qkv_act = F.silu(qkv_conv.to(w_dt))
+            qk_act, v_raw = qkv_act.split((2 * self.key_dim, self.value_dim), dim=-1)
+            qk_norm = l2norm(
+                qk_act.view(B, T, 2 * self.num_k_heads, self.head_k_dim),
+                self.config.rms_norm_eps,
+            )
+            q, k = qk_norm.to(x.dtype).split((self.num_k_heads, self.num_k_heads), dim=2)
+            v = v_raw.to(x.dtype).view(B, T, self.num_v_heads, self.head_v_dim)
+
+        if self.qk_bilinear is not None:
+            q_h = torch.matmul(
+                q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
+            ).to(q.dtype)
+        else:
+            q_h = q.transpose(1, 2)
+        k_h = k.transpose(1, 2)
+        v_h = v.transpose(1, 2)
+
+        raw_f = self.f_proj(x).view(B, T, self.num_v_heads, self.head_k_dim)
+        raw_b = self.b_proj(x)
+        g_logits = self.g_proj(x).view(B, T, self.num_v_heads, self.head_v_dim)
+        defer_gates_to_fla = (
+            mask_2d is None
+            and x.dtype != torch.float64
+            and should_use_fla_kda(x.device, T, self.head_k_dim)
+        )
+        decay_h: torch.Tensor | None
+        beta_h: torch.Tensor | None
+        if defer_gates_to_fla:
+            decay_h = None
+            beta_h = None
+        else:
+            decay = kda_decay(
+                raw_f, self.A_log, self.dt_bias, lower_bound=self.decay_lower_bound
+            )
+            beta = 2.0 * torch.sigmoid(raw_b.to(w_dt))
+            if mask_2d is not None:
+                inv_mask = ~mask_2d
+                decay = decay.masked_fill(inv_mask[:, :, None, None], 0.0)
+                beta = beta.masked_fill(inv_mask[:, :, None], 0.0)
+            decay_h = decay.transpose(1, 2)
+            beta_h = beta.transpose(1, 2)
+
+        out, new_state = kda_recurrence(
+            q_h,
+            k_h,
+            v_h,
+            None,
+            beta_h,
+            scale=self.head_k_dim**-0.5,
+            decay_h=decay_h,
+            b_logits=raw_b if defer_gates_to_fla else None,
+            raw_decay=raw_f if defer_gates_to_fla else None,
+            A_log=self.A_log if defer_gates_to_fla else None,
+            dt_bias=self.dt_bias if defer_gates_to_fla else None,
+            lower_bound=self.decay_lower_bound,
+            safe_gate=self.safe_gate,
+            initial_state=prev_state,
+            output_final_state=write_cache,
+            inplace_state=(write_cache and T == 1 and not torch.is_grad_enabled()),
+        )
+
+        if write_cache and past_key_values is not None:
+            past_key_values.conv_states[self.layer_idx] = new_conv
+            past_key_values.recurrent_states[self.layer_idx] = (
+                new_state if (new_state is None or torch.is_grad_enabled()) else new_state.detach()
+            )
+
+        mixed = self.o_norm(out) * torch.sigmoid(g_logits.to(w_dt)).to(out.dtype)
+        return self.o_proj(mixed.reshape(B, T, -1))
+
+
 class SproutDecoderLayer(nn.Module):
     """One BAR-routed Sprout decoder layer."""
 
@@ -1100,8 +1379,12 @@ class SproutDecoderLayer(nn.Module):
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.linear_attn: SproutGatedDeltaNet | SproutKimiDeltaAttention
         if self.layer_type == "linear_attention":
-            self.linear_attn = SproutGatedDeltaNet(config, layer_idx)
+            if config.linear_mixer == "kda":
+                self.linear_attn = SproutKimiDeltaAttention(config, layer_idx)
+            else:
+                self.linear_attn = SproutGatedDeltaNet(config, layer_idx)
         else:
             self.self_attn = SproutAttention(config, layer_idx)
         self.mlp = SwiGLUMLP(config.hidden_size, config.intermediate_size)
@@ -1202,6 +1485,17 @@ class SproutPreTrainedModel(PreTrainedModel):
                 module.qk_bilinear.copy_(eye.unsqueeze(0).expand_as(module.qk_bilinear))
         elif isinstance(module, SproutGatedDeltaNet):
             init_gdn_decay_parameters(module.A_log, module.dt_bias)
+            if module.qk_bilinear is not None and not module.qk_bilinear.is_meta:
+                eye = torch.eye(
+                    module.head_k_dim,
+                    dtype=module.qk_bilinear.dtype,
+                    device=module.qk_bilinear.device,
+                )
+                module.qk_bilinear.copy_(eye.unsqueeze(0).expand_as(module.qk_bilinear))
+        elif isinstance(module, SproutKimiDeltaAttention):
+            init_kda_decay_parameters(
+                module.A_log, module.dt_bias, safe_gate=module.safe_gate
+            )
             if module.qk_bilinear is not None and not module.qk_bilinear.is_meta:
                 eye = torch.eye(
                     module.head_k_dim,
@@ -1691,7 +1985,8 @@ def convert_state_dict(
         for p in ("gate_proj", "up_proj", "down_proj"):
             sd[dst + f"mlp.{p}.weight"] = raw_state[src + f"mlp.{p}.weight"]
         if cfg.layer_types[l] == "linear_attention":
-            for p in ("q_proj", "k_proj", "v_proj", "a_proj", "b_proj", "g_proj", "o_proj"):
+            decay_proj = "f_proj" if cfg.linear_mixer == "kda" else "a_proj"
+            for p in ("q_proj", "k_proj", "v_proj", decay_proj, "b_proj", "g_proj", "o_proj"):
                 sd[dst + f"linear_attn.{p}.weight"] = raw_state[src + f"attn.{p}.weight"]
             sd[dst + "linear_attn.A_log"] = raw_state[src + "attn.A_log"]
             sd[dst + "linear_attn.dt_bias"] = raw_state[src + "attn.dt_bias"]

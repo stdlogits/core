@@ -1,10 +1,10 @@
-"""Small-organism bTGA, Hybrid (bGDN + bTGA), and bGDN Transformer models.
+"""Small-organism bTGA, Hybrid (bGDN/bKDA + bTGA), bGDN, and bKDA Transformer models.
 
 Provides standalone, pure-PyTorch organism constructors (``BTGATransformer``,
-``HybridTransformer``, ``BGDNTransformer``) with optional Block Attention Residuals (BAR),
-discrete or continuous inputs (with automatic learned bias on NoPE continuous inputs),
-APE/NoPE, causal or bidirectional attention, optional ``mlp_dim=0``, ``readout="last"|"all"``,
-and exact ``forward_with_cache`` parity.
+``HybridTransformer``, ``BGDNTransformer``, ``BKDATransformer``) with optional Block
+Attention Residuals (BAR), discrete or continuous inputs (with automatic learned bias on
+NoPE continuous inputs), APE/NoPE, causal or bidirectional attention, optional ``mlp_dim=0``,
+``readout="last"|"all"``, and exact ``forward_with_cache`` parity.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from torch import nn
 
 from .blocks import (
     BGDNMixer,
+    BKDAMixer,
     BlockRouter,
     BTGAAttention,
     HeadRMSNorm,
@@ -36,15 +37,16 @@ from .optim import (
     group_parameters,
 )
 
-ArchType = Literal["btga", "hybrid", "bgdn"]
-MixerType = Literal["btga", "bgdn"]
+ArchType = Literal["btga", "hybrid", "bgdn", "bkda"]
+MixerType = Literal["btga", "bgdn", "bkda"]
+LinearMixerType = Literal["bgdn", "bkda"]
 InputType = Literal["discrete", "continuous"]
 ReadoutType = Literal["last", "all"]
 
 
 @dataclass
 class OrganismConfig:
-    """Configuration for small bTGA, Hybrid (bGDN + bTGA), and bGDN organisms."""
+    """Configuration for small bTGA, Hybrid (bGDN/bKDA + bTGA), bGDN, and bKDA organisms."""
 
     arch: ArchType = "btga"
     d_model: int = 8
@@ -53,11 +55,14 @@ class OrganismConfig:
     n_kv_heads: int | None = None
     btga_head_dim: int | None = None
     mlp_dim: int = 16
+    linear_mixer: LinearMixerType = "bgdn"
     gdn_heads: int | None = None
     gdn_head_dim: int | None = None
     gdn_v_heads: int | None = None
     gdn_v_head_dim: int | None = None
     gdn_conv_size: int = 4
+    kda_decay_lower_bound: float | None = None
+    kda_safe_gate: bool = False
     n_blocks: int | None = None
     layers_per_block: int | None = None
     use_bar: bool = True
@@ -75,8 +80,16 @@ class OrganismConfig:
     eps: float = 1e-6
 
     def __post_init__(self) -> None:
-        if self.arch not in ("btga", "hybrid", "bgdn"):
+        if self.arch not in ("btga", "hybrid", "bgdn", "bkda"):
             raise ValueError(f"Unsupported arch: {self.arch!r}")
+        if self.linear_mixer not in ("bgdn", "bkda"):
+            raise ValueError(f"Unsupported linear_mixer: {self.linear_mixer!r}")
+        if self.arch == "bkda":
+            self.linear_mixer = "bkda"
+        if self.kda_decay_lower_bound is not None and self.kda_decay_lower_bound >= 0.0:
+            raise ValueError(
+                f"kda_decay_lower_bound must be < 0 when provided, got {self.kda_decay_lower_bound}"
+            )
         if self.input_type not in ("discrete", "continuous"):
             raise ValueError(f"Unsupported input_type: {self.input_type!r}")
         if self.readout not in ("last", "all"):
@@ -89,7 +102,7 @@ class OrganismConfig:
             self.n_kv_heads = self.n_heads
         if self.btga_head_dim is None and self.d_model % self.n_heads != 0:
             if not (
-                self.arch == "bgdn"
+                self.arch in ("bgdn", "bkda")
                 and (self.gdn_heads is not None or self.gdn_head_dim is not None)
             ):
                 raise ValueError(
@@ -180,7 +193,7 @@ class OrganismConfig:
                 raise ValueError(
                     f"gdn_heads ({self.gdn_heads}) and gdn_head_dim ({self.gdn_head_dim}) must be >= 1"
                 )
-        elif self.arch == "bgdn":
+        elif self.arch in ("bgdn", "bkda"):
             if self.gdn_heads is None and self.gdn_head_dim is None:
                 self.gdn_heads = self.n_heads
                 self.gdn_head_dim = self.d_model // self.n_heads
@@ -202,7 +215,7 @@ class OrganismConfig:
                     f"gdn_heads ({self.gdn_heads}) and gdn_head_dim ({self.gdn_head_dim}) must be >= 1"
                 )
 
-        if self.arch in ("hybrid", "bgdn"):
+        if self.arch in ("hybrid", "bgdn", "bkda"):
             assert self.gdn_heads is not None and self.gdn_head_dim is not None
             if self.gdn_v_heads is None:
                 self.gdn_v_heads = self.gdn_heads
@@ -252,8 +265,10 @@ class OrganismConfig:
             return ["btga"] * self.n_layers
         if self.arch == "bgdn":
             return ["bgdn"] * self.n_layers
+        if self.arch == "bkda":
+            return ["bkda"] * self.n_layers
         k = self.layers_per_block or self.n_layers
-        return ["btga" if (l + 1) % k == 0 else "bgdn" for l in range(self.n_layers)]
+        return ["btga" if (l + 1) % k == 0 else self.linear_mixer for l in range(self.n_layers)]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -285,6 +300,9 @@ class LayerCache:
     gdn_alpha: torch.Tensor | None = None
     gdn_beta: torch.Tensor | None = None
     gdn_final_state: torch.Tensor | None = None
+    kda_alpha: torch.Tensor | None = None
+    kda_beta: torch.Tensor | None = None
+    kda_final_state: torch.Tensor | None = None
 
 
 @dataclass
@@ -296,7 +314,7 @@ class ModelCache:
 
 
 class OrganismBlock(nn.Module):
-    """One bTGA or bGDN layer with optional SwiGLU MLP and optional BAR depth routers."""
+    """One bTGA, bGDN, or bKDA layer with optional SwiGLU MLP and optional BAR depth routers."""
 
     def __init__(
         self, cfg: OrganismConfig, *, mixer: MixerType = "btga", layer_idx: int = 0
@@ -310,7 +328,7 @@ class OrganismBlock(nn.Module):
         )
         self.attn_scale = nn.Parameter(torch.ones(()))
         self.pre_attn_norm = RMSNorm(cfg.d_model, eps=cfg.eps)
-        self.attn: BTGAAttention | BGDNMixer
+        self.attn: BTGAAttention | BGDNMixer | BKDAMixer
         if mixer == "bgdn":
             self.attn = BGDNMixer(
                 d_model=cfg.d_model,
@@ -320,6 +338,19 @@ class OrganismBlock(nn.Module):
                 v_head_dim=cfg.gdn_v_head_dim,
                 conv_size=cfg.gdn_conv_size,
                 use_bilinear=cfg.use_bilinear,
+                eps=cfg.eps,
+            )
+        elif mixer == "bkda":
+            self.attn = BKDAMixer(
+                d_model=cfg.d_model,
+                n_heads=cfg.gdn_heads or cfg.n_heads,
+                head_dim=cfg.gdn_head_dim,
+                n_v_heads=cfg.gdn_v_heads,
+                v_head_dim=cfg.gdn_v_head_dim,
+                conv_size=cfg.gdn_conv_size,
+                use_bilinear=cfg.use_bilinear,
+                decay_lower_bound=cfg.kda_decay_lower_bound,
+                safe_gate=cfg.kda_safe_gate,
                 eps=cfg.eps,
             )
         else:
@@ -391,6 +422,9 @@ class OrganismBlock(nn.Module):
             gdn_alpha=ac.get("gdn_alpha"),
             gdn_beta=ac.get("gdn_beta"),
             gdn_final_state=ac.get("gdn_final_state"),
+            kda_alpha=ac.get("kda_alpha"),
+            kda_beta=ac.get("kda_beta"),
+            kda_final_state=ac.get("kda_final_state"),
         )
 
     @overload
@@ -717,7 +751,7 @@ class BTGATransformer(_TrunkBase):
 
 
 class HybridTransformer(_TrunkBase):
-    """Pre-RMSNorm hybrid organism: repeating blocks of ``(K - 1)`` bGDN + 1 NoPE bTGA."""
+    """Pre-RMSNorm hybrid organism: repeating blocks of ``(K - 1)`` bGDN/bKDA + 1 NoPE bTGA."""
 
     def __init__(self, cfg: OrganismConfig) -> None:
         if cfg.arch != "hybrid":
@@ -734,9 +768,18 @@ class BGDNTransformer(_TrunkBase):
         super().__init__(cfg, cfg.layer_mixers())
 
 
+class BKDATransformer(_TrunkBase):
+    """Pre-RMSNorm pure Bilinear Kimi Delta Attention (bKDA) NoPE organism."""
+
+    def __init__(self, cfg: OrganismConfig) -> None:
+        if cfg.arch != "bkda":
+            raise ValueError(f"BKDATransformer expects arch='bkda', got {cfg.arch!r}")
+        super().__init__(cfg, cfg.layer_mixers())
+
+
 def build_organism(
     cfg: OrganismConfig, *, seed: int | None = None
-) -> BTGATransformer | HybridTransformer | BGDNTransformer:
+) -> BTGATransformer | HybridTransformer | BGDNTransformer | BKDATransformer:
     """Construct an organism from ``cfg`` with an optional deterministic seed."""
     if seed is not None:
         torch.manual_seed(seed)
@@ -746,6 +789,8 @@ def build_organism(
         return HybridTransformer(cfg)
     if cfg.arch == "bgdn":
         return BGDNTransformer(cfg)
+    if cfg.arch == "bkda":
+        return BKDATransformer(cfg)
     raise ValueError(f"Unknown arch: {cfg.arch!r}")
 
 

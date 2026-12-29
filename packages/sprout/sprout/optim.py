@@ -27,7 +27,15 @@ from typing import Any, cast
 import torch
 from torch import Tensor, nn
 
-from .blocks import BGDNMixer, BlockRouter, BTGAAttention, HeadRMSNorm, RMSNorm, SwiGLUMLP
+from .blocks import (
+    BGDNMixer,
+    BKDAMixer,
+    BlockRouter,
+    BTGAAttention,
+    HeadRMSNorm,
+    RMSNorm,
+    SwiGLUMLP,
+)
 
 NS_COEFFS = (3.4445, -4.7750, 2.0315)
 SPECTRAL_POWER_STEPS = 3
@@ -115,6 +123,7 @@ def is_control_matrix(name: str) -> bool:
                 ".self_attn.attn_gate.weight",
                 ".attn_gate.weight",
                 ".a_proj.weight",
+                ".f_proj.weight",
                 ".b_proj.weight",
                 ".g_proj.weight",
             )
@@ -1581,6 +1590,15 @@ def _classify_structural_roles(model: nn.Module) -> dict[int, str]:
                 roles[id(mod.qk_bilinear)] = "normuonh"
             roles[id(mod.A_log)] = "nadam_gain"
             roles[id(mod.dt_bias)] = "nadam_gain"
+        elif isinstance(mod, BKDAMixer):
+            for ctrl in (mod.f_proj, mod.b_proj, mod.g_proj):
+                roles[id(ctrl.weight)] = FREE_CONTROL_GROUP
+            for proj in (mod.q_proj, mod.k_proj, mod.v_proj, mod.o_proj):
+                roles[id(proj.weight)] = "normuonh"
+            if mod.qk_bilinear is not None:
+                roles[id(mod.qk_bilinear)] = "normuonh"
+            roles[id(mod.A_log)] = "nadam_gain"
+            roles[id(mod.dt_bias)] = "nadam_gain"
         elif isinstance(mod, SwiGLUMLP):
             for proj in (mod.gate_proj, mod.up_proj, mod.down_proj):
                 roles[id(proj.weight)] = "normuonh"
@@ -1598,8 +1616,8 @@ def _classify_structural_roles(model: nn.Module) -> dict[int, str]:
                 qkb = getattr(mod, "qk_bilinear", None)
                 if isinstance(qkb, nn.Parameter):
                     roles[id(qkb)] = "normuonh"
-            elif cls_name == "SproutGatedDeltaNet":
-                for attr in ("a_proj", "b_proj", "g_proj"):
+            elif cls_name in ("SproutGatedDeltaNet", "SproutKimiDeltaAttention"):
+                for attr in ("a_proj", "f_proj", "b_proj", "g_proj"):
                     ctrl = getattr(mod, attr, None)
                     if isinstance(ctrl, nn.Linear):
                         roles[id(ctrl.weight)] = FREE_CONTROL_GROUP
