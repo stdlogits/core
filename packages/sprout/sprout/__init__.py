@@ -58,6 +58,7 @@ from .gdn_ops import (
 )
 from .kda_ops import (
     KDA_WY_CHUNK_SIZE,
+    KDAWYCache,
     fla_kda_available,
     fla_kda_recurrence,
     kda_decay,
@@ -133,6 +134,7 @@ __all__ = [
     "should_use_fla_gdn",
     # kda_ops
     "KDA_WY_CHUNK_SIZE",
+    "KDAWYCache",
     "fla_kda_available",
     "fla_kda_recurrence",
     "kda_decay",

@@ -29,6 +29,7 @@ from .blocks import (
     compute_router_inv_rms,
     should_cache_router_inv_rms,
 )
+from .kda_ops import _validate_lower_bound
 from .optim import (
     BASE_NORMAL_INIT_STD,
     CONTROL_LR_SCALE,
@@ -84,12 +85,19 @@ class OrganismConfig:
             raise ValueError(f"Unsupported arch: {self.arch!r}")
         if self.linear_mixer not in ("bgdn", "bkda"):
             raise ValueError(f"Unsupported linear_mixer: {self.linear_mixer!r}")
+        if self.arch == "bgdn" and self.linear_mixer != "bgdn":
+            raise ValueError(
+                f"arch='bgdn' is incompatible with linear_mixer={self.linear_mixer!r}; "
+                "use arch='bkda' or arch='hybrid' with linear_mixer='bkda'"
+            )
         if self.arch == "bkda":
             self.linear_mixer = "bkda"
-        if self.kda_decay_lower_bound is not None and self.kda_decay_lower_bound >= 0.0:
-            raise ValueError(
-                f"kda_decay_lower_bound must be < 0 when provided, got {self.kda_decay_lower_bound}"
-            )
+        _validate_lower_bound(
+            self.kda_decay_lower_bound,
+            safe_gate=self.kda_safe_gate,
+            name="kda_decay_lower_bound",
+        )
+        self.kda_safe_gate = bool(self.kda_safe_gate and self.kda_decay_lower_bound is not None)
         if self.input_type not in ("discrete", "continuous"):
             raise ValueError(f"Unsupported input_type: {self.input_type!r}")
         if self.readout not in ("last", "all"):

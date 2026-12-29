@@ -296,8 +296,8 @@ def causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     w2 = w.squeeze(1) if w.ndim == 3 else w
     T = x.shape[1]
     K = w2.shape[1]
-    if K == 1:
-        return x * w2[:, 0].to(x.dtype)
+    if T == 0 or K == 1:
+        return x * w2[:, K - 1].to(x.dtype)
     if (
         x.device.type == "cuda"
         and x.dtype != torch.float64
@@ -305,7 +305,14 @@ def causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         and should_use_fla_conv(x.device, T, K, head_dim=x.shape[-1], fused_l2norm=False)
     ):
         return cast(torch.Tensor, _fla_conv_call(x, w2.to(x.dtype)))
-    if x.device.type in ("mps", "cuda"):
+    if x.device.type == "cuda" or (
+        x.device.type == "mps"
+        and not (
+            K <= 4
+            and torch.is_grad_enabled()
+            and (x.requires_grad or w2.requires_grad)
+        )
+    ):
         return F.conv1d(
             x.transpose(1, 2),
             w2.to(x.dtype).unsqueeze(1),
@@ -341,6 +348,18 @@ def causal_depthwise_conv_stateful(
     K = w2.shape[-1]
     _, T, C = x.shape
 
+    if T == 0:
+        out = x.new_empty((x.shape[0], 0, C))
+        new_state: torch.Tensor | None = None
+        if update_state:
+            if conv_state is not None:
+                new_state = conv_state.to(device=x.device, dtype=x.dtype).clone()
+            else:
+                new_state = x.new_zeros((x.shape[0], C, K))
+            if not torch.is_grad_enabled():
+                new_state = new_state.detach()
+        return out, new_state
+
     if T == 1:
         xt = x.transpose(1, 2)  # [B, C, 1]
         if K > 1:
@@ -363,8 +382,18 @@ def causal_depthwise_conv_stateful(
                 new_state = new_state.detach()
         return out, new_state
 
-    if x.device.type == "cpu":
-        w_dt = work_dtype(x.dtype)
+    use_lag_sum = x.device.type == "cpu" or (
+        x.device.type == "mps"
+        and K <= 4
+        and torch.is_grad_enabled()
+        and (
+            x.requires_grad
+            or w2.requires_grad
+            or (conv_state is not None and conv_state.requires_grad)
+        )
+    )
+    if use_lag_sum:
+        w_dt = work_dtype(x.dtype) if x.device.type == "cpu" else x.dtype
         if K == 1:
             out_w = (x if x.dtype == w_dt else x.to(w_dt)) * w2[:, 0].to(w_dt)
             out = (out_w if out_w.dtype == x.dtype else out_w.to(x.dtype)).contiguous()

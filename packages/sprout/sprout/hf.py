@@ -1,4 +1,4 @@
-"""Optional Hugging Face integration for Sprout (bTGA / bGDN / BAR) causal language models.
+"""Optional Hugging Face integration for Sprout (bTGA / bGDN / bKDA / BAR) causal language models.
 
 This module is intentionally NOT imported at top-level ``import sprout`` so ``sprout``
 remains pure-PyTorch without requiring ``transformers``, ``huggingface-hub``, or ``safetensors``.
@@ -38,6 +38,7 @@ from .gdn_ops import (
     should_use_fla_gdn,
 )
 from .kda_ops import (
+    _validate_lower_bound,
     kda_decay,
     kda_recurrence,
     should_use_fla_kda,
@@ -209,7 +210,7 @@ CHAT_TEMPLATE = (
 
 
 class SproutConfig(PreTrainedConfig):
-    """Hugging Face ``PreTrainedConfig`` for BAR-routed bTGA + bGDN Sprout models."""
+    """Hugging Face ``PreTrainedConfig`` for BAR-routed bTGA + bGDN/bKDA Sprout models."""
 
     model_type = "sprout"
     keys_to_ignore_at_inference = ["past_key_values"]
@@ -306,10 +307,9 @@ class SproutConfig(PreTrainedConfig):
         self.linear_conv_kernel_dim = int(linear_conv_kernel_dim)
         if linear_mixer not in ("gdn", "kda"):
             raise ValueError(f"Unsupported linear_mixer {linear_mixer!r}; expected 'gdn' or 'kda'")
-        if kda_decay_lower_bound is not None and kda_decay_lower_bound >= 0.0:
-            raise ValueError(
-                f"kda_decay_lower_bound must be < 0 when provided, got {kda_decay_lower_bound}"
-            )
+        _validate_lower_bound(
+            kda_decay_lower_bound, safe_gate=kda_safe_gate, name="kda_decay_lower_bound"
+        )
         self.linear_mixer: Literal["gdn", "kda"] = linear_mixer
         self.kda_decay_lower_bound = kda_decay_lower_bound
         self.kda_safe_gate = bool(kda_safe_gate and kda_decay_lower_bound is not None)
@@ -589,7 +589,7 @@ class SproutCache:
         )
         if has_gdn:
             raise ValueError(
-                "Cannot crop a hybrid SproutCache with active GDN states to a non-zero "
+                "Cannot crop a hybrid SproutCache with active linear-attention states to a non-zero "
                 f"length ({max_length} < {cur_len}); only crop(0) is exact."
             )
         if self._seen > max_length:
@@ -824,7 +824,7 @@ class SproutAttention(nn.Module):
             o = torch.matmul(w, v.to(w_dt)).to(hidden_states.dtype)
             attn_weights = w.to(hidden_states.dtype)
 
-        o = o.transpose(1, 2).reshape(B, T, -1)
+        o = o.transpose(1, 2).reshape(B, T, self.num_heads * self.head_dim)
         o = o * torch.sigmoid(gate.to(w_dt)).to(o.dtype)
         return self.o_proj(o), attn_weights
 
@@ -913,6 +913,8 @@ class SproutGatedDeltaNet(nn.Module):
         del kwargs
         B, T, _ = hidden_states.shape
         x = hidden_states
+        if T == 0:
+            return self.o_proj(x.new_empty((B, 0, self.value_dim)))
         w_dt = work_dtype(x.dtype)
         mask_2d: torch.Tensor | None = None
         if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[1] >= T:
@@ -1080,7 +1082,7 @@ class SproutGatedDeltaNet(nn.Module):
             )
 
         mixed = self.o_norm(out) * torch.sigmoid(g_logits.to(w_dt)).to(out.dtype)
-        return self.o_proj(mixed.reshape(B, T, -1))
+        return self.o_proj(mixed.reshape(B, T, self.value_dim))
 
 
 class SproutKimiDeltaAttention(nn.Module):
@@ -1170,6 +1172,8 @@ class SproutKimiDeltaAttention(nn.Module):
         del kwargs
         B, T, _ = hidden_states.shape
         x = hidden_states
+        if T == 0:
+            return self.o_proj(x.new_empty((B, 0, self.value_dim)))
         w_dt = work_dtype(x.dtype)
         mask_2d: torch.Tensor | None = None
         if attention_mask is not None and attention_mask.ndim == 2 and attention_mask.shape[1] >= T:
@@ -1281,15 +1285,6 @@ class SproutKimiDeltaAttention(nn.Module):
             q, k = qk_norm.to(x.dtype).split((self.num_k_heads, self.num_k_heads), dim=2)
             v = v_raw.to(x.dtype).view(B, T, self.num_v_heads, self.head_v_dim)
 
-        if self.qk_bilinear is not None:
-            q_h = torch.matmul(
-                q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
-            ).to(q.dtype)
-        else:
-            q_h = q.transpose(1, 2)
-        k_h = k.transpose(1, 2)
-        v_h = v.transpose(1, 2)
-
         raw_f = self.f_proj(x).view(B, T, self.num_v_heads, self.head_k_dim)
         raw_b = self.b_proj(x)
         g_logits = self.g_proj(x).view(B, T, self.num_v_heads, self.head_v_dim)
@@ -1298,6 +1293,22 @@ class SproutKimiDeltaAttention(nn.Module):
             and x.dtype != torch.float64
             and should_use_fla_kda(x.device, T, self.head_k_dim)
         )
+        if self.qk_bilinear is not None:
+            if defer_gates_to_fla:
+                q_h = (
+                    torch.matmul(q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt))
+                    .transpose(1, 2)
+                    .to(dtype=q.dtype, memory_format=torch.contiguous_format)
+                    .transpose(1, 2)
+                )
+            else:
+                q_h = torch.matmul(
+                    q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
+                ).to(q.dtype)
+        else:
+            q_h = q.transpose(1, 2)
+        k_h = k.transpose(1, 2)
+        v_h = v.transpose(1, 2)
         decay_h: torch.Tensor | None
         beta_h: torch.Tensor | None
         if defer_gates_to_fla:
@@ -1341,7 +1352,7 @@ class SproutKimiDeltaAttention(nn.Module):
             )
 
         mixed = self.o_norm(out) * torch.sigmoid(g_logits.to(w_dt)).to(out.dtype)
-        return self.o_proj(mixed.reshape(B, T, -1))
+        return self.o_proj(mixed.reshape(B, T, self.value_dim))
 
 
 class SproutDecoderLayer(nn.Module):
@@ -1676,7 +1687,7 @@ class SproutModel(SproutPreTrainedModel):
                     linear_mask = (
                         attention_mask[:, seen:kv_len]
                         if attention_mask.shape[1] >= kv_len
-                        else attention_mask[:, -T:]
+                        else (attention_mask[:, -T:] if T > 0 else attention_mask[:, :0])
                     )
             else:
                 attn_4d = attention_mask
@@ -1941,13 +1952,16 @@ def load_sprout_config(
     spec = SPROUT_VARIANTS[str(model_id)]
     clean = {k: v for k, v in kwargs.items() if k not in ("trust_remote_code", "revision")}
     scale = str(spec.get("scale", "micro"))
-    return SproutConfig.from_scale(
-        scale,
-        qk_silu=bool(spec["qk_silu"]),
-        qk_bilinear=bool(spec["qk_bilinear"]),
-        gdn_qk_bilinear=bool(spec["gdn_qk_bilinear"]),
-        **clean,
-    )
+    cfg_kwargs: dict[str, Any] = {
+        "qk_silu": bool(spec["qk_silu"]),
+        "qk_bilinear": bool(spec["qk_bilinear"]),
+        "gdn_qk_bilinear": bool(spec["gdn_qk_bilinear"]),
+        "linear_mixer": spec.get("linear_mixer", "gdn"),
+        "kda_decay_lower_bound": spec.get("kda_decay_lower_bound", None),
+        "kda_safe_gate": bool(spec.get("kda_safe_gate", False)),
+    }
+    cfg_kwargs.update(clean)
+    return SproutConfig.from_scale(scale, **cfg_kwargs)
 
 
 def convert_state_dict(

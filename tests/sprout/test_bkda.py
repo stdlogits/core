@@ -18,12 +18,15 @@ from sprout.diagnostics import (
 )
 from sprout.kda_ops import (
     _kda_chunk_gram,
+    _kda_gram_hier,
+    _kda_gram_midpoint,
     kda_decay,
     kda_recurrence,
     kda_recurrence_sequential,
     kda_recurrence_wy,
     kda_wy_precompute,
     kda_wy_query,
+    should_use_fla_kda,
 )
 from sprout.models import (
     BKDATransformer,
@@ -91,11 +94,9 @@ def test_kda_wy_matches_sequential_across_dtypes_chunks_and_gva(
     assert torch.allclose(st_wy.float(), st_seq.float(), atol=atol, rtol=atol)
 
 
-def test_kda_wy_last_only_and_tiled_gram_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    import sprout.kda_ops as kda_mod
-
+def test_kda_wy_last_only_and_hier_vs_midpoint_gram_parity() -> None:
     q, k, v, decay, beta = _sample_kda_inputs(
-        B=2, H_k=2, H_v=4, T=45, D_k=6, D_v=10, dtype=torch.float64, seed=7
+        B=2, H_k=2, H_v=4, T=72, D_k=6, D_v=10, dtype=torch.float64, seed=7
     )
     out_full, st_full = kda_recurrence_wy(q, k, v, decay, beta, output_final_state=True)
     out_last, st_last = kda_recurrence_wy(
@@ -112,16 +113,38 @@ def test_kda_wy_last_only_and_tiled_gram_parity(monkeypatch: pytest.MonkeyPatch)
     assert torch.allclose(st_full, st_last, atol=1e-11)
     assert torch.allclose(st_last, st_seq, atol=1e-11)
 
-    # Force tiled _kda_chunk_gram path and confirm exact bitwise-level parity.
-    N, C, D = 4, 16, 8
-    a = torch.randn((N, C, D), dtype=torch.float64)
-    b = torch.randn((N, C, D), dtype=torch.float64)
-    G = (-torch.rand((N, C, D), dtype=torch.float64) * 0.3).cumsum(dim=1)
-    tril = torch.tril(torch.ones((C, C), dtype=torch.float64))
-    ref_gram = _kda_chunk_gram(a, b, G, tril)
-    monkeypatch.setattr(kda_mod, "_KDA_GRAM_MAX_ELEMENTS", 256)
-    tiled_gram = _kda_chunk_gram(a, b, G, tril)
-    assert torch.allclose(tiled_gram, ref_gram, atol=1e-12)
+    # Hierarchical bmm matches midpoint bmm across power-of-2 and non-power-of-2 lengths,
+    # and stays exact/finite under extreme decay spikes (g = -200) where midpoint would overflow.
+    for C in (5, 16, 29, 64):
+        N, D = 3, 8
+        a = torch.randn((N, C, D), dtype=torch.float64)
+        b = torch.randn((N, C, D), dtype=torch.float64)
+        q_t = torch.randn((N, C, D), dtype=torch.float64)
+        G = (-torch.rand((N, C, D), dtype=torch.float64) * 0.2).cumsum(dim=1)
+        ab_m, qb_m = _kda_gram_midpoint(a, b, G, q_t)
+        ab_h, qb_h = _kda_gram_hier(a, b, G, q_t)
+        assert qb_m is not None and qb_h is not None
+        assert torch.allclose(ab_h, ab_m, atol=1e-11)
+        assert torch.allclose(qb_h, qb_m, atol=1e-11)
+        assert torch.allclose(_kda_chunk_gram(a, b, G), ab_h, atol=1e-11)
+
+    # Extreme decay spike (g = -200): hierarchical path triggers automatically and matches sequential fwd+bwd.
+    q_e, k_e, v_e, d_e, b_e = _sample_kda_inputs(
+        B=1, H_k=2, H_v=2, T=70, D_k=6, D_v=5, dtype=torch.float64, seed=13
+    )
+    d_e = d_e.clone()
+    d_e[:, :, 10, 0] = -200.0
+    d_e[:, :, 40, 3] = -200.0
+    d_e_w = d_e.clone().requires_grad_(True)
+    d_e_s = d_e.clone().requires_grad_(True)
+    ow, _ = kda_recurrence_wy(q_e, k_e, v_e, d_e_w, b_e)
+    os_, _ = kda_recurrence_sequential(q_e, k_e, v_e, d_e_s.exp(), b_e)
+    assert torch.allclose(ow, os_, atol=1e-11, rtol=1e-11)
+    ow.square().sum().backward()
+    os_.square().sum().backward()
+    assert d_e_w.grad is not None and d_e_s.grad is not None
+    assert torch.isfinite(d_e_w.grad).all()
+    assert torch.allclose(d_e_w.grad, d_e_s.grad, atol=1e-10, rtol=1e-10)
 
 
 def test_kda_initial_state_chunked_decode_and_inplace_state() -> None:
@@ -187,7 +210,7 @@ def test_kda_initial_state_chunked_decode_and_inplace_state() -> None:
 
 def test_kda_wy_precompute_and_query_equivalence() -> None:
     q, k, v, decay, beta = _sample_kda_inputs(
-        B=2, H_k=2, H_v=4, T=40, D_k=8, D_v=6, dtype=torch.float64, seed=19
+        B=2, H_k=2, H_v=4, T=72, D_k=8, D_v=6, dtype=torch.float64, seed=19
     )
     init = torch.randn((2, 4, 8, 6), dtype=torch.float64) * 0.2
     out_ref, _ = kda_recurrence_wy(q, k, v, decay, beta, initial_state=init)
@@ -197,6 +220,14 @@ def test_kda_wy_precompute_and_query_equivalence() -> None:
 
     assert torch.allclose(out_cached, out_ref, atol=1e-11)
     assert torch.allclose(out_last, out_ref[:, -1:], atol=1e-11)
+
+    cache_last = kda_wy_precompute(k, v, decay, beta, initial_state=init, last_only=True)
+    out_last_direct = kda_wy_query(q, cache_last, last_only=True)
+    assert torch.allclose(out_last_direct, out_ref[:, -1:], atol=1e-11)
+    with pytest.raises(ValueError, match="last_only=True"):
+        kda_wy_query(q, cache_last, last_only=False)
+    with pytest.raises(ValueError, match="length"):
+        kda_wy_query(q[:, :, :10], cache, last_only=False)
 
 
 @pytest.mark.parametrize("H_k,H_v", [(2, 2), (2, 4)])
@@ -708,3 +739,658 @@ def test_bkda_mps_parity() -> None:
     y = mixer(x)
     yc, _ = mixer(x, return_cache=True)
     assert torch.allclose(y.cpu(), yc.cpu(), atol=1e-4, rtol=1e-4)
+
+
+def test_load_sprout_config_forwards_kda_fields_and_dynamo_functorch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sprout.hf as hf_mod
+    from sprout.hf import SproutConfig, SproutForCausalLM, load_sprout_config
+
+    monkeypatch.setitem(
+        hf_mod.SPROUT_VARIANTS,
+        "stdlogits/sprout-test-bkda-pico",
+        {
+            "repo": "stdlogits/sprout-test",
+            "filename": "dummy.pt",
+            "scale": "pico",
+            "qk_silu": True,
+            "qk_bilinear": True,
+            "gdn_qk_bilinear": True,
+            "linear_mixer": "kda",
+            "kda_decay_lower_bound": -5.0,
+            "kda_safe_gate": True,
+        },
+    )
+    cfg = load_sprout_config("stdlogits/sprout-test-bkda-pico")
+    assert cfg.linear_mixer == "kda"
+    assert cfg.kda_decay_lower_bound == -5.0
+    assert cfg.kda_safe_gate is True
+    # Explicit caller kwargs override variant defaults cleanly.
+    cfg_override = load_sprout_config("stdlogits/sprout-test-bkda-pico", linear_mixer="gdn")
+    assert cfg_override.linear_mixer == "gdn"
+
+    # BF16 SproutForCausalLM(linear_mixer="kda") traces with 0 Dynamo graph breaks and supports torch.func.grad.
+    torch.manual_seed(296)
+    hf_cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        linear_mixer="kda",
+        routing_block_size=2,
+        dtype="bfloat16",
+    )
+    lm = SproutForCausalLM(hf_cfg)
+    torch.nn.Module.to(lm, dtype=torch.bfloat16)
+    lm.eval()
+    ids = torch.randint(0, hf_cfg.vocab_size, (2, 6))
+    exp_lm = torch._dynamo.explain(lm)(input_ids=ids)
+    assert exp_lm.graph_break_count == 0, f"BF16 KDA graph breaks: {exp_lm.break_reasons}"
+
+    params: dict[str, torch.Tensor] = dict(lm.named_parameters())
+    grads = torch.func.grad(
+        lambda p: cast(torch.Tensor, torch.func.functional_call(lm, p, (ids,), {"labels": ids}).loss)
+    )(params)
+    assert all(torch.isfinite(g).all() for g in grads.values())
+
+
+def test_bkda_audit_round1_edge_cases_and_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sprout.kda_ops as kda_mod
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    # 1. should_use_fla_kda enforces seq_len >= 1 and head_dim <= 256.
+    monkeypatch.setattr(kda_mod, "fla_kda_available", lambda: True)
+    cuda_dev = torch.device("cuda")
+    assert should_use_fla_kda(cuda_dev, 32, 128) is True
+    assert should_use_fla_kda(cuda_dev, 0, 128) is False
+    assert should_use_fla_kda(cuda_dev, 32, 512) is False
+
+    # 2. fla_kda_recurrence casts BF16 initial_state to FP32, gates safe_gate to [-5, 0),
+    # and respects explicit decay/beta precedence over raw logits.
+    seen: list[dict[str, Any]] = []
+
+    def fake_chunk(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float = 1.0,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_qk_l2norm_in_kernel: bool = False,
+        use_beta_sigmoid_in_kernel: bool = False,
+        allow_neg_eigval: bool = False,
+        use_gate_in_kernel: bool = False,
+        A_log: torch.Tensor | None = None,
+        dt_bias: torch.Tensor | None = None,
+        safe_gate: bool = False,
+        lower_bound: float | None = None,
+        state_v_first: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        seen.append(
+            {
+                "init_dtype": None if initial_state is None else initial_state.dtype,
+                "safe_gate": safe_gate,
+                "use_gate_in_kernel": use_gate_in_kernel,
+                "use_beta_sigmoid_in_kernel": use_beta_sigmoid_in_kernel,
+                "g_max": float(g.abs().max().item()),
+                "beta_max": float(beta.abs().max().item()),
+            }
+        )
+        return v, initial_state
+
+    monkeypatch.setattr(kda_mod, "_fla_chunk_kda", fake_chunk)
+    monkeypatch.setattr(kda_mod, "_fla_rec_kda", None)
+    B, T, H, D = 1, 16, 2, 8
+    q = torch.randn((B, T, H, D), dtype=torch.bfloat16)
+    k = torch.randn((B, T, H, D), dtype=torch.bfloat16)
+    v = torch.randn((B, T, H, D), dtype=torch.bfloat16)
+    kda_mod.fla_kda_recurrence(
+        q=q,
+        k=k,
+        v=v,
+        scale=D**-0.5,
+        beta=torch.zeros((B, T, H), dtype=torch.float32),
+        b_logits=torch.full((B, T, H), 5.0, dtype=torch.bfloat16),
+        decay=torch.zeros((B, T, H, D), dtype=torch.float32),
+        raw_decay=torch.full((B, T, H, D), 5.0, dtype=torch.bfloat16),
+        A_log=torch.zeros(H),
+        dt_bias=torch.zeros(H * D),
+        lower_bound=-8.0,
+        safe_gate=True,
+        initial_state=torch.zeros((B, H, D, D), dtype=torch.bfloat16),
+        output_final_state=True,
+    )
+    assert seen[-1]["init_dtype"] == torch.float32
+    assert seen[-1]["safe_gate"] is False
+    assert seen[-1]["use_gate_in_kernel"] is False
+    assert seen[-1]["use_beta_sigmoid_in_kernel"] is False
+    assert seen[-1]["g_max"] == 0.0 and seen[-1]["beta_max"] == 0.0
+
+    # 3. NaN / -inf / out-of-range lower_bound and invalid OrganismConfig combinations raise ValueError.
+    for bad in (float("nan"), float("-inf"), 0.0, 1.0):
+        with pytest.raises(ValueError):
+            kda_decay(torch.zeros((1, 2, 2, 4)), torch.zeros(2), torch.zeros(8), lower_bound=bad)
+        with pytest.raises(ValueError):
+            BKDAMixer(8, 2, decay_lower_bound=bad)
+        with pytest.raises(ValueError):
+            OrganismConfig(arch="bkda", d_model=8, n_heads=2, kda_decay_lower_bound=bad)
+        with pytest.raises(ValueError):
+            SproutConfig(linear_mixer="kda", kda_decay_lower_bound=bad)
+
+    with pytest.raises(ValueError, match="safe_gate"):
+        BKDAMixer(8, 2, decay_lower_bound=-6.0, safe_gate=True)
+    with pytest.raises(ValueError, match="safe_gate"):
+        SproutConfig(linear_mixer="kda", kda_decay_lower_bound=-6.0, kda_safe_gate=True)
+    with pytest.raises(ValueError, match="incompatible"):
+        OrganismConfig(arch="bgdn", linear_mixer="bkda", d_model=8, n_heads=2)
+    cfg_norm = OrganismConfig(arch="bkda", d_model=8, n_heads=2, kda_safe_gate=True)
+    assert cfg_norm.kda_safe_gate is False
+
+    # 4. Empty sequence (T=0) and empty batch (B=0) return cleanly without crashing.
+    q0 = torch.empty((2, 2, 0, 4))
+    k0 = torch.empty((2, 2, 0, 4))
+    v0 = torch.empty((2, 4, 0, 6))
+    g0 = torch.empty((2, 4, 0, 4))
+    b0 = torch.empty((2, 4, 0))
+    init0 = torch.randn((2, 4, 4, 6))
+    for fn in (
+        lambda: kda_recurrence_sequential(q0, k0, v0, g0.exp(), b0, initial_state=init0, output_final_state=True),
+        lambda: kda_recurrence_wy(q0, k0, v0, g0, b0, initial_state=init0, output_final_state=True),
+        lambda: kda_recurrence(q0, k0, v0, None, b0, decay_h=g0, initial_state=init0, output_final_state=True, allow_fla=False),
+    ):
+        o_empty, st_empty = fn()
+        assert o_empty.shape == (2, 0, 4, 6)
+        assert st_empty is not None and torch.allclose(st_empty, init0)
+
+    c0 = kda_wy_precompute(k0, v0, g0, b0)
+    assert kda_wy_query(q0, c0).shape == (2, 0, 4, 6)
+
+    mixer = BKDAMixer(16, 2)
+    assert mixer(torch.empty((2, 0, 16))).shape == (2, 0, 16)
+    assert mixer(torch.empty((2, 0, 16)), last_only=True).shape == (2, 0, 16)
+    assert mixer(torch.empty((0, 4, 16))).shape == (0, 4, 16)
+
+    hf_cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_mixer="kda",
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(hf_cfg).eval()
+    assert cast(torch.Tensor, lm(torch.empty((0, 4), dtype=torch.long)).logits).shape == (0, 4, 32)
+    assert cast(torch.Tensor, lm(torch.empty((2, 0), dtype=torch.long)).logits).shape == (2, 0, 32)
+
+    # 5. UnrolledBKDA preserves custom scale into bkda_slot_to_ov_energy.
+    qu, ku, vu, du, bu = _sample_kda_inputs(B=1, H_k=2, H_v=2, T=12, D_k=4, D_v=4, seed=3)
+    un_custom = unroll_bkda(qu, ku, vu, du, bu, scale=1.0)
+    e_default = bkda_slot_to_ov_energy(un_custom, include_gate_and_norm=False)
+    e_explicit = bkda_slot_to_ov_energy(un_custom, include_gate_and_norm=False, scale=1.0)
+    assert torch.allclose(e_default, e_explicit, atol=1e-12)
+
+
+def test_bkda_audit_round2_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sprout.kda_ops as kda_mod
+    from sprout.hf import SproutConfig, SproutKimiDeltaAttention
+
+    # 1. B == 0 never dispatches into CUDA FLA kernels (kda_recurrence and kda_decay).
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("FLA kernel must not be called on empty tensors")
+
+    monkeypatch.setattr(kda_mod, "should_use_fla_kda", lambda _dev, _t, _d: True)
+    monkeypatch.setattr(kda_mod, "_fla_chunk_kda", _boom)
+    monkeypatch.setattr(kda_mod, "_fla_rec_kda", _boom)
+    monkeypatch.setattr(kda_mod, "_fla_fused_kda_gate", _boom)
+    out_b0, st_b0 = kda_recurrence(
+        torch.empty((0, 2, 32, 8)),
+        torch.empty((0, 2, 32, 8)),
+        torch.empty((0, 2, 32, 8)),
+        None,
+        torch.empty((0, 2, 32)),
+        decay_h=torch.empty((0, 2, 32, 8)),
+        output_final_state=True,
+        allow_fla=True,
+    )
+    assert out_b0.shape == (0, 32, 2, 8)
+    assert st_b0 is not None and st_b0.shape == (0, 2, 8, 8)
+
+    # 2. T == 0 with non-empty 2D attention_mask on SproutKimiDeltaAttention (no -0 slice bug).
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_mixer="kda",
+        routing_block_size=2,
+        dtype="float32",
+    )
+    kda_layer = SproutKimiDeltaAttention(cfg, layer_idx=0).eval()
+    out_t0 = kda_layer(torch.empty((2, 0, 16)), attention_mask=torch.ones((2, 5), dtype=torch.long))
+    assert out_t0.shape == (2, 0, 16)
+
+    # 3. BKDAMixer with conv hook attached handles T == 0 cleanly.
+    mixer = BKDAMixer(16, n_heads=2, conv_size=4)
+    handle = mixer.q_conv.register_forward_hook(lambda _m, _i, _o: None)
+    try:
+        assert mixer(torch.empty((2, 0, 16))).shape == (2, 0, 16)
+    finally:
+        handle.remove()
+
+    # 4. Non-contiguous A_log / dt_bias work in kda_decay without view errors.
+    raw_f = torch.randn((2, 5, 4, 6))
+    a_nc = torch.randn((4, 2))[::2, :]
+    dt_nc = torch.randn((4, 12))[:, ::2]
+    assert not a_nc.is_contiguous() and not dt_nc.is_contiguous()
+    g_nc = kda_decay(raw_f, a_nc, dt_nc)
+    g_ref = kda_decay(raw_f, a_nc.contiguous(), dt_nc.contiguous())
+    assert torch.allclose(g_nc, g_ref, atol=1e-6)
+
+    # 5. Adaptive midpoint tree matches sequential across realistic high-span decays (~100).
+    q, k, v, d, b = _sample_kda_inputs(B=1, H_k=2, H_v=2, T=130, D_k=8, D_v=6, seed=73)
+    d = d * 4.0  # chunk span ~ 64..130 triggers adaptive s=32 midpoint leaf + 1 merge level
+    d_w = d.clone().requires_grad_(True)
+    d_s = d.clone().requires_grad_(True)
+    ow, stw = kda_recurrence_wy(q, k, v, d_w, b, output_final_state=True)
+    os_, sts = kda_recurrence_sequential(q, k, v, d_s.exp(), b, output_final_state=True)
+    assert stw is not None and sts is not None
+    assert torch.allclose(ow, os_, atol=1e-10, rtol=1e-10)
+    assert torch.allclose(stw, sts, atol=1e-10, rtol=1e-10)
+    (ow.square().sum() + stw.square().sum()).backward()
+    (os_.square().sum() + sts.square().sum()).backward()
+    assert d_w.grad is not None and d_s.grad is not None
+    assert torch.allclose(d_w.grad, d_s.grad, atol=1e-9, rtol=1e-9)
+
+
+def test_bkda_audit_round3_edge_cases() -> None:
+    from sprout.gdn_ops import causal_depthwise_conv, causal_depthwise_conv_stateful
+
+    # 1. T == 0 in causal_depthwise_conv and causal_depthwise_conv_stateful preserves conv_state.
+    for K in (1, 4):
+        w = torch.randn((8, K))
+        prev = torch.randn((2, 8, K))
+        x0 = torch.empty((2, 0, 8))
+        assert causal_depthwise_conv(x0, w).shape == (2, 0, 8)
+        y0, st0 = causal_depthwise_conv_stateful(x0, w, conv_state=prev, update_state=True)
+        assert y0.shape == (2, 0, 8)
+        assert st0 is not None and torch.equal(st0, prev)
+
+        if torch.backends.mps.is_available():
+            dev = torch.device("mps")
+            with torch.no_grad():
+                assert causal_depthwise_conv(x0.to(dev), w.to(dev)).shape == (2, 0, 8)
+                ym, stm = causal_depthwise_conv_stateful(
+                    x0.to(dev), w.to(dev), conv_state=prev.to(dev), update_state=True
+                )
+                assert ym.shape == (2, 0, 8)
+                assert stm is not None and torch.equal(stm.cpu(), prev)
+
+    # 2. torch.compile(fullgraph=True) with initial_state produces 0 graph breaks.
+    q, k, v, d, b = _sample_kda_inputs(B=1, H_k=2, H_v=2, T=70, D_k=8, D_v=6, dtype=torch.float32, seed=81)
+    s0 = torch.randn((1, 2, 8, 6), dtype=torch.float32)
+    exp_wy = torch._dynamo.explain(kda_recurrence_wy)(q, k, v, d, b, initial_state=s0, output_final_state=True)
+    assert exp_wy.graph_break_count == 0, f"kda_recurrence_wy graph breaks: {exp_wy.break_reasons}"
+    exp_seq = torch._dynamo.explain(kda_recurrence_sequential)(
+        q[:, :, :1], k[:, :, :1], v[:, :, :1], d[:, :, :1].exp(), b[:, :, :1], initial_state=s0
+    )
+    assert exp_seq.graph_break_count == 0, f"kda_recurrence_sequential graph breaks: {exp_seq.break_reasons}"
+
+    # 3. kda_wy_precompute inside inference_mode -> kda_wy_query with requires_grad backward.
+    with torch.inference_mode():
+        cache_inf = kda_wy_precompute(k, v, d, b, initial_state=s0)
+        cache_inf_last = kda_wy_precompute(k, v, d, b, initial_state=s0, last_only=True)
+    q_req = q.clone().requires_grad_(True)
+    kda_wy_query(q_req, cache_inf).sum().backward()
+    assert q_req.grad is not None and torch.isfinite(q_req.grad).all()
+    q_req2 = q.clone().requires_grad_(True)
+    kda_wy_query(q_req2, cache_inf_last, last_only=True).sum().backward()
+    assert q_req2.grad is not None and torch.isfinite(q_req2.grad).all()
+
+    # 4. kda_wy_query validates cache.last_only and length even when B == 0.
+    c_b0_last = kda_wy_precompute(
+        torch.empty((0, 2, 10, 4)),
+        torch.empty((0, 2, 10, 4)),
+        torch.empty((0, 2, 10, 4)),
+        torch.empty((0, 2, 10)),
+        last_only=True,
+    )
+    with pytest.raises(ValueError, match="last_only=True"):
+        kda_wy_query(torch.empty((0, 2, 5, 4)), c_b0_last, last_only=False)
+
+    # 5. Recomputed Gram backward matches exact sequential FP64 gradients on large numel (>= 32768).
+    ql, kl, vl, dl, bl = _sample_kda_inputs(B=1, H_k=4, H_v=4, T=130, D_k=64, D_v=8, dtype=torch.float32, seed=82)
+    dl = dl * 2.0  # trigger fused hierarchical merge
+    ql_w, kl_w, vl_w, dl_w = (t.clone().requires_grad_(True) for t in (ql, kl, vl, dl))
+    ql_s, kl_s, vl_s, dl_s = (t.clone().requires_grad_(True) for t in (ql, kl, vl, dl))
+    ow, _ = kda_recurrence_wy(ql_w, kl_w, vl_w, dl_w, bl)
+    os_, _ = kda_recurrence_sequential(ql_s, kl_s, vl_s, dl_s.exp(), bl)
+    assert torch.allclose(ow, os_, atol=1e-4, rtol=1e-4)
+    ow.square().sum().backward()
+    os_.square().sum().backward()
+    for tw, ts in zip((ql_w, kl_w, vl_w, dl_w), (ql_s, kl_s, vl_s, dl_s)):
+        assert tw.grad is not None and ts.grad is not None
+        assert torch.allclose(tw.grad, ts.grad, atol=2e-3, rtol=2e-3)
+
+
+def test_bkda_audit_round4_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sprout.kda_ops as kda_ops
+
+    # 1. Non-monotonic G (dipping -45 then rebounding) must stay finite & exact in FP32 bwd.
+    torch.manual_seed(91)
+    B, H, T, D = 1, 1, 8, 4
+    q = torch.randn(B, H, T, D)
+    q = q / q.norm(dim=-1, keepdim=True) * 0.5
+    k = torch.randn(B, H, T, D)
+    k = k / k.norm(dim=-1, keepdim=True) * 0.1
+    v = torch.randn(B, H, T, D)
+    b = torch.full((B, H, T), 0.5)
+    for rebound, use_sq in ((45.0, False), (20.0, True)):
+        g = torch.zeros(B, H, T, D)
+        g[0, 0, 2, 0] = -45.0
+        g[0, 0, 5, 0] = rebound
+        gw = g.clone().requires_grad_(True)
+        gs = g.clone().requires_grad_(True)
+        ow, _ = kda_recurrence_wy(q, k, v, gw, b)
+        os_, _ = kda_recurrence_sequential(q, k, v, gs.exp(), b)
+        assert torch.allclose(ow, os_, atol=1e-5, rtol=1e-5)
+        (ow.square().sum() if use_sq else ow.sum()).backward()
+        (os_.square().sum() if use_sq else os_.sum()).backward()
+        assert gw.grad is not None and gs.grad is not None
+        assert torch.isfinite(gw.grad).all()
+        scale_g = float(gs.grad.abs().max().item())
+        assert float((gw.grad - gs.grad).abs().max().item()) <= 1e-5 * max(1.0, scale_g)
+
+    # Also verify kda_wy_precompute/query and bkda_slot_to_ov_energy on non-monotonic G.
+    cache_nm = kda_wy_precompute(k, v, g, b)
+    oq_nm = kda_wy_query(q, cache_nm)
+    assert torch.allclose(oq_nm, os_, atol=1e-5, rtol=1e-5)
+    un_nm = unroll_bkda(q, k, v, g, b)
+    en_nm = bkda_slot_to_ov_energy(un_nm)
+    assert torch.isfinite(en_nm).all()
+
+    # 2. chunk_size < 1 raises ValueError in kda_wy_precompute and kda_recurrence_wy.
+    for bad_cs in (0, -4):
+        with pytest.raises(ValueError, match="chunk_size"):
+            kda_wy_precompute(k, v, g, b, chunk_size=bad_cs)
+        with pytest.raises(ValueError, match="chunk_size"):
+            kda_recurrence_wy(q, k, v, g, b, chunk_size=bad_cs)
+
+    # 3. kda_wy_query rejects T_q == 0 with last_only=True when cache.T > 0 even if B == 0.
+    c_b0 = kda_wy_precompute(
+        torch.empty((0, 2, 10, 4)),
+        torch.empty((0, 2, 10, 4)),
+        torch.empty((0, 2, 10, 4)),
+        torch.empty((0, 2, 10)),
+    )
+    with pytest.raises(ValueError, match="at least 1 token"):
+        kda_wy_query(torch.empty((0, 2, 0, 4)), c_b0, last_only=True)
+
+    # 4. Direct fla_kda_recurrence short-circuits B == 0 / T == 0 without calling Triton kernels.
+    called = False
+
+    def _boom(**kwargs: object) -> tuple[torch.Tensor, torch.Tensor | None]:
+        nonlocal called
+        called = True
+        raise AssertionError("FLA kernel should not be invoked on empty tensors")
+
+    monkeypatch.setattr(kda_ops, "_fla_chunk_kda", _boom)
+    monkeypatch.setattr(kda_ops, "_fla_rec_kda", _boom)
+    for b_sz, t_sz in ((0, 4), (2, 0)):
+        out_e, st_e = kda_ops.fla_kda_recurrence(
+            q=torch.empty((b_sz, t_sz, 2, 4)),
+            k=torch.empty((b_sz, t_sz, 2, 4)),
+            v=torch.empty((b_sz, t_sz, 2, 6)),
+            scale=0.5,
+            decay=torch.empty((b_sz, t_sz, 2, 4)),
+            beta=torch.empty((b_sz, t_sz, 2)),
+            output_final_state=True,
+        )
+        assert not called
+        assert out_e.shape == (b_sz, t_sz, 2, 6)
+        assert st_e is not None and st_e.shape == (b_sz, 2, 4, 6) and st_e.dtype == torch.float32
+
+    # 5. Adaptive leaf selection with lower_bound=-5.0 selects full leaf=64 on mild decays.
+    gc_mild = -0.2 * torch.rand((4, 64, 16))
+    G_mild = gc_mild.cumsum(dim=1)
+    (leaf_mild,), (mono_mild,) = kda_ops._pick_adaptive_leaves(
+        (G_mild,), gc_list=(gc_mild,), lower_bound=-5.0
+    )
+    assert leaf_mild == 64 and mono_mild
+
+    # 6. Deep-tree recomputed Gram backward (eff_leaf <= C // 4, numel >= 32768) matches sequential.
+    qd, kd, vd, dd, bd = _sample_kda_inputs(B=1, H_k=4, H_v=4, T=128, D_k=64, D_v=8, dtype=torch.float32, seed=92)
+    dd = -torch.full_like(dd, 5.0)  # span = 315 -> leaf = 8 <= 64 // 4 = 16 -> checkpointed bwd
+    qd_w, kd_w, vd_w, dd_w = (t.clone().requires_grad_(True) for t in (qd, kd, vd, dd))
+    qd_s, kd_s, vd_s, dd_s = (t.clone().requires_grad_(True) for t in (qd, kd, vd, dd))
+    ow_d, _ = kda_recurrence_wy(qd_w, kd_w, vd_w, dd_w, bd)
+    os_d, _ = kda_recurrence_sequential(qd_s, kd_s, vd_s, dd_s.exp(), bd)
+    assert torch.allclose(ow_d, os_d, atol=1e-4, rtol=1e-4)
+    ow_d.square().sum().backward()
+    os_d.square().sum().backward()
+    for tw, ts in zip((qd_w, kd_w, vd_w, dd_w), (qd_s, kd_s, vd_s, dd_s)):
+        assert tw.grad is not None and ts.grad is not None
+        assert torch.allclose(tw.grad, ts.grad, atol=2e-3, rtol=2e-3)
+
+    # 7. BKDATransformer(readout="last") MPS autograd parity (fast_last -> full recurrence slice).
+    if torch.backends.mps.is_available():
+        cfg = OrganismConfig(
+            arch="bkda",
+            vocab_size=32,
+            d_model=64,
+            n_layers=2,
+            n_heads=4,
+            readout="last",
+        )
+        torch.manual_seed(93)
+        m_cpu = BKDATransformer(cfg)
+        m_mps = BKDATransformer(cfg).to("mps")
+        m_mps.load_state_dict(m_cpu.state_dict())
+        idx = torch.randint(0, 32, (2, 70))
+        y_cpu = m_cpu(idx)
+        y_mps = m_mps(idx.to("mps"))
+        assert torch.allclose(y_mps.cpu(), y_cpu, atol=1e-4, rtol=1e-4)
+        y_cpu.square().sum().backward()
+        y_mps.square().sum().backward()
+        for (n, p_c), (_, p_m) in zip(m_cpu.named_parameters(), m_mps.named_parameters()):
+            assert p_c.grad is not None and p_m.grad is not None, f"missing grad for {n}"
+            assert torch.allclose(p_m.grad.cpu(), p_c.grad, atol=2e-3, rtol=2e-3), f"grad mismatch {n}"
+
+
+def test_bkda_audit_round5_amp_and_mps_unified() -> None:
+    import sprout.kda_ops as kda_ops
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    # 1. FP16 & BF16 autocast must not downcast FP32 recurrence matmuls (no FP16 NaNs, no BF16 drift).
+    torch.manual_seed(101)
+    m = BKDAMixer(32, n_heads=4, head_dim=8, decay_lower_bound=-5.0, safe_gate=True)
+    x = torch.randn(2, 64, 32)
+    with torch.no_grad():
+        y_ref = m(x)
+    for dt in (torch.float16, torch.bfloat16):
+        x_req = x.clone().requires_grad_(True)
+        m.zero_grad()
+        with torch.autocast("cpu", dtype=dt):
+            y_amp = m(x_req)
+        assert torch.isfinite(y_amp).all(), f"Non-finite output under CPU {dt} autocast"
+        assert torch.allclose(y_amp.float(), y_ref, atol=5e-2, rtol=5e-2)
+        y_amp.float().square().sum().backward()
+        assert x_req.grad is not None and torch.isfinite(x_req.grad).all()
+
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        head_dim=8,
+        linear_num_key_heads=4,
+        linear_key_head_dim=8,
+        linear_mixer="kda",
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    ids = torch.randint(0, 32, (2, 64))
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.float16):
+        logits = lm(ids).logits
+    assert torch.isfinite(logits).all()
+
+    # Exact FP32 precision preserved inside kda_recurrence_wy, precompute/query, and unroll_bkda.
+    q, k, v, d, b = _sample_kda_inputs(B=1, H_k=2, H_v=2, T=64, D_k=8, D_v=6, dtype=torch.float32, seed=102)
+    d = d * 4.0  # span ~ 40 > 22.18 (would overflow FP16 if bmm were downcast)
+    o_ref, st_ref = kda_recurrence_wy(q, k, v, d, b, output_final_state=True)
+    assert st_ref is not None
+    with torch.autocast("cpu", dtype=torch.float16):
+        o_fp16, st_fp16 = kda_recurrence_wy(q, k, v, d, b, output_final_state=True)
+        cache_fp16 = kda_wy_precompute(k, v, d, b)
+        oq_fp16 = kda_wy_query(q, cache_fp16)
+        un_fp16 = unroll_bkda(q, k, v, d, b)
+        en_fp16 = bkda_slot_to_ov_energy(un_fp16)
+    assert st_fp16 is not None
+    assert torch.allclose(o_fp16, o_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(st_fp16, st_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(oq_fp16, o_ref, atol=1e-6, rtol=1e-6)
+    assert torch.isfinite(un_fp16.A).all() and torch.isfinite(en_fp16).all()
+
+    # 2. _MidpointGramFn 2nd-order gradients (create_graph=True) match sequential FP64.
+    q64, k64, v64, d64, b64 = _sample_kda_inputs(
+        B=1, H_k=2, H_v=2, T=16, D_k=4, D_v=4, dtype=torch.float64, seed=103
+    )
+    qw, kw, vw, dw = (t.clone().requires_grad_(True) for t in (q64, k64, v64, d64))
+    qs, ks, vs, ds = (t.clone().requires_grad_(True) for t in (q64, k64, v64, d64))
+    ow, _ = kda_recurrence_wy(qw, kw, vw, dw, b64)
+    os_, _ = kda_recurrence_sequential(qs, ks, vs, ds.exp(), b64)
+    g1w = torch.autograd.grad(ow.square().sum(), (qw, kw, vw, dw), create_graph=True)
+    g1s = torch.autograd.grad(os_.square().sum(), (qs, ks, vs, ds), create_graph=True)
+    g2w = torch.autograd.grad(
+        torch.stack([g.square().sum() for g in g1w]).sum(), (qw, kw, vw, dw)
+    )
+    g2s = torch.autograd.grad(
+        torch.stack([g.square().sum() for g in g1s]).sum(), (qs, ks, vs, ds)
+    )
+    for gw2, gs2 in zip(g2w, g2s):
+        assert torch.allclose(gw2, gs2, atol=1e-6, rtol=1e-6)
+
+    # 3. MPS unified hierarchical Gram parity across all leaves (2, 4, 8, 16, 32, 64) + AMP on MPS.
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        torch.manual_seed(104)
+        a_cpu = torch.randn(4, 64, 16)
+        b_cpu = torch.randn(4, 64, 16)
+        q_cpu = torch.randn(4, 64, 16)
+        g_cpu = -0.05 * torch.rand(4, 64, 16)
+        G_cpu = g_cpu.cumsum(dim=1)
+        ab_ref, qb_ref = kda_ops._kda_gram_midpoint(a_cpu, b_cpu, G_cpu, q_cpu, monotonic=True)
+        assert qb_ref is not None
+        for leaf in (2, 4, 8, 16, 32, 64):
+            am = a_cpu.to(dev).requires_grad_(True)
+            bm = b_cpu.to(dev).requires_grad_(True)
+            qm = q_cpu.to(dev).requires_grad_(True)
+            Gm = G_cpu.to(dev).requires_grad_(True)
+            ab_m, qb_m = kda_ops._kda_gram_hier_pow2(am, bm, Gm, qm, leaf=leaf, monotonic=True)
+            assert qb_m is not None
+            assert torch.allclose(ab_m.cpu(), ab_ref, atol=1e-4, rtol=1e-4), f"leaf={leaf} ab mismatch"
+            assert torch.allclose(qb_m.cpu(), qb_ref, atol=1e-4, rtol=1e-4), f"leaf={leaf} qb mismatch"
+            (ab_m.square().sum() + qb_m.square().sum()).backward()
+            for t in (am, bm, qm, Gm):
+                assert t.grad is not None and torch.isfinite(t.grad).all()
+            # Also verify q=None path on MPS unified Gram.
+            ab_only, qb_only = kda_ops._kda_gram_hier_pow2(
+                a_cpu.to(dev), b_cpu.to(dev), G_cpu.to(dev), None, leaf=leaf, monotonic=True
+            )
+            assert qb_only is None
+            assert torch.allclose(ab_only.cpu(), ab_ref, atol=1e-4, rtol=1e-4)
+
+        # MPS FP16 autocast stays finite & exact.
+        with torch.autocast("mps", dtype=torch.float16):
+            o_mps, _ = kda_recurrence_wy(q.to(dev), k.to(dev), v.to(dev), d.to(dev), b.to(dev))
+        assert torch.isfinite(o_mps).all()
+        assert torch.allclose(o_mps.cpu(), o_ref, atol=1e-4, rtol=1e-4)
+
+        # MPS static short-circuit at lower_bound=-2.0 picks leaf=32 without host sync.
+        (leaf_lb2,), (mono_lb2,) = kda_ops._pick_adaptive_leaves(
+            (G_cpu.to(dev),), gc_list=(g_cpu.to(dev),), lower_bound=-2.0
+        )
+        assert leaf_lb2 == 32 and mono_lb2
+
+
+def test_bkda_audit_round6_compile_and_mps_inference_cache() -> None:
+    import sprout.kda_ops as kda_ops
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    # 1. torch.compile(fullgraph=True) training with lower_bound (duplicate k,k -> b=None alias).
+    m_lb = BKDAMixer(16, n_heads=2, decay_lower_bound=-5.0, safe_gate=True)
+    x_tr = torch.randn(2, 8, 16, requires_grad=True)
+    exp_m = torch._dynamo.explain(m_lb)(x_tr)
+    assert exp_m.graph_break_count == 0, f"BKDAMixer(lb=-5) graph breaks: {exp_m.break_reasons}"
+    mc = torch.compile(m_lb, fullgraph=True)
+    y_c = mc(x_tr)
+    y_c.square().sum().backward()
+    assert x_tr.grad is not None and torch.isfinite(x_tr.grad).all()
+
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        head_dim=8,
+        linear_num_key_heads=4,
+        linear_key_head_dim=8,
+        linear_mixer="kda",
+        kda_decay_lower_bound=-5.0,
+        kda_safe_gate=True,
+        routing_block_size=2,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).train()
+    ids = torch.randint(0, 32, (2, 8))
+    exp_lm = torch._dynamo.explain(lambda idx: lm(idx).logits)(ids)
+    assert exp_lm.graph_break_count == 0, f"SproutForCausalLM(kda,lb=-5) breaks: {exp_lm.break_reasons}"
+
+    # 2. MPS cache helpers populated inside torch.inference_mode() must not poison later training.
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        kda_ops._KDA_MPS_BLK_MASK_CACHE.clear()
+        kda_ops._KDA_MPS_LEAF2_IDX_CACHE.clear()
+        kda_ops._KDA_MPS_MERGE_IDX_CACHE.clear()
+        q = torch.randn(2, 2, 64, 8, device=dev)
+        k = torch.randn(2, 2, 64, 8, device=dev)
+        v = torch.randn(2, 2, 64, 8, device=dev)
+        b = torch.full((2, 2, 64), 0.5, device=dev)
+        for decay_val in (-5.0, -100.0):
+            g = torch.full((2, 2, 64, 8), decay_val, device=dev)
+            with torch.inference_mode():
+                kda_recurrence_wy(q, k, v, g, b)
+            q_tr = q.clone().requires_grad_(True)
+            out_tr, _ = kda_recurrence_wy(q_tr, k, v, g, b)
+            out_tr.square().sum().backward()
+            assert q_tr.grad is not None and torch.isfinite(q_tr.grad).all()
+
+        # Also verify fullgraph=True training on MPS with lower_bound=-5.0 at T=64 (eff_leaf=8).
+        m_mps = BKDAMixer(16, n_heads=2, decay_lower_bound=-5.0, safe_gate=True).to(dev)
+        x_mps = torch.randn(2, 64, 16, device=dev, requires_grad=True)
+        exp_mps = torch._dynamo.explain(m_mps)(x_mps)
+        assert exp_mps.graph_break_count == 0, f"MPS BKDAMixer(lb=-5) breaks: {exp_mps.break_reasons}"
+        mc_mps = torch.compile(m_mps, fullgraph=True)
+        mc_mps(x_mps).square().sum().backward()
+        assert x_mps.grad is not None and torch.isfinite(x_mps.grad).all()

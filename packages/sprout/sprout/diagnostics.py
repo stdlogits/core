@@ -22,8 +22,8 @@ from typing import Any, Literal
 import torch
 
 from ._device import f64_device, solve_triangular_lower_unit, work_dtype
-from .gdn_ops import gdn_tril_mask
-from .kda_ops import _kda_chunk_gram
+from .gdn_ops import causal_mask
+from .kda_ops import _KDA_SAFE_SPAN, _disable_autocast, _kda_chunk_gram_pair
 
 
 def random_orthogonal(
@@ -818,6 +818,7 @@ class UnrolledBKDA:
     gc: torch.Tensor                 # [B, H_v, T, D_k] cumulative per-channel log decay
     o_raw: torch.Tensor              # [B, T, H_v, D_v] pre-RMSNorm recurrence output
     inv_rms_o: torch.Tensor          # [B, T, H_v, 1] output RMSNorm inverse scale
+    scale: float = 1.0               # query scale factor used during unrolling
     g_pre: torch.Tensor | None = None        # optional [B, T, H_v, D_v] pre-sigmoid gate logits
     output_norm: torch.Tensor | None = None  # optional [D_v] output RMSNorm gain
 
@@ -861,55 +862,58 @@ def unroll_bkda(
     D_v = v_act.shape[-1]
     sc = (D_k**-0.5) if scale is None else float(scale)
 
-    qr = q_routed.to(device=dev, dtype=w_dt)
-    kh = k.to(device=dev, dtype=w_dt)
-    vh = v_act.to(device=dev, dtype=w_dt)
-    g = decay.to(device=dev, dtype=w_dt)
-    bt = beta.to(device=dev, dtype=w_dt)
+    with _disable_autocast(dev):
+        qr = q_routed.to(device=dev, dtype=w_dt)
+        kh = k.to(device=dev, dtype=w_dt)
+        vh = v_act.to(device=dev, dtype=w_dt)
+        g = decay.to(device=dev, dtype=w_dt)
+        bt = beta.to(device=dev, dtype=w_dt)
 
-    alpha = g.exp()
-    gc = g.cumsum(dim=2)  # [B, H_v, T, D_k]
+        alpha = g.exp()
+        gc = g.cumsum(dim=2)  # [B, H_v, T, D_k]
 
-    BH = B * H_v
-    qr_v = (qr * sc) if rep == 1 else (qr * sc).repeat_interleave(rep, dim=1)
-    kh_v = kh if rep == 1 else kh.repeat_interleave(rep, dim=1)
-    tril = gdn_tril_mask(T, dev, w_dt)
+        BH = B * H_v
+        qr_v = (qr * sc) if rep == 1 else (qr * sc).repeat_interleave(rep, dim=1)
+        kh_v = kh if rep == 1 else kh.repeat_interleave(rep, dim=1)
 
-    kk_dec = _kda_chunk_gram(
-        kh_v.reshape(BH, T, D_k), kh_v.reshape(BH, T, D_k), gc.reshape(BH, T, D_k), tril
-    ).view(B, H_v, T, T)
-    W_mat = _kda_chunk_gram(
-        qr_v.reshape(BH, T, D_k), kh_v.reshape(BH, T, D_k), gc.reshape(BH, T, D_k), tril
-    ).view(B, H_v, T, T)
-
-    idx = torch.arange(T, device=dev)
-    strict = (idx[:, None] > idx[None, :]).to(w_dt)
-    eye = torch.eye(T, dtype=w_dt, device=dev)
-    L_mat = eye + bt[..., None] * (kk_dec * strict)
-
-    if dev.type == "mps":
-        L_inv = solve_triangular_lower_unit(L_mat, eye.expand_as(L_mat))
-        M_mat = L_inv * bt[..., None, :]
-        A_kda = torch.matmul(W_mat, M_mat)
-        u_pseudo = torch.matmul(M_mat, vh)
-    else:
-        Y = torch.linalg.solve_triangular(
-            L_mat.mT, W_mat.mT, upper=True, unitriangular=True
+        kk_flat, w_flat = _kda_chunk_gram_pair(
+            kh_v.reshape(BH, T, D_k),
+            qr_v.reshape(BH, T, D_k),
+            gc.reshape(BH, T, D_k),
+            gc=g.reshape(BH, T, D_k),
         )
-        A_kda = Y.mT * bt[..., None, :]
-        u_pseudo = torch.linalg.solve_triangular(
-            L_mat, bt[..., None] * vh, upper=False, unitriangular=True
+        assert w_flat is not None
+        kk_dec = kk_flat.view(B, H_v, T, T)
+        W_mat = w_flat.view(B, H_v, T, T)
+
+        L_mat = bt[..., None] * kk_dec
+        if T > 0:
+            L_mat.diagonal(dim1=-2, dim2=-1).fill_(1.0)
+
+        if dev.type == "mps":
+            eye = torch.eye(T, dtype=w_dt, device=dev)
+            L_inv = solve_triangular_lower_unit(L_mat, eye.expand_as(L_mat))
+            M_mat = L_inv * bt[..., None, :]
+            A_kda = torch.matmul(W_mat, M_mat)
+            u_pseudo = torch.matmul(M_mat, vh)
+        else:
+            Y = torch.linalg.solve_triangular(
+                L_mat.mT, W_mat.mT, upper=True, unitriangular=True
+            )
+            A_kda = Y.mT * bt[..., None, :]
+            u_pseudo = torch.linalg.solve_triangular(
+                L_mat, bt[..., None] * vh, upper=False, unitriangular=True
+            )
+
+        o_raw = torch.matmul(A_kda, vh).transpose(1, 2)  # [B, T, H_v, D_v]
+        inv_rms_o = torch.rsqrt(o_raw.square().mean(dim=-1, keepdim=True) + eps)
+
+        g_pre_4d: torch.Tensor | None = None
+        if g_pre is not None:
+            g_pre_4d = g_pre.to(device=dev, dtype=w_dt).reshape(B, T, H_v, D_v)
+        on_w: torch.Tensor | None = (
+            None if output_norm is None else output_norm.to(device=dev, dtype=w_dt)
         )
-
-    o_raw = torch.matmul(A_kda, vh).transpose(1, 2)  # [B, T, H_v, D_v]
-    inv_rms_o = torch.rsqrt(o_raw.square().mean(dim=-1, keepdim=True) + eps)
-
-    g_pre_4d: torch.Tensor | None = None
-    if g_pre is not None:
-        g_pre_4d = g_pre.to(device=dev, dtype=w_dt).reshape(B, T, H_v, D_v)
-    on_w: torch.Tensor | None = (
-        None if output_norm is None else output_norm.to(device=dev, dtype=w_dt)
-    )
 
     return UnrolledBKDA(
         A=A_kda,
@@ -922,6 +926,7 @@ def unroll_bkda(
         gc=gc,
         o_raw=o_raw,
         inv_rms_o=inv_rms_o,
+        scale=sc,
         g_pre=g_pre_4d,
         output_norm=on_w,
     )
@@ -949,53 +954,81 @@ def bkda_slot_to_ov_energy(
         )
     rep = H_v // H_k
     D_v = un.u.shape[-1]
-    sc = (D_k**-0.5) if scale is None else float(scale)
+    sc = un.scale if scale is None else float(scale)
     w_dt = work_dtype(un.u.dtype)
+    dev = un.u.device
 
-    out = torch.zeros((H_v, D_k, D_v), dtype=w_dt, device=un.u.device)
-    gc = un.gc.to(w_dt)
-    qr = un.q_routed.to(w_dt) * sc
-    kh = un.k.to(w_dt)
-    if rep > 1:
-        qr = qr.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
-        kh = kh.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
-    uh = un.u.to(w_dt)
+    out = torch.zeros((H_v, D_k, D_v), dtype=w_dt, device=dev)
+    if B == 0 or T == 0:
+        return out
 
-    g_sc: torch.Tensor | None = None
-    if include_gate_and_norm and un.g_pre is not None:
-        factor = torch.sigmoid(un.g_pre.to(w_dt)) * un.inv_rms_o.to(w_dt)
-        if un.output_norm is not None:
-            factor = factor * un.output_norm.to(w_dt)
-        g_sc = factor.permute(0, 2, 1, 3)  # [B, H_v, T, D_v]
+    with _disable_autocast(dev):
+        # Pre-transpose slots ahead of time ([B, H, D_k, T]) so batched matmul runs over [B, H_v, cc, tc, ...].
+        gc_ct = un.gc.to(w_dt).transpose(-1, -2).contiguous()  # [B, H_v, D_k, T]
+        qr_ct = (un.q_routed.to(w_dt) * sc).transpose(-1, -2).contiguous()  # [B, H_k, D_k, T]
+        kh_ct = un.k.to(w_dt).transpose(-1, -2).contiguous()  # [B, H_k, D_k, T]
+        uh = un.u.to(w_dt)  # [B, H_v, T, D_v]
 
-    t_chunk = 64
-    norm = max(1, B * T)
-    for c0 in range(0, D_k, chunk_size):
-        c1 = min(D_k, c0 + chunk_size)
-        cc = c1 - c0
-        energy_acc = torch.zeros((H_v, cc, D_v), dtype=w_dt, device=un.u.device)
-        state: torch.Tensor | None = None
-        for t0 in range(0, T, t_chunk):
-            t1 = min(T, t0 + t_chunk)
-            tc = t1 - t0
-            gc_blk = gc[:, :, t0:t1, c0:c1]  # [B, H_v, tc, cc]
-            idx = torch.arange(tc, device=un.u.device)
-            causal_tc = (idx[:, None] >= idx[None, :])[None, None, :, :, None]
-            gam_local = (
-                (gc_blk[:, :, :, None, :] - gc_blk[:, :, None, :, :])
-                .masked_fill(~causal_tc, float("-inf"))
-                .exp()
-            )  # [B, H_v, tc, tc, cc]
-            ku = kh[:, :, t0:t1, c0:c1, None] * uh[:, :, t0:t1, None, :]  # [B, H_v, tc, cc, D_v]
-            local = torch.einsum("bhstc,bhtcj->bhscj", gam_local, ku)
-            if state is not None:
-                d_prev = (gc_blk - gc[:, :, t0 - 1 : t0, c0:c1]).exp()  # [B, H_v, tc, cc]
-                local = local + d_prev.unsqueeze(-1) * state.unsqueeze(2)
-            if t1 < T:
-                state = local[:, :, -1, :, :].clone()
-            local = local * qr[:, :, t0:t1, c0:c1, None]
-            if g_sc is not None:
-                local = local * g_sc[:, :, t0:t1, None, :]
-            energy_acc.add_(local.square().sum(dim=(0, 2)))
-        out[:, c0:c1, :] = (energy_acc / norm).sqrt()
+        g_sc: torch.Tensor | None = None
+        if include_gate_and_norm and un.g_pre is not None:
+            factor = torch.sigmoid(un.g_pre.to(w_dt)) * un.inv_rms_o.to(w_dt)
+            if un.output_norm is not None:
+                factor = factor * un.output_norm.to(w_dt)
+            g_sc = factor.permute(0, 2, 1, 3).contiguous()  # [B, H_v, T, D_v]
+
+        t_chunk = 64
+        norm = max(1, B * T)
+        use_cpu_cumsum = dev.type == "cpu"
+        for c0 in range(0, D_k, chunk_size):
+            c1 = min(D_k, c0 + chunk_size)
+            cc = c1 - c0
+            energy_acc = torch.zeros((H_v, cc, D_v), dtype=w_dt, device=dev)
+            state: torch.Tensor | None = None
+            for t0 in range(0, T, t_chunk):
+                t1 = min(T, t0 + t_chunk)
+                tc = t1 - t0
+                gc_blk = gc_ct[:, :, c0:c1, t0:t1]  # [B, H_v, cc, tc]
+                kh_blk = kh_ct[:, :, c0:c1, t0:t1]
+                qr_blk = qr_ct[:, :, c0:c1, t0:t1]
+                if rep > 1:
+                    kh_blk = kh_blk.unsqueeze(2).expand(B, H_k, rep, cc, tc).reshape(
+                        B, H_v, cc, tc
+                    )
+                    qr_blk = qr_blk.unsqueeze(2).expand(B, H_k, rep, cc, tc).reshape(
+                        B, H_v, cc, tc
+                    )
+                ku = kh_blk.unsqueeze(-1) * uh[:, :, t0:t1, :].unsqueeze(2)  # [B, H_v, cc, tc, D_v]
+                if use_cpu_cumsum and tc > 1:
+                    gc_max = gc_blk.amax(dim=-1, keepdim=True)
+                    gc_min = gc_blk.amin(dim=-1, keepdim=True)
+                    use_midpoint = float((gc_max - gc_min).amax().item()) <= _KDA_SAFE_SPAN
+                else:
+                    gc_max = gc_min = None
+                    use_midpoint = False
+                if use_midpoint:
+                    assert gc_max is not None and gc_min is not None
+                    mid = 0.5 * (gc_max + gc_min)
+                    e_pos = (gc_blk - mid).exp().unsqueeze(-1)
+                    e_neg = (mid - gc_blk).exp().unsqueeze(-1)
+                    local = (ku * e_neg).cumsum(dim=3)
+                    local.mul_(e_pos)
+                else:
+                    upper_mask = causal_mask(tc, dev)[None, None, None, :, :]
+                    gam_local = (
+                        (gc_blk.unsqueeze(-1) - gc_blk.unsqueeze(-2))
+                        .masked_fill(upper_mask, float("-inf"))
+                        .exp()
+                    )  # [B, H_v, cc, tc, tc]
+                    local = torch.matmul(gam_local, ku)  # [B, H_v, cc, tc, D_v]
+                if state is not None:
+                    d_prev = (gc_blk - gc_ct[:, :, c0:c1, t0 - 1 : t0]).exp()  # [B, H_v, cc, tc]
+                    local.addcmul_(d_prev.unsqueeze(-1), state.unsqueeze(3))
+                if t1 < T:
+                    state = local[:, :, :, -1, :].clone()
+                local.mul_(qr_blk.unsqueeze(-1))
+                if g_sc is not None:
+                    local.mul_(g_sc[:, :, t0:t1, :].unsqueeze(2))
+                local.square_()
+                energy_acc.add_(local.sum(dim=(0, 3)))
+            out[:, c0:c1, :] = (energy_acc / norm).sqrt()
     return out

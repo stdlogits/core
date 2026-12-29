@@ -16,7 +16,7 @@ Shared pure-PyTorch interpretability, architecture, and numerical core for [Stan
 |---|---|---|---|---|
 | [`packages/relp`](packages/relp/) | [`relp-lm`](https://pypi.org/project/relp-lm/) | `relp` | `torch` *(optional `triton`)* | Pure-tensor decoder-layer IR (`StackSpec`/`BlockSpec`), structural `from_module` adapters, RelP & standard Jacobian rules/ops, Euler-conserving prompt-level circuit tracing (`relp.conservative`), hand-written `linearize`/`jvp`/`vjp`, and CUDA Triton / Apple Silicon Metal kernels. |
 | [`packages/rslens`](packages/rslens/) | [`rslens`](https://pypi.org/project/rslens/) | `rslens` | `relp-lm`, `safetensors`, `torch` *(optional `triton`)* | Dual R/S Jacobian lens sweeps (`transport`), canonical streaming U-statistic Hessians & `trace_floor` conditioning (`hessian`), full-covariance SPD residual metric & zero-tuning `RSLenses` (`metric`), pure-weight unit direction & static readout kernels (`units`), batched CUDA/FP64 FastICA (`ica`), zero-allocation hidden-state KL (`kl`), and zero-pickle `.safetensors` lens bundles (`bundle`). |
-| [`packages/sprout`](packages/sprout/) | [`sprout-lm`](https://pypi.org/project/sprout-lm/) | `sprout` | `torch` *(optional `[hf]`, `[fla]`)* | Bilinear Triply Gated Attention (bTGA), Bilinear Gated DeltaNet (bGDN), Block Attention Residuals (BAR), HF-compatible `SproutForCausalLM` & small-organism constructors, `gdn_ops`, `NorMuonH` + constant-momentum `NAdam` + `WSDSchedule`, and basis-privilege / `B_h` geometry diagnostics (`diagnostics`). |
+| [`packages/sprout`](packages/sprout/) | [`sprout-lm`](https://pypi.org/project/sprout-lm/) | `sprout` | `torch` *(optional `[hf]`, `[fla]`)* | Bilinear Triply Gated Attention (bTGA), Bilinear Gated DeltaNet (bGDN), Bilinear Kimi Delta Attention (bKDA), Block Attention Residuals (BAR), HF-compatible `SproutForCausalLM` & small-organism constructors, `gdn_ops` / `kda_ops`, `NorMuonH` + constant-momentum `NAdam` + `WSDSchedule`, and basis-privilege / `B_h` geometry diagnostics (`diagnostics`). |
 
 ## Installation
 
@@ -32,7 +32,7 @@ pip install "sprout-lm[hf]"
 graph TD
     relp["relp (relp-lm)<br/>StackSpec · adapters · rules · conservative · layers · kernels"]
     rslens["rslens<br/>transport · metric · units · ica · kl · bundle"]
-    sprout["sprout (sprout-lm)<br/>blocks · models · hf · gdn_ops · optim · diagnostics"]
+    sprout["sprout (sprout-lm)<br/>blocks · models · hf · gdn_ops · kda_ops · optim · diagnostics"]
 
     relp --> rslens
     rslens --> nl["neuron-lens"]

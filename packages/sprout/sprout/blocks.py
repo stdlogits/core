@@ -30,6 +30,7 @@ from .gdn_ops import (
     should_use_fla_gdn,
 )
 from .kda_ops import (
+    _validate_lower_bound,
     kda_decay,
     kda_recurrence,
     should_use_fla_kda,
@@ -997,6 +998,8 @@ class BGDNMixer(nn.Module):
         init_gdn_decay_parameters(self.A_log, self.dt_bias)
 
     def _causal_conv_via_modules(self, qkv: torch.Tensor) -> torch.Tensor:
+        if qkv.shape[1] == 0:
+            return qkv
         qkv_t = qkv.transpose(1, 2)
         if self.conv_size > 1:
             qkv_t = F.pad(qkv_t, (self.conv_size - 1, 0))
@@ -1242,10 +1245,9 @@ class BKDAMixer(nn.Module):
         self.v_head_dim = self.head_dim if v_head_dim is None else v_head_dim
         if self.v_head_dim < 1:
             raise ValueError(f"v_head_dim must be >= 1, got {self.v_head_dim}")
-        if decay_lower_bound is not None and decay_lower_bound >= 0.0:
-            raise ValueError(
-                f"decay_lower_bound must be < 0 when provided, got {decay_lower_bound}"
-            )
+        _validate_lower_bound(
+            decay_lower_bound, safe_gate=safe_gate, name="decay_lower_bound"
+        )
         self.v_repeat = self.n_v_heads // self.n_heads
         self.key_dim = self.n_heads * self.head_dim
         self.value_dim = self.n_v_heads * self.v_head_dim
@@ -1295,6 +1297,8 @@ class BKDAMixer(nn.Module):
         init_kda_decay_parameters(self.A_log, self.dt_bias, safe_gate=self.safe_gate)
 
     def _causal_conv_via_modules(self, qkv: torch.Tensor) -> torch.Tensor:
+        if qkv.shape[1] == 0:
+            return qkv
         qkv_t = qkv.transpose(1, 2)
         if self.conv_size > 1:
             qkv_t = F.pad(qkv_t, (self.conv_size - 1, 0))
@@ -1446,11 +1450,24 @@ class BKDAMixer(nn.Module):
             )
             beta = 2.0 * torch.sigmoid(b_logits.to(rec_dt))
 
-        q_in = q_f_unit[:, -1:] if fast_last else q_f_unit
+        # On MPS with autograd enabled and T > 1, running the full recurrence and slicing the last
+        # token reuses the same bmm shapes as non-last layers, avoiding MPS's 15-entry bmm cache cliff.
+        rec_last_only = fast_last and not (
+            x.device.type == "mps" and torch.is_grad_enabled() and T > 1
+        )
+        q_in = q_f_unit[:, -1:] if rec_last_only else q_f_unit
         if self.qk_bilinear is not None:
-            q_routed_h = torch.matmul(
-                q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt)
-            ).to(q_f_unit.dtype)
+            if defer_gates_to_fla:
+                q_routed_h = (
+                    torch.matmul(q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt))
+                    .transpose(1, 2)
+                    .to(dtype=q_f_unit.dtype, memory_format=torch.contiguous_format)
+                    .transpose(1, 2)
+                )
+            else:
+                q_routed_h = torch.matmul(
+                    q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt)
+                ).to(q_f_unit.dtype)
         else:
             q_routed_h = q_in.transpose(1, 2)
 
@@ -1469,13 +1486,15 @@ class BKDAMixer(nn.Module):
             lower_bound=self.decay_lower_bound,
             safe_gate=self.safe_gate,
             initial_state=initial_state,
-            last_only=fast_last,
+            last_only=rec_last_only,
             output_final_state=return_cache,
             allow_fla=not return_cache,
             return_bhtd=False,
         )
+        if fast_last and not rec_last_only and T > 0:
+            output = output[:, -1:]
 
-        out_t = 1 if fast_last else T
+        out_t = 0 if T == 0 else (1 if fast_last else T)
         gate_logits = gate_logits.view(B, out_t, H_v, D_v)
         normalized = self.output_norm(output).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.to(w_dt)).to(x.dtype)

@@ -8,7 +8,7 @@ Orientation for agents working in `stdlogits/core`.
 
 - **`packages/relp`** (PyPI `relp-lm`, `import relp`): RelP derivative rules, pure-tensor `StackSpec` IR, structural `from_module` adapters, Euler-conserving prompt-level circuit tracing (`relp.conservative`), hand-written linearized component maps (`linearize`/`jvp`/`vjp`), and CUDA Triton / Apple Silicon MPS Metal kernels.
 - **`packages/rslens`** (PyPI `rslens`, `import rslens`, depends on `relp-lm`): R/S Jacobian lens sweeps (`transport`), canonical streaming U-statistic Hessians & `trace_floor` conditioning (`hessian`), full-covariance SPD residual metric & zero-tuning `RSLenses` (`metric`), pure-weight unit direction & static readout kernels (`units`), batched CUDA/FP64 FastICA (`ica`), zero-allocation hidden-state KL (`kl`), and zero-pickle `.safetensors` lens bundles (`bundle`).
-- **`packages/sprout`** (PyPI `sprout-lm`, `import sprout`): Bilinear Triply Gated Attention (bTGA), Bilinear Gated DeltaNet (bGDN), Block Attention Residuals (BAR), HF-compatible `SproutForCausalLM` (opt-in `sprout.register_auto()`) & small-organism constructors, `gdn_ops`, `NorMuonH` + constant-momentum `NAdam` + `WSDSchedule`, and basis-privilege / `B_h` geometry diagnostics (`diagnostics`).
+- **`packages/sprout`** (PyPI `sprout-lm`, `import sprout`): Bilinear Triply Gated Attention (bTGA), Bilinear Gated DeltaNet (bGDN), Bilinear Kimi Delta Attention (bKDA), Block Attention Residuals (BAR), HF-compatible `SproutForCausalLM` (opt-in `sprout.register_auto()`) & small-organism constructors, `gdn_ops` / `kda_ops`, `NorMuonH` + constant-momentum `NAdam` + `WSDSchedule`, and basis-privilege / `B_h` geometry diagnostics (`diagnostics`).
 
 ## Design notes and pitfalls
 
