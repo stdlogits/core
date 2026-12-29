@@ -42,8 +42,10 @@ NS_COEFFS = (3.4445, -4.7750, 2.0315)
 SPECTRAL_POWER_STEPS = 3
 _NORMUONH_MAX_BUCKET_ELEMENTS = 48 * 1024 * 1024  # 48M elements (~192 MiB FP32)
 _NORMUONH_MPS_FUSED_NS_MAX_ELEMENTS = 8 * 1024 * 1024  # 8M elements (~32 MiB FP32)
+_NORMUONH_MPS_SMALL_BUCKET_MAX_ELEMENTS = 2 * 1024 * 1024  # 2M elements (~8 MiB FP32)
 _NORMUONH_MPS_MATVEC_MAX_ELEMENTS = 4 * 1024 * 1024  # 4M elements (~16 MiB FP32)
 _NADAM_CHUNK_NUMEL = 16 * 1024 * 1024  # 16M elements (~64 MiB FP32)
+_NADAM_MPS_COMPILE_MIN_NUMEL = 2 * 1024 * 1024  # 2M elements (~8 MiB FP32)
 
 DEFAULT_LR = 5e-4
 NORMUONH_LR_RATIO = 20.0
@@ -209,11 +211,30 @@ def _spectral_norm_batched(
     restart = matrix.gather(1, idx).squeeze(1)
     restart = restart / restart.norm(dim=-1, keepdim=True).clamp_min(eps)
 
-    # On MPS for small/medium buckets, elementwise mul+sum avoids adding 3 bmm shapes per bucket
-    # into MPS's shared 15-entry bmm/matmul MPSGraph cache.
-    if matrix.device.type == "mps" and matrix.numel() <= _NORMUONH_MPS_MATVEC_MAX_ELEMENTS:
-        warm_image = (matrix * vector.unsqueeze(1)).sum(dim=-1)
-        restart_image = (matrix * restart.unsqueeze(1)).sum(dim=-1)
+    # On MPS, avoid torch.bmm in spectral power iteration entirely so power iteration never
+    # consumes slots in MPS's shared 15-entry bmm/matmul MPSGraph cache: small/medium buckets
+    # use elementwise mul+sum, larger buckets use per-slice 2D torch.mv (0 bmm cache keys).
+    if matrix.device.type == "mps":
+        if matrix.numel() <= _NORMUONH_MPS_MATVEC_MAX_ELEMENTS:
+            warm_image = (matrix * vector.unsqueeze(1)).sum(dim=-1)
+            restart_image = (matrix * restart.unsqueeze(1)).sum(dim=-1)
+            use_warm = warm_image.square().sum(dim=-1, keepdim=True) > restart_image.square().sum(
+                dim=-1, keepdim=True
+            )
+            image = torch.where(use_warm, warm_image, restart_image)
+            cur_vec = vector
+            for iteration in range(steps):
+                if iteration:
+                    image = (matrix * cur_vec.unsqueeze(1)).sum(dim=-1)
+                left = image / image.norm(dim=-1, keepdim=True).clamp_min(eps)
+                cur_vec = (matrix * left.unsqueeze(-1)).sum(dim=1)
+                cur_vec = cur_vec / cur_vec.norm(dim=-1, keepdim=True).clamp_min(eps)
+            image = (matrix * cur_vec.unsqueeze(1)).sum(dim=-1)
+            return image.norm(dim=-1, keepdim=True).unsqueeze(-1), cur_vec
+        n_m = matrix.shape[0]
+        mats = matrix.unbind(0)
+        warm_image = torch.stack([torch.mv(mats[i], vector[i]) for i in range(n_m)], dim=0)
+        restart_image = torch.stack([torch.mv(mats[i], restart[i]) for i in range(n_m)], dim=0)
         use_warm = warm_image.square().sum(dim=-1, keepdim=True) > restart_image.square().sum(
             dim=-1, keepdim=True
         )
@@ -221,11 +242,11 @@ def _spectral_norm_batched(
         cur_vec = vector
         for iteration in range(steps):
             if iteration:
-                image = (matrix * cur_vec.unsqueeze(1)).sum(dim=-1)
+                image = torch.stack([torch.mv(mats[i], cur_vec[i]) for i in range(n_m)], dim=0)
             left = image / image.norm(dim=-1, keepdim=True).clamp_min(eps)
-            cur_vec = (matrix * left.unsqueeze(-1)).sum(dim=1)
+            cur_vec = torch.stack([torch.mv(mats[i].T, left[i]) for i in range(n_m)], dim=0)
             cur_vec = cur_vec / cur_vec.norm(dim=-1, keepdim=True).clamp_min(eps)
-        image = (matrix * cur_vec.unsqueeze(1)).sum(dim=-1)
+        image = torch.stack([torch.mv(mats[i], cur_vec[i]) for i in range(n_m)], dim=0)
         return image.norm(dim=-1, keepdim=True).unsqueeze(-1), cur_vec
 
     init_vecs = torch.stack((vector, restart), dim=-1)  # [N, S, 2]
@@ -262,6 +283,25 @@ def _spectral_norm_batched(
         cur_vec = cur_vec / cur_vec.norm(dim=-1, keepdim=True).clamp_min(eps)
     image = torch.bmm(matrix, cur_vec.unsqueeze(-1)).squeeze(-1)
     return image.norm(dim=-1, keepdim=True).unsqueeze(-1), cur_vec
+
+
+def _newton_schulz_2d_mps(
+    direction: Tensor,
+    ns_steps: int,
+    bf16_ns: bool,
+) -> Tensor:
+    """Per-slice 2D ``mm``/``addmm`` Newton-Schulz on MPS (emits 0 ``bmm`` MPSGraph cache keys)."""
+    a, b, c = NS_COEFFS
+    x = direction / (direction.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    slices = (x.bfloat16() if bf16_ns else x).unbind(0)
+    out: list[Tensor] = []
+    for xs in slices:
+        for _ in range(ns_steps):
+            gram = torch.mm(xs.T, xs)
+            poly = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+            xs = torch.addmm(xs, xs, poly, beta=a, alpha=1.0)
+        out.append(xs.float() if bf16_ns else xs)
+    return torch.stack(out, dim=0)
 
 
 def _newton_schulz_batched(
@@ -948,7 +988,8 @@ class NorMuonH(torch.optim.Optimizer):
                 )
                 return
 
-            self._step_fn(
+            step_fn = self._step_fn if bucket.device.type == "cuda" else _normuonh_step_inplace
+            step_fn(
                 bucket.master,
                 grad,
                 bucket.momentum,
@@ -971,7 +1012,7 @@ class NorMuonH(torch.optim.Optimizer):
         # On MPS, fuse multiple small buckets into one zero-padded Newton-Schulz batch so
         # NorMuonH uses only 3 bmm shapes total (preventing cross-bucket / model-step eviction
         # of MPS's shared 15-entry bmm/matmul MPSGraph cache).
-        if not self._compiled and len(buckets) >= 2:
+        if len(buckets) >= 2:
             mps_by_ns: dict[tuple[torch.device, int], list[_ShapeBucket]] = defaultdict(list)
             other: list[_ShapeBucket] = []
             for b in buckets:
@@ -989,7 +1030,42 @@ class NorMuonH(torch.optim.Optimizer):
                 max_s = max(b.canonical_shape[1] for b in group)
                 if len(group) < 2 or total_slots * max_l * max_s > _NORMUONH_MPS_FUSED_NS_MAX_ELEMENTS:
                     for b in group:
-                        self._step_bucket(b, group_lrs)
+                        if b.master.numel() <= _NORMUONH_MPS_SMALL_BUCKET_MAX_ELEMENTS:
+                            with _disable_autocast(dev):
+                                grad_f = self._gather_bucket_grad(b)
+                                if grad_f.dtype != torch.float32:
+                                    grad_f = grad_f.float()
+                                if b.momentum.dtype == torch.float32:
+                                    b.momentum.lerp_(grad_f, 1.0 - b.mu)
+                                    direction = torch.lerp(grad_f, b.momentum, b.mu)
+                                else:
+                                    mom_f = torch.lerp(b.momentum.float(), grad_f, 1.0 - b.mu)
+                                    b.momentum.copy_(mom_f.to(b.momentum.dtype))
+                                    direction = torch.lerp(grad_f, mom_f, b.mu)
+                                upd = _newton_schulz_2d_mps(direction, ns_steps, self._bf16_ns)
+                                step_scale = self._resolve_bucket_step_scale(b, group_lrs)
+                                if step_scale is None:
+                                    b.second_moment.lerp_(
+                                        upd.square().mean(dim=-1, keepdim=True), 1.0 - b.beta2
+                                    )
+                                    continue
+                                _normuonh_post_ns_inplace(
+                                    b.master,
+                                    upd,
+                                    b.second_moment,
+                                    b.radius,
+                                    b.spectral_vector,
+                                    step_scale,
+                                    b.hyperball_mask,
+                                    b.beta2,
+                                    b.eps,
+                                    False,
+                                    b.has_hyperball,
+                                    b.all_hyperball,
+                                )
+                                self._copy_bucket_master_to_params(b)
+                        else:
+                            self._step_bucket(b, group_lrs)
                     continue
                 with _disable_autocast(dev):
                     pad_dir = torch.zeros((total_slots, max_l, max_s), dtype=torch.float32, device=dev)
@@ -1471,18 +1547,21 @@ class NAdam(torch.optim.Optimizer):
                     s["step"] = step
                 return
 
+        use_compiled = self._compiled and (
+            bucket.device.type != "mps" or total >= _NADAM_MPS_COMPILE_MIN_NUMEL
+        )
         if len(bucket.params) == 1:
             g0 = cast(Tensor, bucket.params[0].grad).detach()
             flat_g = (
                 g0.reshape(-1)
-                if (self._compiled or g0.dtype == torch.float32)
+                if (use_compiled or g0.dtype == torch.float32)
                 else g0.float().reshape(-1)
             )
         else:
             raw_grads = [cast(Tensor, p.grad).detach() for p in bucket.params]
             g0_dt = raw_grads[0].dtype
             same_grad_dt = all(g.dtype == g0_dt for g in raw_grads)
-            grad_dt = g0_dt if (self._compiled and same_grad_dt) else torch.float32
+            grad_dt = g0_dt if (use_compiled and same_grad_dt) else torch.float32
             flat_g = self._get_grad_scratch(bucket.device, grad_dt, total)
             grad_views = self._get_bucket_grad_views(bucket, flat_g)
             if same_grad_dt:
@@ -1509,7 +1588,7 @@ class NAdam(torch.optim.Optimizer):
                 bc2_inv = 1.0 / (1.0 - beta2**step)
                 g_coeff = -lr * (1.0 - mu) / (1.0 - mu**step)
                 m_coeff = -lr * mu / (1.0 - mu ** (step + 1))
-                if self._compiled:
+                if use_compiled:
                     self._stage_step_coeffs(bucket, bc2_inv, g_coeff, m_coeff)
                     self._step_fn(
                         bucket.master,

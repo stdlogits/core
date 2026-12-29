@@ -1394,3 +1394,267 @@ def test_bkda_audit_round6_compile_and_mps_inference_cache() -> None:
         mc_mps = torch.compile(m_mps, fullgraph=True)
         mc_mps(x_mps).square().sum().backward()
         assert x_mps.grad is not None and torch.isfinite(x_mps.grad).all()
+
+
+def test_adversarial_r1_nonpow2_gram_mps_remainder_compile_cond_and_pos_decay() -> None:
+    import sprout.gdn_ops as gdn_ops
+    import sprout.kda_ops as kda_ops
+
+    torch.manual_seed(911)
+
+    # 1. Positive non-monotonic g > 0 falls back cleanly without NaN in kda_recurrence_wy.
+    g_g = torch.zeros(1, 1, 64)
+    g_g[:, :, 0:16] = -3.0
+    g_g[:, :, 16:32] = 6.0
+    g_g[:, :, 32:64] = -3.0
+    g_k = g_g.unsqueeze(-1).expand(1, 1, 64, 4).clone()
+    q_p = torch.randn(1, 1, 64, 4) * 0.1
+    k_p = torch.randn(1, 1, 64, 4) * 0.1
+    k_p[:, :, :32] = 0.0
+    v_p = torch.randn(1, 1, 64, 4) * 0.1
+    v_p[:, :, :32] = 0.0
+    b_p = torch.ones(1, 1, 64)
+    o_seq, s_seq = kda_ops.kda_recurrence_sequential(
+        q_p, k_p, v_p, g_k.exp(), b_p, output_final_state=True
+    )
+    o_wy, s_wy = kda_ops.kda_recurrence_wy(
+        q_p, k_p, v_p, g_k, b_p, chunk_size=64, output_final_state=True
+    )
+    assert s_seq is not None and s_wy is not None
+    assert torch.allclose(o_wy, o_seq, atol=1e-5)
+    assert torch.allclose(s_wy, s_seq, atol=1e-5)
+
+    # 2. torch.compile(fullgraph=True) on default lower_bound=None (torch.cond path) works for
+    # both mild and steep decay regimes with exact values and finite gradients.
+    def _run_kda(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return kda_ops.kda_recurrence_wy(q, k, v, g, b)[0]
+
+    compiled_kda = torch.compile(_run_kda, fullgraph=True)
+    for scale in (0.1, 5.0):
+        q_c = torch.randn(2, 2, 64, 8)
+        q_c = (q_c / q_c.norm(dim=-1, keepdim=True)).requires_grad_(True)
+        k_c = torch.randn(2, 2, 64, 8)
+        k_c = (k_c / k_c.norm(dim=-1, keepdim=True)).requires_grad_(True)
+        v_c = torch.randn(2, 2, 64, 8, requires_grad=True)
+        g_c = (-torch.rand(2, 2, 64, 8) * scale).requires_grad_(True)
+        b_c = (torch.rand(2, 2, 64) * 0.5).requires_grad_(True)
+        y_c = compiled_kda(q_c, k_c, v_c, g_c, b_c)
+        y_ref = kda_ops.kda_recurrence_wy(q_c.detach(), k_c.detach(), v_c.detach(), g_c.detach(), b_c.detach())[0]
+        assert torch.allclose(y_c.detach(), y_ref, atol=1e-4, rtol=1e-4)
+        y_c.square().sum().backward()
+        assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (q_c, k_c, v_c, g_c, b_c))
+
+    # 3. MPS non-pow2 _kda_gram_hier parity + MPS remainder-chunk padding parity (GDN & KDA,
+    # GVA, initial_state, output_final_state, last_only=True/False, 1st-order grads).
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        for T_np in (3, 13, 15, 31):
+            a_c = torch.randn(4, T_np, 8)
+            b_c = torch.randn(4, T_np, 8)
+            q_c = torch.randn(4, T_np, 8)
+            G_c = (-torch.rand(4, T_np, 8) * 0.3).cumsum(dim=1)
+            for leaf in (2, 8, T_np):
+                ab_ref, qb_ref = kda_ops._kda_gram_hier(a_c, b_c, G_c, q_c, leaf=leaf, monotonic=True)
+                ab_m, qb_m = kda_ops._kda_gram_hier(
+                    a_c.to(dev), b_c.to(dev), G_c.to(dev), q_c.to(dev), leaf=leaf, monotonic=True
+                )
+                assert qb_ref is not None and qb_m is not None
+                assert torch.allclose(ab_m.cpu(), ab_ref, atol=1e-4, rtol=1e-4)
+                assert torch.allclose(qb_m.cpu(), qb_ref, atol=1e-4, rtol=1e-4)
+
+        for T_rem in (65, 77, 127):
+            for last_only in (False, True):
+                q0 = torch.randn(2, 2, T_rem, 8)
+                q0 = q0 / q0.norm(dim=-1, keepdim=True)
+                k0 = torch.randn(2, 2, T_rem, 8)
+                k0 = k0 / k0.norm(dim=-1, keepdim=True)
+                v0 = torch.randn(2, 4, T_rem, 12)
+                g0 = -torch.rand(2, 4, T_rem) * 0.2
+                gk0 = -torch.rand(2, 4, T_rem, 8) * 0.2
+                b0 = torch.rand(2, 4, T_rem) * 0.6
+                s0 = torch.randn(2, 4, 8, 12)
+
+                # GDN remainder parity (values, final_state, gradients)
+                og_c, sg_c = gdn_ops.gdn_recurrence_wy(
+                    q0, k0, v0, g0, b0, initial_state=s0, last_only=last_only, output_final_state=True
+                )
+                qm = q0.to(dev).requires_grad_(True)
+                km = k0.to(dev).requires_grad_(True)
+                vm = v0.to(dev).requires_grad_(True)
+                gm = g0.to(dev).requires_grad_(True)
+                bm = b0.to(dev).requires_grad_(True)
+                sm = s0.to(dev).requires_grad_(True)
+                og_m, sg_m = gdn_ops.gdn_recurrence_wy(
+                    qm, km, vm, gm, bm, initial_state=sm, last_only=last_only, output_final_state=True
+                )
+                assert sg_c is not None and sg_m is not None
+                assert torch.allclose(og_m.detach().cpu(), og_c, atol=1e-4, rtol=1e-4)
+                assert torch.allclose(sg_m.detach().cpu(), sg_c, atol=1e-4, rtol=1e-4)
+                (og_m.square().sum() + sg_m.square().sum()).backward()
+                assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (qm, km, vm, gm, bm, sm))
+
+                # KDA remainder parity (values, final_state, gradients)
+                ok_c, sk_c = kda_ops.kda_recurrence_wy(
+                    q0, k0, v0, gk0, b0, initial_state=s0, last_only=last_only, output_final_state=True
+                )
+                qm2 = q0.to(dev).requires_grad_(True)
+                km2 = k0.to(dev).requires_grad_(True)
+                vm2 = v0.to(dev).requires_grad_(True)
+                gkm2 = gk0.to(dev).requires_grad_(True)
+                bm2 = b0.to(dev).requires_grad_(True)
+                sm2 = s0.to(dev).requires_grad_(True)
+                ok_m, sk_m = kda_ops.kda_recurrence_wy(
+                    qm2, km2, vm2, gkm2, bm2, initial_state=sm2, last_only=last_only, output_final_state=True
+                )
+                assert sk_c is not None and sk_m is not None
+                assert torch.allclose(ok_m.detach().cpu(), ok_c, atol=1e-4, rtol=1e-4)
+                assert torch.allclose(sk_m.detach().cpu(), sk_c, atol=1e-4, rtol=1e-4)
+                (ok_m.square().sum() + sk_m.square().sum()).backward()
+                assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (qm2, km2, vm2, gkm2, bm2, sm2))
+
+        # kda_wy_precompute(lower_bound=-5.0) under no_grad still caches (e_pos, k_neg_t) when span fits.
+        with torch.no_grad():
+            cache_lb5 = kda_ops.kda_wy_precompute(
+                torch.randn(2, 2, 64, 8, device=dev),
+                torch.randn(2, 2, 64, 8, device=dev),
+                -torch.rand(2, 2, 64, 8, device=dev) * 0.1,
+                torch.rand(2, 2, 64, device=dev) * 0.5,
+                lower_bound=-5.0,
+            )
+            assert cache_lb5.tail_chunk is not None
+            assert cache_lb5.tail_chunk.e_pos is not None
+            assert cache_lb5.tail_chunk.k_neg_t is not None
+
+
+def test_adversarial_r2_compile_checkpoint_alias_inference_and_padded_wy_cache() -> None:
+    import sprout.kda_ops as kda_ops
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(922)
+
+    # 1. torch.compile + gradient_checkpointing on SproutForCausalLM(linear_mixer="kda") (CPU & MPS).
+    for dev_name, backend in [("cpu", "inductor"), ("mps", "aot_eager")]:
+        if dev_name == "mps" and not torch.backends.mps.is_available():
+            continue
+        dev = torch.device(dev_name)
+        cfg = SproutConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            head_dim=16,
+            linear_num_key_heads=2,
+            linear_key_head_dim=16,
+            routing_block_size=2,
+            linear_mixer="kda",
+        )
+        lm = cast(SproutForCausalLM, cast(Any, SproutForCausalLM(cfg)).to(dev))
+        lm.gradient_checkpointing_enable()
+        ids = torch.randint(0, 64, (2, 13), device=dev)
+        clm = torch.compile(lm, backend=backend, fullgraph=False)
+        out = clm(input_ids=ids, labels=ids, use_cache=False)
+        assert out.loss is not None and torch.isfinite(out.loss)
+        out.loss.backward()
+
+    # 2. torch.compile when q_h aliases k_h (scale=1.0) and when BKDAMixer has non-pow2 T on MPS.
+    k_al = torch.randn(2, 2, 16, 8)
+    k_al = (k_al / k_al.norm(dim=-1, keepdim=True)).requires_grad_(True)
+    v_al = torch.randn(2, 2, 16, 8, requires_grad=True)
+    d_al = (-torch.rand(2, 2, 16, 8) * 0.2).requires_grad_(True)
+    b_al = (torch.rand(2, 2, 16) * 0.5).requires_grad_(True)
+    cfn_al = torch.compile(
+        lambda k, v, d, b: kda_ops.kda_recurrence_wy(k, k, v, d, b, chunk_size=16)[0],
+        fullgraph=True,
+    )
+    y_al = cfn_al(k_al, v_al, d_al, b_al)
+    y_al_ref = kda_ops.kda_recurrence_wy(
+        k_al.detach(), k_al.detach(), v_al.detach(), d_al.detach(), b_al.detach(), chunk_size=16
+    )[0]
+    assert torch.allclose(y_al.detach(), y_al_ref, atol=1e-5, rtol=1e-5)
+    y_al.square().sum().backward()
+    assert k_al.grad is not None and torch.isfinite(k_al.grad).all()
+
+    # 3. _kda_gram_midpoint with inference_mode inputs and grad-enabled query.
+    with torch.inference_mode():
+        a_inf = torch.randn(4, 16, 8)
+        G_inf = (-torch.rand(4, 16, 8) * 0.2).cumsum(dim=1)
+    q_live = torch.randn(4, 16, 8, requires_grad=True)
+    _, qb_live = kda_ops._kda_gram_midpoint(a_inf, a_inf, G_inf, q_live)
+    assert qb_live is not None
+    qb_live.square().sum().backward()
+    assert q_live.grad is not None and torch.isfinite(q_live.grad).all()
+
+    # 4. MPS non-pow2 BKDAMixer compile + padded kda_wy_precompute/kda_wy_query parity (T=77, 127).
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        m_np = BKDAMixer(32, 2, n_v_heads=4, v_head_dim=12).to(dev)
+        x_np = torch.randn(2, 13, 32, device=dev, requires_grad=True)
+        cm_np = torch.compile(m_np, backend="aot_eager", fullgraph=True)
+        cm_np(x_np).square().sum().backward()
+        assert x_np.grad is not None and torch.isfinite(x_np.grad).all()
+
+        for T_rem in (77, 127):
+            q0 = torch.randn(2, 2, T_rem, 8)
+            q0 = q0 / q0.norm(dim=-1, keepdim=True)
+            k0 = torch.randn(2, 2, T_rem, 8)
+            k0 = k0 / k0.norm(dim=-1, keepdim=True)
+            v0 = torch.randn(2, 4, T_rem, 12)
+            g0 = -torch.rand(2, 4, T_rem, 8) * 0.2
+            b0 = torch.rand(2, 4, T_rem) * 0.5
+            for lo_cache in (False, True):
+                ref_c = kda_ops.kda_wy_precompute(k0, v0, g0, b0, last_only=lo_cache)
+                mps_c = kda_ops.kda_wy_precompute(
+                    k0.to(dev), v0.to(dev), g0.to(dev), b0.to(dev), last_only=lo_cache
+                )
+                for lo_q in ((True,) if lo_cache else (False, True)):
+                    y_ref = kda_ops.kda_wy_query(q0, ref_c, last_only=lo_q)
+                    q_m = q0.to(dev).requires_grad_(True)
+                    y_m = kda_ops.kda_wy_query(q_m, mps_c, last_only=lo_q)
+                    assert torch.allclose(y_m.detach().cpu(), y_ref, atol=1e-4, rtol=1e-4)
+                    y_m.square().sum().backward()
+                    assert q_m.grad is not None and torch.isfinite(q_m.grad).all()
+
+    # 5. Distinct float lower_bound values compile cleanly under fullgraph=True (SymFloat-safe).
+    m_lb1 = BKDAMixer(32, 2, decay_lower_bound=-5.0)
+    m_lb2 = BKDAMixer(32, 2, decay_lower_bound=-2.0)
+    x_lb = torch.randn(2, 16, 32)
+    torch.compile(m_lb1, backend="aot_eager", fullgraph=True)(x_lb)
+    torch.compile(m_lb2, backend="aot_eager", fullgraph=True)(x_lb)
+
+    # 6. CPU high-fill non-pow2 _kda_gram_hier (C=31, 63) + MPS padded gdn_wy_precompute/query parity.
+    for C_hi in (31, 48, 63):
+        a_hi = torch.randn(4, C_hi, 8)
+        b_hi = torch.randn(4, C_hi, 8)
+        q_hi = torch.randn(4, C_hi, 8)
+        G_hi = (-torch.rand(4, C_hi, 8) * 10.0).cumsum(dim=1)
+        ab_hi, qb_hi = kda_ops._kda_gram_hier(a_hi, b_hi, G_hi, q_hi, leaf=2, monotonic=True)
+        ab_ref = kda_ops._kda_gram_hier(a_hi.double(), b_hi.double(), G_hi.double(), q_hi.double(), leaf=2, monotonic=True)
+        assert qb_hi is not None and ab_ref[1] is not None
+        assert torch.allclose(ab_hi, ab_ref[0].float(), atol=1e-4, rtol=1e-4)
+        assert torch.allclose(qb_hi, ab_ref[1].float(), atol=1e-4, rtol=1e-4)
+
+    if torch.backends.mps.is_available():
+        import sprout.gdn_ops as gdn_ops
+
+        dev = torch.device("mps")
+        for T_rem in (77, 127):
+            q0 = torch.randn(2, 2, T_rem, 8)
+            q0 = q0 / q0.norm(dim=-1, keepdim=True)
+            k0 = torch.randn(2, 2, T_rem, 8)
+            k0 = k0 / k0.norm(dim=-1, keepdim=True)
+            v0 = torch.randn(2, 4, T_rem, 12)
+            g0 = -torch.rand(2, 4, T_rem) * 0.2
+            b0 = torch.rand(2, 4, T_rem) * 0.5
+            for lo_cache in (False, True):
+                ref_g = gdn_ops.gdn_wy_precompute(k0, v0, g0, b0, last_only=lo_cache)
+                mps_g = gdn_ops.gdn_wy_precompute(
+                    k0.to(dev), v0.to(dev), g0.to(dev), b0.to(dev), last_only=lo_cache
+                )
+                for lo_q in ((True,) if lo_cache else (False, True)):
+                    y_ref = gdn_ops.gdn_wy_query(q0, ref_g, last_only=lo_q)
+                    q_m = q0.to(dev).requires_grad_(True)
+                    y_m = gdn_ops.gdn_wy_query(q_m, mps_g, last_only=lo_q)
+                    assert torch.allclose(y_m.detach().cpu(), y_ref, atol=1e-4, rtol=1e-4)
+                    y_m.square().sum().backward()
+                    assert q_m.grad is not None and torch.isfinite(q_m.grad).all()

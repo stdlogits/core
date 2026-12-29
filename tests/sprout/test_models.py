@@ -3337,6 +3337,96 @@ def test_whole_sprout_audit_r1_blocks_and_hf() -> None:
             assert torch.allclose(pm.grad.cpu(), pc.grad, atol=3e-3, rtol=3e-3), f"mismatch {n}"
 
 
+def test_adversarial_r1_beam_search_and_mps_forward_ad() -> None:
+    from sprout.blocks import BTGAAttention, RMSNorm
+    from sprout.hf import SproutAttention, SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(912)
+    # 1. SproutCache supports beam search (num_beams > 1) with use_cache=True matching use_cache=False.
+    cfg = SproutConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        routing_block_size=2,
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    prompt = torch.randint(1, 32, (2, 4))
+    gen_cached = cast(torch.Tensor, cast(Any, lm).generate(
+        prompt, max_new_tokens=3, num_beams=2, do_sample=False, use_cache=True, pad_token_id=0
+    ))
+    gen_uncached = cast(torch.Tensor, cast(Any, lm).generate(
+        prompt, max_new_tokens=3, num_beams=2, do_sample=False, use_cache=False, pad_token_id=0
+    ))
+    assert torch.equal(gen_cached, gen_uncached)
+
+    # 2. MPS forward-AD / torch.func.jvp for SproutAttention, BTGAAttention (T > 32), and dual-weight RMSNorm.
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        cfg_attn = SproutConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            head_dim=8,
+            routing_block_size=1,
+            layer_types=["full_attention"],
+        )
+        sa = SproutAttention(cfg_attn, 0).to(dev)
+        x8 = torch.randn(1, 8, 16, device=dev)
+        jvp_sa = torch.func.jvp(lambda t: sa(t)[0], (x8,), (torch.ones_like(x8),))
+        assert torch.isfinite(cast(torch.Tensor, jvp_sa[1])).all()
+
+        btga = BTGAAttention(16, n_heads=2, causal=True).to(dev)
+        x33 = torch.randn(1, 33, 16, device=dev)
+        jvp_btga = torch.func.jvp(btga, (x33,), (torch.ones_like(x33),))
+        assert torch.isfinite(cast(torch.Tensor, jvp_btga[1])).all()
+
+        rn = RMSNorm(16).to(dev)
+        x4 = torch.randn(1, 4, 16, device=dev)
+        with torch.autograd.forward_ad.dual_level():
+            old_w = rn.weight
+            assert old_w is not None
+            cast(Any, rn._parameters)["weight"] = torch.autograd.forward_ad.make_dual(
+                old_w.detach(), torch.ones_like(old_w)
+            )
+            try:
+                out_d = rn(x4)
+                _, tang = torch.autograd.forward_ad.unpack_dual(out_d)
+                assert tang is not None and torch.isfinite(tang).all()
+            finally:
+                rn._parameters["weight"] = old_w
+
+    # 3. Read-only SproutCache.crop raises RuntimeError; custom autograd functions accept inference_mode inputs.
+    from sprout.blocks import BlockRouter
+    from sprout.hf import SproutCache, _chunked_shifted_cross_entropy
+
+    c_ro = SproutCache(2)
+    c_ro.update(torch.randn(2, 2, 5, 8), torch.randn(2, 2, 5, 8), 0)
+    ro = c_ro._readonly_view()
+    with pytest.raises(RuntimeError, match="read-only"):
+        ro.crop(2)
+    with pytest.raises(RuntimeError, match="read-only"):
+        ro.crop(0)
+
+    logits_ce = torch.randn(2, 10, 32, requires_grad=True)
+    with torch.inference_mode():
+        labels_inf = torch.randint(0, 32, (2, 10))
+    _chunked_shifted_cross_entropy(logits_ce, labels_inf, chunk_size=2).backward()
+    assert logits_ce.grad is not None and torch.isfinite(logits_ce.grad).all()
+
+    br_big = BlockRouter(64, 3)
+    with torch.inference_mode():
+        srcs_inf = [torch.randn(2, 3000, 64) for _ in range(3)]
+    br_big(srcs_inf).sum().backward()
+    assert br_big.query.grad is not None and torch.isfinite(br_big.query.grad).all()
+
+
 
 
 

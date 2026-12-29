@@ -20,6 +20,7 @@ from torch import nn
 from torch.nn.modules import module as _nn_module
 
 from ._device import (
+    clone_if_inference as _clone_if_inference,
     disable_autocast as _disable_autocast,
     is_functorch_or_forward_ad as _is_functorch_or_forward_ad,
     work_dtype,
@@ -43,7 +44,7 @@ from .kda_ops import (
 DECAY_STEP_RANGE: tuple[float, float] = (1e-3, 1e-1)
 _FUSE_LINEAR_MAX_DIM: int = 128
 _STACKED_ROUTER_MAX_ELEMENTS: int = 512 * 1024
-_STACKED_ROUTER_MAX_LOWP_ELEMENTS: int = 256 * 1024
+_STACKED_ROUTER_MPS_MAX_ELEMENTS: int = 2 * 1024 * 1024
 
 
 def _has_global_hooks() -> bool:
@@ -170,11 +171,11 @@ class RMSNorm(nn.Module):
         if self.weight is None:
             return F.rms_norm(x, (self.dim,), None, self.eps)
         if self.weight.dtype == x.dtype:
-            if x.device.type == "mps" and _is_functorch_or_forward_ad(x):
+            if x.device.type == "mps" and _is_functorch_or_forward_ad(x, self.weight):
                 return F.rms_norm(x, (self.dim,), None, self.eps) * self.weight
             return F.rms_norm(x, (self.dim,), self.weight, self.eps)
         w_dt = work_dtype(x.dtype)
-        if x.device.type == "mps" and _is_functorch_or_forward_ad(x):
+        if x.device.type == "mps" and _is_functorch_or_forward_ad(x, self.weight):
             return (F.rms_norm(x.to(w_dt), (self.dim,), None, self.eps) * self.weight.to(w_dt)).to(
                 x.dtype
             )
@@ -385,8 +386,15 @@ def _block_router_fwd_core(
     ctx.eps = eps
     ctx.has_bias = bias is not None
     ctx.bias_dtype = None if bias is None else bias.dtype
-    bias_save = query.new_empty(0) if bias is None else bias
-    ctx.save_for_backward(query, bias_save, dots, inv_rms, weights, *sources)
+    bias_save = query.new_empty(0) if bias is None else _clone_if_inference(bias)
+    ctx.save_for_backward(
+        _clone_if_inference(query),
+        bias_save,
+        dots,
+        inv_rms,
+        weights,
+        *(_clone_if_inference(s) for s in sources),
+    )
     return routed, weights
 
 
@@ -664,7 +672,7 @@ class BlockRouter(nn.Module):
             w_dt = work_dtype(s0.dtype)
             total_els = s0.numel() * self.n_sources
             if (s0.dtype == w_dt and total_els <= _STACKED_ROUTER_MAX_ELEMENTS) or (
-                s0.device.type == "mps" and total_els <= _STACKED_ROUTER_MAX_LOWP_ELEMENTS
+                s0.device.type == "mps" and total_els <= _STACKED_ROUTER_MPS_MAX_ELEMENTS
             ):
                 qw = self.query if self.query.dtype == w_dt else self.query.to(w_dt)
                 bw = self.bias if self.bias.dtype == w_dt else self.bias.to(w_dt)
@@ -691,7 +699,10 @@ class BlockRouter(nn.Module):
             qw = self.query if self.query.dtype == w_dt else self.query.to(w_dt)
             bw = self.bias if self.bias.dtype == w_dt else self.bias.to(w_dt)
             lead_numel = s0.numel() // max(1, s0.shape[-1])
-            if s0.ndim >= 2 and s0.shape[-2] == 1 and lead_numel <= 64:
+            total_els = s0.numel() * self.n_sources
+            if (s0.ndim >= 2 and s0.shape[-2] == 1 and lead_numel <= 64) or (
+                s0.device.type == "mps" and total_els <= _STACKED_ROUTER_MPS_MAX_ELEMENTS
+            ):
                 out, weights = _route_impl_stacked(qw, bw, self.eps, sources, source_inv_rms)
             elif source_inv_rms is not None:
                 out, weights = _route_impl_cached(qw, bw, self.eps, sources, source_inv_rms)
@@ -911,8 +922,8 @@ class BTGAAttention(nn.Module):
             v_h = v_f.view(B, T, H_kv, D_h).transpose(1, 2)
             attn_gate = torch.sigmoid(g_pre.to(w_dt)).to(attn_dt)
 
-            use_eager_attn = (x.device.type == "mps" and T <= 32) or (
-                x.device.type == "cpu" and _is_functorch_or_forward_ad(q_h_w, k_h_w, v_h)
+            use_eager_attn = (x.device.type == "mps" and T <= 32) or _is_functorch_or_forward_ad(
+                q_h_w, k_h_w, v_h
             )
             if use_eager_attn:
                 with _disable_autocast(x.device):

@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ._device import (
+    clone_if_inference,
     disable_autocast as _disable_autocast,
     is_functorch_or_forward_ad,
     work_dtype,
@@ -385,12 +386,15 @@ class _ChunkedShiftedCrossEntropyFn(torch.autograd.Function):
     ) -> torch.Tensor:
         B, T, V = logits.shape
         w_dt = work_dtype(logits.dtype)
-        labels_shift = labels[:, 1:].to(device=logits.device, dtype=torch.long)
+        logits_save = clone_if_inference(logits)
+        labels_shift = clone_if_inference(
+            labels[:, 1:].to(device=logits.device, dtype=torch.long)
+        )
         ctx.ignore_index = ignore_index
         ctx.chunk_size = chunk_size
         if B == 0 or T <= 1:
             total_valid = torch.zeros((), dtype=torch.long, device=logits.device)
-            ctx.save_for_backward(logits, labels_shift, total_valid)
+            ctx.save_for_backward(logits_save, labels_shift, total_valid)
             return torch.full((), float("nan"), dtype=w_dt, device=logits.device)
 
         Tm1 = T - 1
@@ -407,7 +411,7 @@ class _ChunkedShiftedCrossEntropyFn(torch.autograd.Function):
                 loss_sum = loss_sum + F.cross_entropy(
                     chunk_l, chunk_y, ignore_index=ignore_index, reduction="sum"
                 )
-        ctx.save_for_backward(logits, labels_shift, total_valid)
+        ctx.save_for_backward(logits_save, labels_shift, total_valid)
         return loss_sum / total_valid.to(w_dt)
 
     @staticmethod
@@ -483,9 +487,12 @@ def _chunked_shifted_cross_entropy(
             labels[:, 1:].to(device=logits.device, dtype=torch.long).reshape(-1),
             ignore_index=ignore_index,
         )
-    if B > 0 and T > 1 and logits.dtype == w_dt and B * (T - 1) <= eff_chunk:
+    if B > 0 and T > 1 and B * (T - 1) <= eff_chunk:
+        logits_s = logits[:, :-1, :]
+        if logits_s.dtype != w_dt:
+            logits_s = logits_s.to(w_dt)
         return F.cross_entropy(
-            logits[:, :-1, :].reshape(-1, V),
+            logits_s.reshape(-1, V),
             labels[:, 1:].to(device=logits.device, dtype=torch.long).reshape(-1),
             ignore_index=ignore_index,
         )
@@ -587,6 +594,8 @@ class SproutCache:
         states cleanly; non-zero crops raise ``ValueError`` because recurrent states cannot be
         rewound without recomputing from the prefix.
         """
+        if self.readonly:
+            raise RuntimeError("Cannot modify a read-only SproutCache")
         cur_len = self.get_seq_length()
         if max_length < 0:
             max_length = max(0, cur_len + max_length)
@@ -722,6 +731,55 @@ class SproutCache:
         self.value_cache[layer_idx] = v_view
         return k_view, v_view
 
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        """Repeat and interleave cached KV, conv, and recurrent states along batch dim 0."""
+        if self.readonly:
+            raise RuntimeError("Cannot modify a read-only SproutCache")
+        if repeats == 1:
+            return
+        for idx in range(len(self.key_cache)):
+            kc = self.key_cache[idx]
+            vc = self.value_cache[idx]
+            if kc is not None and vc is not None:
+                self.key_cache[idx] = kc.repeat_interleave(repeats, dim=0)
+                self.value_cache[idx] = vc.repeat_interleave(repeats, dim=0)
+                self._k_bufs[idx] = None
+                self._v_bufs[idx] = None
+            cs = self.conv_states[idx]
+            if cs is not None:
+                self.conv_states[idx] = cs.repeat_interleave(repeats, dim=0).contiguous()
+            rs = self.recurrent_states[idx]
+            if rs is not None:
+                self.recurrent_states[idx] = rs.repeat_interleave(repeats, dim=0).contiguous()
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        """Select batch indices across cached KV, conv, and recurrent states (for beam search)."""
+        if self.readonly:
+            raise RuntimeError("Cannot modify a read-only SproutCache")
+        for idx in range(len(self.key_cache)):
+            kc = self.key_cache[idx]
+            vc = self.value_cache[idx]
+            if kc is not None and vc is not None:
+                dev_idx = indices.to(device=kc.device)
+                self.key_cache[idx] = kc.index_select(0, dev_idx)
+                self.value_cache[idx] = vc.index_select(0, dev_idx)
+                self._k_bufs[idx] = None
+                self._v_bufs[idx] = None
+            cs = self.conv_states[idx]
+            if cs is not None:
+                self.conv_states[idx] = cs.index_select(
+                    0, indices.to(device=cs.device)
+                ).contiguous()
+            rs = self.recurrent_states[idx]
+            if rs is not None:
+                self.recurrent_states[idx] = rs.index_select(
+                    0, indices.to(device=rs.device)
+                ).contiguous()
+
+    def reorder_cache(self, beam_idx: torch.Tensor) -> None:
+        """Reorder cached states in-place for beam search."""
+        self.batch_select_indices(beam_idx)
+
 
 class SproutAttention(nn.Module):
     """Causal NoPE (Bilinear) Triply Gated Attention (TGA / bTGA) with HF state-dict keys."""
@@ -800,7 +858,7 @@ class SproutAttention(nn.Module):
         need_weights = (
             output_attentions
             or attn_impl.startswith("eager")
-            or (q.device.type == "cpu" and is_functorch_or_forward_ad(q, k, v))
+            or is_functorch_or_forward_ad(q, k, v)
         )
         if not need_weights:
             if attention_mask is not None:
@@ -1953,24 +2011,6 @@ class SproutForCausalLM(SproutPreTrainedModel, GenerationMixin):
         use_return_dict = (
             bool(self.config.return_dict) if return_dict is None else bool(return_dict)
         )
-        if (
-            attention_mask is not None
-            and attention_mask.ndim == 2
-            and cache is None
-            and past_key_values is None
-            and not torch.compiler.is_compiling()
-        ):
-            seq_len = (
-                inputs_embeds.shape[1]
-                if inputs_embeds is not None
-                else (input_ids.shape[1] if input_ids is not None else 0)
-            )
-            if (
-                seq_len > 0
-                and not (seq_len == 1 and attention_mask.device.type == "mps")
-                and _is_all_ones_mask_2d(attention_mask, seq_len)
-            ):
-                attention_mask = None
         out = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,

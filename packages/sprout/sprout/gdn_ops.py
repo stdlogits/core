@@ -161,12 +161,19 @@ def fla_conv_available() -> bool:
     return _fla_causal_conv1d is not None
 
 
-def should_use_fla_gdn(device: torch.device, seq_len: int, head_dim: int) -> bool:
-    """Dispatch to FLA on CUDA at shapes (1 <= T, K <= 256, T >= 32 or K >= 32) where it beats WY."""
+def should_use_fla_gdn(
+    device: torch.device,
+    seq_len: int,
+    head_dim: int,
+    *,
+    v_head_dim: int | None = None,
+) -> bool:
+    """Dispatch to FLA on CUDA at shapes (1 <= T, K/V <= 256, T >= 32 or K >= 32) where it beats WY."""
     return (
         device.type == "cuda"
         and seq_len >= 1
         and head_dim <= _GDN_FLA_MAX_HEAD_DIM
+        and (v_head_dim is None or v_head_dim <= _GDN_FLA_MAX_HEAD_DIM)
         and (seq_len >= 32 or head_dim >= 32)
         and fla_gdn_available()
     )
@@ -208,6 +215,8 @@ def gdn_tril_mask(
     size: int, device: torch.device, dtype: torch.dtype = torch.float32
 ) -> torch.Tensor:
     """Cached lower-triangular mask ``[size, size]`` for WY GDN chunks."""
+    if torch.compiler.is_compiling():
+        return torch.tril(torch.ones((size, size), dtype=dtype, device=device), diagonal=0)
     key = (device, dtype)
     cached = _GDN_TRIL_CACHE.get(key)
     if cached is None or cached.shape[0] < size:
@@ -221,6 +230,8 @@ def gdn_tril_mask(
 
 def causal_mask(size: int, device: torch.device) -> torch.Tensor:
     """Cached strict upper-triangular boolean causal mask ``[size, size]``."""
+    if torch.compiler.is_compiling():
+        return torch.triu(torch.ones((size, size), dtype=torch.bool, device=device), diagonal=1)
     cached = _CAUSAL_MASK_CACHE.get(device)
     if cached is None or cached.shape[0] < size:
         with torch.inference_mode(False), torch.no_grad():
@@ -319,12 +330,18 @@ def causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         and should_use_fla_conv(x.device, T, K, head_dim=x.shape[-1], fused_l2norm=False)
     ):
         return cast(torch.Tensor, _fla_conv_call(x, w2.to(x.dtype)))
-    if x.device.type == "cuda" or (
-        x.device.type == "mps"
-        and not (
-            K <= 4
-            and torch.is_grad_enabled()
-            and (x.requires_grad or w2.requires_grad)
+    if (
+        x.device.type == "cuda"
+        or (x.device.type == "cpu" and K > 4)
+        or (
+            x.device.type == "mps"
+            and not (
+                K <= 4
+                and (
+                    (torch.is_grad_enabled() and (x.requires_grad or w2.requires_grad))
+                    or x.dtype == torch.bfloat16
+                )
+            )
         )
     ):
         return F.conv1d(
@@ -396,14 +413,19 @@ def causal_depthwise_conv_stateful(
                 new_state = new_state.detach()
         return out, new_state
 
-    use_lag_sum = x.device.type == "cpu" or (
+    use_lag_sum = (x.device.type == "cpu" and K <= 4) or (
         x.device.type == "mps"
         and K <= 4
-        and torch.is_grad_enabled()
         and (
-            x.requires_grad
-            or w2.requires_grad
-            or (conv_state is not None and conv_state.requires_grad)
+            (
+                torch.is_grad_enabled()
+                and (
+                    x.requires_grad
+                    or w2.requires_grad
+                    or (conv_state is not None and conv_state.requires_grad)
+                )
+            )
+            or x.dtype == torch.bfloat16
         )
     )
     if use_lag_sum:
@@ -895,10 +917,11 @@ def _gdn_recurrence_sequential_impl(
         final_state = state.view(B, H_v, D_k, D_v) if output_final_state else None
         return out.to(q_h.dtype), final_state
 
-    if rep == 1:
+    if rep == 1 or k_w.device.type == "cpu":
         BH = B * H_v
-        ks = k_w.reshape(BH, T, D_k).unbind(1)
-        bks = (b_w.unsqueeze(-1) * k_w).reshape(BH, T, D_k).unbind(1)
+        k_v = k_w if rep == 1 else k_w.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
+        ks = k_v.reshape(BH, T, D_k).unbind(1)
+        bks = (b_w.unsqueeze(-1) * k_v).reshape(BH, T, D_k).unbind(1)
         vs = v_w.reshape(BH, T, D_v).unbind(1)
         alphas = a_w.reshape(BH, T, 1, 1).unbind(1)
 
@@ -916,14 +939,20 @@ def _gdn_recurrence_sequential_impl(
                 state = state * alphas[t]
                 res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
                 state = state + torch.bmm(bks[t].unsqueeze(2), res)
-            q_last = q_w[:, :, -1:].reshape(BH, 1, D_k)
+            q_last_raw = q_w[:, :, -1:]
+            q_last = (
+                q_last_raw.reshape(BH, 1, D_k)
+                if rep == 1
+                else q_last_raw.unsqueeze(2).expand(B, H_k, rep, 1, D_k).reshape(BH, 1, D_k)
+            )
             out = torch.bmm(q_last, state).view(B, H_v, 1, D_v)
             if not return_bhtd:
                 out = out.transpose(1, 2)
             final_state = state.view(B, H_v, D_k, D_v) if output_final_state else None
             return out.to(q_h.dtype), final_state
 
-        qs = q_w.reshape(BH, T, D_k).unbind(1)
+        q_v = q_w if rep == 1 else q_w.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
+        qs = q_v.reshape(BH, T, D_k).unbind(1)
         outputs: list[torch.Tensor] = []
         for t in range(T):
             state = state * alphas[t]
@@ -1184,6 +1213,17 @@ def _gdn_wy_precompute_impl(
             tail_chunk=chunk_s,
         )
 
+    # On MPS, zero-pad remainder chunks (T % chunk_size != 0) to a multiple of chunk_size so
+    # precompute and query avoid distinct rem-sized bmm shapes on MPS's 15-entry bmm cache.
+    T_orig = T
+    if k_h.device.type == "mps" and T % chunk_size != 0:
+        pad = chunk_size - (T % chunk_size)
+        k_w = F.pad(k_w, (0, 0, 0, pad))
+        v_w = F.pad(v_w, (0, 0, 0, pad))
+        g_w = F.pad(g_w, (0, pad))
+        b_w = F.pad(b_w, (0, pad))
+        T = T + pad
+
     nc = T // chunk_size
     rem = T - nc * chunk_size
     t_full = nc * chunk_size
@@ -1297,7 +1337,7 @@ def _gdn_wy_precompute_impl(
         B=B,
         H_k=H_k,
         H_v=H_v,
-        T=T,
+        T=T_orig,
         D_k=D_k,
         D_v=D_v,
         dtype=w_dt,
@@ -1445,17 +1485,31 @@ def _gdn_wy_query_impl(
     parts: list[torch.Tensor] = []
     t_full = cache.n_full * cache.chunk_size
     if cache.full_chunks is not None:
-        qc_full_k = q_w[:, :, :t_full].reshape(B * H_k * cache.n_full, cache.chunk_size, D_k)
-        oc_full = _eval_gdn_wy_chunk_query(
-            qc_full_k,
-            cache.full_chunks,
-            B=B,
-            H_k=H_k,
-            rep=rep,
-            nc=cache.n_full,
-            need_grad=need_grad,
-        )
-        parts.append(oc_full.view(B, cache.H_v, t_full, cache.D_v))
+        if t_full > T_q:
+            q_pad = F.pad(q_w, (0, 0, 0, t_full - T_q))
+            qc_full_k = q_pad.reshape(B * H_k * cache.n_full, cache.chunk_size, D_k)
+            oc_full = _eval_gdn_wy_chunk_query(
+                qc_full_k,
+                cache.full_chunks,
+                B=B,
+                H_k=H_k,
+                rep=rep,
+                nc=cache.n_full,
+                need_grad=need_grad,
+            )
+            parts.append(oc_full.view(B, cache.H_v, t_full, cache.D_v)[:, :, :T_q])
+        else:
+            qc_full_k = q_w[:, :, :t_full].reshape(B * H_k * cache.n_full, cache.chunk_size, D_k)
+            oc_full = _eval_gdn_wy_chunk_query(
+                qc_full_k,
+                cache.full_chunks,
+                B=B,
+                H_k=H_k,
+                rep=rep,
+                nc=cache.n_full,
+                need_grad=need_grad,
+            )
+            parts.append(oc_full.view(B, cache.H_v, t_full, cache.D_v))
     if cache.tail_chunk is not None:
         rem = T_q - t_full
         qc_tail_k = q_w[:, :, t_full:].reshape(B * H_k, rem, D_k)
@@ -1665,6 +1719,26 @@ def _gdn_recurrence_wy_impl(
 
     # Multi-chunk UT/WY path: batch all full chunks' Gram + triangular solves + output matmuls,
     # keeping only the tiny inter-chunk state loop with .unbind(1) (O(nc) backward).
+    # On MPS, zero-pad remainder chunks (T % chunk_size != 0) to a multiple of chunk_size so
+    # the tail never introduces distinct rem-sized bmm shapes that evict MPS's 15-entry bmm cache
+    # (which causes 2-12x slowdowns). Padded tokens have decay=0 (exp=1), beta=0, k=0, v=0, so
+    # both out[:, :, :T_orig] and final_state (and all gradients) are mathematically identical.
+    T_orig = T
+    padded_rem = False
+    q_last_override: torch.Tensor | None = None
+    if q_h.device.type == "mps" and T % chunk_size != 0:
+        pad = chunk_size - (T % chunk_size)
+        if eff_last_only:
+            q_last_override = q_w[:, :, -1:]
+        else:
+            q_w = F.pad(q_w, (0, 0, 0, pad))
+        k_w = F.pad(k_w, (0, 0, 0, pad))
+        v_w = F.pad(v_w, (0, 0, 0, pad))
+        g_w = F.pad(g_w, (0, pad))
+        b_w = F.pad(b_w, (0, pad))
+        T = T + pad
+        padded_rem = True
+
     state: torch.Tensor | None = (
         clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt)).reshape(BH, D_k, D_v)
         if initial_state is not None
@@ -1784,7 +1858,7 @@ def _gdn_recurrence_wy_impl(
             st_in = state
             u_i = U_v_steps[i] if st_in is None else (U_v_steps[i] - torch.bmm(W_k_steps[i], st_in))
             if rem == 0 and i == nc - 1:
-                qc_last = q_w[:, :, -1:]
+                qc_last = q_last_override if q_last_override is not None else q_w[:, :, -1:]
                 qc_last3 = (
                     qc_last.reshape(BH, 1, D_k)
                     if rep == 1
@@ -1872,7 +1946,9 @@ def _gdn_recurrence_wy_impl(
 
     out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
     if slice_last:
-        out_h = out_h[:, :, -1:]
+        out_h = out_h[:, :, T_orig - 1 : T_orig] if padded_rem else out_h[:, :, -1:]
+    elif padded_rem and not eff_last_only:
+        out_h = out_h[:, :, :T_orig]
     if not return_bhtd:
         out_h = out_h.transpose(1, 2)
     final_state_out = (
@@ -1940,6 +2016,7 @@ def gdn_recurrence(
             dt_bias,
             initial_state,
         )
+        and D_v <= _GDN_FLA_MAX_HEAD_DIM
         and should_use_fla_gdn(k_h.device, T, D)
         and (
             decay_h is not None

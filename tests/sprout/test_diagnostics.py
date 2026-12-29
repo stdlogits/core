@@ -667,3 +667,51 @@ def test_diagnostics_whole_sprout_audit_r1_fixes() -> None:
         ug_m = unroll_bgdn(qm, km, vm, gm, bm)
         uk_m = unroll_bkda(qm, km, vm, gm.unsqueeze(-1).expand_as(qm), bm)
         assert torch.isfinite(ug_m.o_raw).all() and torch.isfinite(uk_m.o_raw).all()
+
+    # 6. Empty D_k == 0 / D == 0 guards & positive non-monotonic g > 0 stability in unroll_{bgdn,bkda}.
+    u0 = unroll_bkda(
+        torch.empty(1, 1, 5, 0),
+        torch.empty(1, 1, 5, 0),
+        torch.empty(1, 1, 5, 4),
+        torch.empty(1, 1, 5, 0),
+        torch.ones(1, 1, 5),
+        scale=1.0,
+    )
+    assert bkda_slot_to_ov_energy(u0).shape == (1, 0, 4)
+    st0 = bilinear_matrix_stats(torch.empty(2, 0, 0))
+    assert len(st0) == 11 and all(math.isnan(v) for v in st0.values())
+
+    g_pos = torch.zeros(1, 1, 64)
+    g_pos[:, :, 0:16] = -3.0
+    g_pos[:, :, 16:32] = 6.0
+    g_pos[:, :, 32:64] = -3.0
+    qp = torch.randn(1, 1, 64, 4) * 0.1
+    kp = torch.randn(1, 1, 64, 4) * 0.1
+    kp[:, :, :32] = 0.0
+    vp = torch.randn(1, 1, 64, 4) * 0.1
+    vp[:, :, :32] = 0.0
+    bp = torch.ones(1, 1, 64)
+    ug_p = unroll_bgdn(qp, kp, vp, g_pos, bp, scale=1.0)
+    uk_p = unroll_bkda(qp, kp, vp, g_pos.unsqueeze(-1).expand_as(qp).clone(), bp, scale=1.0)
+    assert torch.isfinite(ug_p.o_raw).all() and torch.isfinite(uk_p.o_raw).all()
+
+    # 7. Default scale=None with D == 0 / D_k == 0 does not raise ZeroDivisionError.
+    rms0, sgn0 = btga_pair_credits(
+        torch.empty(1, 4, 2, 0), torch.empty(1, 4, 2, 0), torch.full((1, 2, 4, 4), 0.25)
+    )
+    assert rms0.shape == (2, 0, 0) and sgn0.shape == (2, 0, 0)
+    ug0 = unroll_bgdn(
+        torch.empty(1, 1, 4, 0),
+        torch.empty(1, 1, 4, 0),
+        torch.randn(1, 1, 4, 4),
+        -torch.rand(1, 1, 4),
+        torch.rand(1, 1, 4),
+    )
+    uk0 = unroll_bkda(
+        torch.empty(1, 1, 4, 0),
+        torch.empty(1, 1, 4, 0),
+        torch.randn(1, 1, 4, 4),
+        -torch.rand(1, 1, 4, 0),
+        torch.rand(1, 1, 4),
+    )
+    assert ug0.o_raw.shape == (1, 4, 1, 4) and uk0.o_raw.shape == (1, 4, 1, 4)

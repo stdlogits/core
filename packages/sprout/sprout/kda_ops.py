@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import math
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -29,7 +28,7 @@ from ._device import (
 from .gdn_ops import _fn_params, _has_params, _resolve_gva_heads, gdn_tril_mask
 
 KDA_WY_CHUNK_SIZE = 64
-_KDA_SAFE_SPAN = 64.0  # exp(+-32) ~ 7.9e13; exp(64) ~ 6.2e27 << FP32 max (3.4e38).
+_KDA_SAFE_SPAN = 75.0  # exp(+-37.5) ~ 1.9e16; exp(75) ~ 3.7e32 << FP32 max (3.4e38).
 _KDA_FLA_MAX_HEAD_DIM = 256
 _KDA_SAFE_GATE_MIN_LOWER_BOUND = -5.0
 _KDA_RECOMPUTE_GRAM_MIN_NUMEL = 32768
@@ -50,7 +49,7 @@ def _validate_lower_bound(
 ) -> None:
     if lower_bound is None:
         return
-    if not math.isfinite(lower_bound) or lower_bound >= 0.0:
+    if not (float("-inf") < lower_bound < 0.0):
         raise ValueError(f"{name} must be a finite number < 0 when provided, got {lower_bound}")
     if safe_gate and lower_bound < _KDA_SAFE_GATE_MIN_LOWER_BOUND:
         raise ValueError(
@@ -123,12 +122,19 @@ def fla_kda_available() -> bool:
     return _fla_chunk_kda is not None
 
 
-def should_use_fla_kda(device: torch.device, seq_len: int, head_dim: int) -> bool:
+def should_use_fla_kda(
+    device: torch.device,
+    seq_len: int,
+    head_dim: int,
+    *,
+    v_head_dim: int | None = None,
+) -> bool:
     """Dispatch to FLA KDA on CUDA at supported shapes where it beats pure PyTorch."""
     return (
         device.type == "cuda"
         and seq_len >= 1
         and head_dim <= _KDA_FLA_MAX_HEAD_DIM
+        and (v_head_dim is None or v_head_dim <= _KDA_FLA_MAX_HEAD_DIM)
         and (seq_len >= 16 or head_dim >= 32)
         and fla_kda_available()
     )
@@ -419,6 +425,11 @@ _KDA_MPS_MERGE_IDX_CACHE: dict[tuple[int, int, torch.device], torch.Tensor] = {}
 
 
 def _kda_mps_blk_mask(C: int, leaf: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        idx = torch.arange(C, device=device)
+        row = idx[:, None]
+        col = idx[None, :]
+        return ((row // leaf == col // leaf) & (row >= col)).to(dtype)
     key = (C, leaf, device, dtype)
     mask = _KDA_MPS_BLK_MASK_CACHE.get(key)
     if mask is None:
@@ -432,6 +443,12 @@ def _kda_mps_blk_mask(C: int, leaf: int, device: torch.device, dtype: torch.dtyp
 
 
 def _kda_mps_leaf2_idx(C: int, device: torch.device) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        k = torch.arange(C // 2, device=device, dtype=torch.long) * 2
+        off = torch.tensor((0, 1), device=device, dtype=torch.long)
+        rows = k[:, None, None] + off[None, :, None]
+        cols = k[:, None, None] + off[None, None, :]
+        return (rows * C + cols).reshape(-1)
     key = (C, device)
     idx = _KDA_MPS_LEAF2_IDX_CACHE.get(key)
     if idx is None:
@@ -446,6 +463,13 @@ def _kda_mps_leaf2_idx(C: int, device: torch.device) -> torch.Tensor:
 
 
 def _kda_mps_merge_idx(C: int, s: int, device: torch.device) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        nb = C // (2 * s)
+        k = torch.arange(nb, device=device, dtype=torch.long)
+        off = torch.arange(s, device=device, dtype=torch.long)
+        rows = (2 * k + 1)[:, None, None] * s + off[None, :, None]
+        cols = (2 * k)[:, None, None] * s + off[None, None, :]
+        return (rows * C + cols).reshape(-1)
     key = (C, s, device)
     idx = _KDA_MPS_MERGE_IDX_CACHE.get(key)
     if idx is None:
@@ -518,7 +542,13 @@ class _MidpointGramFn(torch.autograd.Function):
         ctx.has_q = q is not None
         ctx.block_size = block_size
         empty = a.new_empty(0)
-        ctx.save_for_backward(a, G, mid, empty if b is None else b, empty if q is None else q)
+        ctx.save_for_backward(
+            _clone_if_inference(a),
+            _clone_if_inference(G),
+            _clone_if_inference(mid),
+            empty if b is None else _clone_if_inference(b),
+            empty if q is None else _clone_if_inference(q),
+        )
         return ab, qb
 
     @staticmethod
@@ -852,8 +882,24 @@ def _kda_gram_hier(
         return empty, (empty if q is not None else None)
     if C <= 2:
         return _kda_gram_leaf2(a, b, G, q)
+    if leaf >= C:
+        return _kda_gram_midpoint(a, b, G, q, monotonic=monotonic)
     if (C & (C - 1)) == 0:
         return _kda_gram_hier_pow2(a, b, G, q, leaf=leaf, monotonic=monotonic)
+
+    C_pad = 1 << (C - 1).bit_length()
+    if monotonic and (a.device.type == "mps" or (C >= 30 and 4 * C >= 3 * C_pad)):
+        # Pad non-pow2 C up to the next power of two so MPS routes through the single-shape
+        # `_kda_gram_hier_pow2_mps` kernel (avoiding 15-entry bmm cache cliffs) and high-fill
+        # CPU lengths (e.g. C=31/48/63) avoid deep popcount(C) recursive bit-splits.
+        pad = C_pad - C
+        a_p = F.pad(a, (0, 0, 0, pad))
+        b_p = a_p if b is a else F.pad(b, (0, 0, 0, pad))
+        q_p = None if q is None else F.pad(q, (0, 0, 0, pad))
+        G_p = torch.cat((G, G[:, -1:].detach().expand(-1, pad, -1)), dim=1)
+        eff_leaf = 1 << (max(2, leaf).bit_length() - 1)
+        ab_p, qb_p = _kda_gram_hier_pow2(a_p, b_p, G_p, q_p, leaf=eff_leaf, monotonic=True)
+        return ab_p[:, :C, :C], (None if qb_p is None else qb_p[:, :C, :C])
 
     # Split at largest power-of-2 < C so the left half hits the batched power-of-2 path directly.
     m = 1 << (C - 1).bit_length() - 1
@@ -932,6 +978,7 @@ def _pick_adaptive_leaves(
     *,
     gc_list: tuple[torch.Tensor, ...] | None = None,
     lower_bound: float | None = None,
+    prefer_full_leaf: bool = False,
 ) -> tuple[tuple[int, ...], tuple[bool, ...]]:
     """Choose ``(leaves, monotonic_flags)`` for each ``G`` using at most ONE host sync.
 
@@ -963,7 +1010,9 @@ def _pick_adaptive_leaves(
         if static is not None and (
             static >= C
             or (
-                G.device.type == "mps"
+                not prefer_full_leaf
+                and G.device.type == "mps"
+                and (C & (C - 1)) == 0
                 and (static >= C // 2 or (not torch.is_grad_enabled() and static >= 8))
             )
         ):
@@ -1115,11 +1164,11 @@ def _kda_chunk_gram_pair(
         else:
             eff_leaf = leaf
             eff_mono = True if monotonic is None else monotonic
-        # Only checkpoint Gram recomputation when the merge tree has >= 2 levels (eff_leaf <= C // 4),
+        # Only checkpoint Gram recomputation when the merge tree has >= 3 levels (eff_leaf <= C // 8),
         # where intermediate merge tensors actually consume significant activation memory.
         if (
             recompute_bwd
-            and eff_leaf <= C // 4
+            and eff_leaf <= C // 8
             and k.numel() >= _KDA_RECOMPUTE_GRAM_MIN_NUMEL
             and torch.is_grad_enabled()
             and (k.requires_grad or G.requires_grad or (q is not None and q.requires_grad))
@@ -1326,15 +1375,16 @@ def _kda_recurrence_sequential_impl(
         final_state = state.view(B, H_v, D_k, D_v) if output_final_state else None
         return out.to(q_h.dtype), final_state
 
-    if rep == 1:
+    if rep == 1 or k_w.device.type == "cpu":
         BH = B * H_v
-        ks = k_w.reshape(BH, T, D_k).unbind(1)
-        bks = (b_w.unsqueeze(-1) * k_w).reshape(BH, T, D_k).unbind(1)
+        k_v = k_w if rep == 1 else k_w.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
+        ks = k_v.reshape(BH, T, D_k).unbind(1)
+        bks = (b_w.unsqueeze(-1) * k_v).reshape(BH, T, D_k).unbind(1)
         vs = v_w.reshape(BH, T, D_v).unbind(1)
         alphas = a_w.reshape(BH, T, D_k, 1).unbind(1)
 
         if initial_state is not None:
-            st_in = initial_state.to(device=k_w.device, dtype=w_dt)
+            st_in = _clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt))
             state = st_in.reshape(BH, D_k, D_v).clone()
         else:
             state = k_w.new_zeros(BH, D_k, D_v)
@@ -1344,14 +1394,20 @@ def _kda_recurrence_sequential_impl(
                 state = state * alphas[t]
                 res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
                 state = state + torch.bmm(bks[t].unsqueeze(2), res)
-            q_last = q_w[:, :, -1:].reshape(BH, 1, D_k)
+            q_last_raw = q_w[:, :, -1:]
+            q_last = (
+                q_last_raw.reshape(BH, 1, D_k)
+                if rep == 1
+                else q_last_raw.unsqueeze(2).expand(B, H_k, rep, 1, D_k).reshape(BH, 1, D_k)
+            )
             out = torch.bmm(q_last, state).view(B, H_v, 1, D_v)
             if not return_bhtd:
                 out = out.transpose(1, 2)
             final_state = state.view(B, H_v, D_k, D_v) if output_final_state else None
             return out.to(q_h.dtype), final_state
 
-        qs = q_w.reshape(BH, T, D_k).unbind(1)
+        q_v = q_w if rep == 1 else q_w.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
+        qs = q_v.reshape(BH, T, D_k).unbind(1)
         outputs: list[torch.Tensor] = []
         for t in range(T):
             state = state * alphas[t]
@@ -1574,7 +1630,7 @@ def _kda_wy_precompute_impl(
         bc_s = b_w.reshape(BH, T)
         G_s = gc_s.cumsum(dim=1)
         (leaf_s,), (mono_s,) = _pick_adaptive_leaves(
-            (G_s,), gc_list=(gc_s,), lower_bound=lower_bound
+            (G_s,), gc_list=(gc_s,), lower_bound=lower_bound, prefer_full_leaf=True
         )
         kk_s, e_pos_s, k_neg_t_s = _build_wy_chunk_gram_k(kc_s, G_s, leaf_s, monotonic=mono_s)
         M_s = bc_s.unsqueeze(-1) * kk_s
@@ -1634,6 +1690,17 @@ def _kda_wy_precompute_impl(
             tail_chunk=chunk_s,
         )
 
+    # On MPS, zero-pad remainder chunks (T % chunk_size != 0) to a multiple of chunk_size so
+    # precompute and query avoid distinct rem-sized bmm shapes on MPS's 15-entry bmm cache.
+    T_orig = T
+    if k_h.device.type == "mps" and T % chunk_size != 0:
+        pad = chunk_size - (T % chunk_size)
+        k_v = F.pad(k_v, (0, 0, 0, pad))
+        v_w = F.pad(v_w, (0, 0, 0, pad))
+        g_w = F.pad(g_w, (0, 0, 0, pad))
+        b_w = F.pad(b_w, (0, pad))
+        T = T + pad
+
     nc = T // chunk_size
     rem = T - nc * chunk_size
     t_full = nc * chunk_size
@@ -1651,13 +1718,15 @@ def _kda_wy_precompute_impl(
         bc_r = b_w[:, :, t_full:].reshape(BH, rem)
         G_r = gc_r.cumsum(dim=1)
         (leaf_f, leaf_r), (mono_f, mono_r) = _pick_adaptive_leaves(
-            (G, G_r), gc_list=(gc, gc_r), lower_bound=lower_bound
+            (G, G_r), gc_list=(gc, gc_r), lower_bound=lower_bound, prefer_full_leaf=True
         )
     else:
         kc_r = vc_r = bc_r = G_r = None
         leaf_r = 2
         mono_r = True
-        (leaf_f,), (mono_f,) = _pick_adaptive_leaves((G,), gc_list=(gc,), lower_bound=lower_bound)
+        (leaf_f,), (mono_f,) = _pick_adaptive_leaves(
+            (G,), gc_list=(gc,), lower_bound=lower_bound, prefer_full_leaf=True
+        )
 
     kk, e_pos, k_neg_t = _build_wy_chunk_gram_k(kc, G, leaf_f, monotonic=mono_f)
     M = bc.unsqueeze(-1) * kk
@@ -1730,7 +1799,7 @@ def _kda_wy_precompute_impl(
         B=B,
         H_k=H_k,
         H_v=H_v,
-        T=T,
+        T=T_orig,
         D_k=D_k,
         D_v=D_v,
         dtype=w_dt,
@@ -1869,9 +1938,15 @@ def _kda_wy_query_impl(
     parts: list[torch.Tensor] = []
     t_full = cache.n_full * cache.chunk_size
     if cache.full_chunks is not None:
-        qc_full = q_v[:, :, :t_full].reshape(BH * cache.n_full, cache.chunk_size, D_k)
-        oc_full = _eval_wy_chunk_query(qc_full, cache.full_chunks, need_grad=need_grad)
-        parts.append(oc_full.view(B, cache.H_v, t_full, cache.D_v))
+        if t_full > T_q:
+            q_pad = F.pad(q_v, (0, 0, 0, t_full - T_q))
+            qc_full = q_pad.reshape(BH * cache.n_full, cache.chunk_size, D_k)
+            oc_full = _eval_wy_chunk_query(qc_full, cache.full_chunks, need_grad=need_grad)
+            parts.append(oc_full.view(B, cache.H_v, t_full, cache.D_v)[:, :, :T_q])
+        else:
+            qc_full = q_v[:, :, :t_full].reshape(BH * cache.n_full, cache.chunk_size, D_k)
+            oc_full = _eval_wy_chunk_query(qc_full, cache.full_chunks, need_grad=need_grad)
+            parts.append(oc_full.view(B, cache.H_v, t_full, cache.D_v))
     if cache.tail_chunk is not None:
         rem = T_q - t_full
         qc_tail = q_v[:, :, t_full:].reshape(BH, rem, D_k)
@@ -2000,12 +2075,36 @@ def _kda_recurrence_wy_impl(
         (leaf3,), (mono3,) = _pick_adaptive_leaves(
             (G3,), gc_list=(gc3,), lower_bound=lower_bound
         )
+        if not mono3:
+            return _kda_recurrence_sequential_impl(
+                q_h,
+                k_h,
+                v_h,
+                decay_h.to(w_dt).exp(),
+                beta_h,
+                H_k=H_k,
+                H_v=H_v,
+                rep=rep,
+                w_dt=w_dt,
+                scale=scale,
+                initial_state=initial_state,
+                last_only=last_only,
+                output_final_state=output_final_state,
+                return_bhtd=return_bhtd,
+                inplace_state=False,
+            )
         qc3: torch.Tensor | None = None
         if eff_last_only:
             kk3, _ = _kda_chunk_gram_pair(
                 kc3, None, G3, leaf=leaf3, monotonic=mono3, recompute_bwd=True
             )
             qk3 = None
+        elif q_h is k_h and scale == 1.0:
+            qc3 = kc3
+            kk3, _ = _kda_chunk_gram_pair(
+                kc3, None, G3, leaf=leaf3, monotonic=mono3, recompute_bwd=True
+            )
+            qk3 = kk3
         else:
             q_v = (
                 q_w
@@ -2075,6 +2174,24 @@ def _kda_recurrence_wy_impl(
     # Multi-chunk path: fuse span checks into a single host sync, batch all full chunks'
     # Gram + WY solves, use .unbind(1) in the state loop (O(nc) backward, avoiding O(nc^2)
     # SelectBackward0), and batch full-chunk output matmuls across all chunks.
+    # On MPS, zero-pad remainder chunks (T % chunk_size != 0) to a multiple of chunk_size so
+    # the tail never introduces distinct rem-sized bmm shapes that evict MPS's 15-entry bmm cache.
+    T_orig = T
+    padded_rem = False
+    q_last_override: torch.Tensor | None = None
+    if q_h.device.type == "mps" and T % chunk_size != 0:
+        pad = chunk_size - (T % chunk_size)
+        if eff_last_only:
+            q_last_override = q_w[:, :, -1:]
+        else:
+            q_w = F.pad(q_w, (0, 0, 0, pad))
+        k_v = F.pad(k_v, (0, 0, 0, pad))
+        v_w = F.pad(v_w, (0, 0, 0, pad))
+        g_w = F.pad(g_w, (0, 0, 0, pad))
+        b_w = F.pad(b_w, (0, pad))
+        T = T + pad
+        padded_rem = True
+
     state: torch.Tensor | None = (
         _clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt)).reshape(BH, D_k, D_v)
         if initial_state is not None
@@ -2108,12 +2225,37 @@ def _kda_recurrence_wy_impl(
             (G_f,), gc_list=(gc_f,), lower_bound=lower_bound
         )
 
+    if not mono_f or not mono_r:
+        return _kda_recurrence_sequential_impl(
+            q_h,
+            k_h,
+            v_h,
+            decay_h.to(w_dt).exp(),
+            beta_h,
+            H_k=H_k,
+            H_v=H_v,
+            rep=rep,
+            w_dt=w_dt,
+            scale=scale,
+            initial_state=initial_state,
+            last_only=last_only,
+            output_final_state=output_final_state,
+            return_bhtd=return_bhtd,
+            inplace_state=False,
+        )
+
     if eff_last_only:
         kk_f, _ = _kda_chunk_gram_pair(
             kc_f, None, G_f, leaf=leaf_f, monotonic=mono_f, recompute_bwd=True
         )
         qc_f = None
         qk_f = None
+    elif q_h is k_h and scale == 1.0:
+        qc_f = kc_f
+        kk_f, _ = _kda_chunk_gram_pair(
+            kc_f, None, G_f, leaf=leaf_f, monotonic=mono_f, recompute_bwd=True
+        )
+        qk_f = kk_f
     else:
         q_v_f = (
             q_w[:, :, :t_full]
@@ -2193,7 +2335,7 @@ def _kda_recurrence_wy_impl(
             st_in = state
             u_i = U_v_steps[i] if st_in is None else (U_v_steps[i] - torch.bmm(W_k_steps[i], st_in))
             if rem == 0 and i == nc - 1:
-                qc_last = q_w[:, :, -1:]
+                qc_last = q_last_override if q_last_override is not None else q_w[:, :, -1:]
                 qc_last3 = (
                     qc_last.reshape(BH, 1, D_k)
                     if rep == 1
@@ -2262,7 +2404,9 @@ def _kda_recurrence_wy_impl(
 
     out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
     if slice_last:
-        out_h = out_h[:, :, -1:]
+        out_h = out_h[:, :, T_orig - 1 : T_orig] if padded_rem else out_h[:, :, -1:]
+    elif padded_rem and not eff_last_only:
+        out_h = out_h[:, :, :T_orig]
     if not return_bhtd:
         out_h = out_h.transpose(1, 2)
     final_state_out = (
@@ -2333,6 +2477,7 @@ def kda_recurrence(
             dt_bias,
             initial_state,
         )
+        and D_v <= _KDA_FLA_MAX_HEAD_DIM
         and should_use_fla_kda(k_h.device, T, D)
         and (
             decay_h is not None

@@ -1162,3 +1162,23 @@ def test_optim_whole_sprout_audit_r1_fixes() -> None:
                 o_mps.step()
         for pc, pm in zip(p_cpu, p_mps):
             assert torch.allclose(pm.detach().cpu(), pc.detach(), atol=5e-5, rtol=5e-5)
+
+        # 7. MPS 2D mm/addmm small-bucket NS + 2D mv spectral-norm path matches CPU step.
+        import sprout.optim as optim_mod
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(optim_mod, "_NORMUONH_MPS_FUSED_NS_MAX_ELEMENTS", 1)
+            mp.setattr(optim_mod, "_NORMUONH_MPS_MATVEC_MAX_ELEMENTS", 1)
+            p_c2 = [nn.Parameter(torch.randn(16, 8)), nn.Parameter(torch.randn(12, 12))]
+            p_m2 = [nn.Parameter(p.detach().to(dev)) for p in p_c2]
+            o_c2 = NorMuonH(p_c2, lr=0.05, hyperball=True)
+            o_m2 = NorMuonH(p_m2, lr=0.05, hyperball=True)
+            for _ in range(2):
+                for pc, pm in zip(p_c2, p_m2):
+                    g = torch.randn_like(pc)
+                    pc.grad = g
+                    pm.grad = g.to(dev)
+                o_c2.step()
+                o_m2.step()
+            for pc, pm in zip(p_c2, p_m2):
+                assert torch.allclose(pm.detach().cpu(), pc.detach(), atol=5e-5, rtol=5e-5)

@@ -459,6 +459,21 @@ def bilinear_matrix_stats(b_mat: torch.Tensor) -> dict[str, float]:
     if bf.ndim != 3 or bf.shape[-1] != bf.shape[-2]:
         raise ValueError(f"Expected [H, D, D] or [D, D] matrix, got shape {tuple(b_mat.shape)}")
     _, d_h, _ = bf.shape
+    keys = (
+        "off_diag_frac",
+        "diag_E",
+        "cos_to_eye",
+        "neg_frac",
+        "neg_E",
+        "row_top1_energy",
+        "col_top1_energy",
+        "row_pr",
+        "col_pr",
+        "sv_pr",
+        "eff_rank_frac",
+    )
+    if bf.shape[0] == 0 or d_h < 1:
+        return {k: float("nan") for k in keys}
 
     bf_abs = bf.abs()
     mat_scale = bf_abs.amax(dim=(-2, -1), keepdim=True)
@@ -532,19 +547,6 @@ def bilinear_matrix_stats(b_mat: torch.Tensor) -> dict[str, float]:
             eff_rank_frac.mean(),
         )
     ).tolist()
-    keys = (
-        "off_diag_frac",
-        "diag_E",
-        "cos_to_eye",
-        "neg_frac",
-        "neg_E",
-        "row_top1_energy",
-        "col_top1_energy",
-        "row_pr",
-        "col_pr",
-        "sv_pr",
-        "eff_rank_frac",
-    )
     return {k: float(v) for k, v in zip(keys, vals)}
 
 
@@ -571,6 +573,9 @@ def btga_pair_credits(
     dev = attn_weights.device
     w_dt = work_dtype(q.dtype)
     B, T, H, D = q.shape
+    if D == 0:
+        empty = torch.zeros((H, 0, 0), dtype=w_dt, device=dev)
+        return empty, empty.clone()
     with _disable_autocast(dev):
         qf = q.to(device=dev, dtype=w_dt).permute(0, 2, 1, 3)  # [B, H, T, D]
         kf = k.to(device=dev, dtype=w_dt).permute(0, 2, 1, 3)  # [B, H_kv, T, D]
@@ -601,10 +606,14 @@ def btga_pair_credits(
         k_dev2 = (k2_mean - k_mean.square()).clamp_min(0.0) + (k_mean - k_unif).square()
 
         scale = D**-0.5
-        pair_ms = torch.einsum("bhti,bhtj->hij", qf.square(), k_dev2) / max(1, B * T)
+        inv_bt = 1.0 / max(1, B * T)
+        qf_h = qf.permute(1, 0, 2, 3).reshape(H, B * T, D)
+        kd_h = k_dev2.permute(1, 0, 2, 3).reshape(H, B * T, D)
+        pair_ms = torch.bmm(qf_h.square().transpose(1, 2), kd_h) * inv_bt
         rms_credit = (B_h.abs() * scale) * pair_ms.clamp_min(0.0).sqrt()
 
-        lift = torch.einsum("bhti,bhtj->hij", qf, k_mean - k_unif) / max(1, B * T)
+        km_h = (k_mean - k_unif).permute(1, 0, 2, 3).reshape(H, B * T, D)
+        lift = torch.bmm(qf_h.transpose(1, 2), km_h) * inv_bt
         signed_credit = (B_h * scale) * lift
     return rms_credit, signed_credit
 
@@ -672,7 +681,7 @@ def unroll_bgdn(
         )
     rep = H_v // H_k
     D_v = v_act.shape[-1]
-    sc = (D_k**-0.5) if scale is None else float(scale)
+    sc = (1.0 if D_k == 0 else D_k**-0.5) if scale is None else float(scale)
 
     with _disable_autocast(dev):
         qr = q_routed.to(device=dev, dtype=w_dt)
@@ -689,44 +698,67 @@ def unroll_bgdn(
         gc = g_safe.cumsum(dim=-1)
 
         tril = gdn_tril_mask(T, dev, w_dt)
+        gam64: torch.Tensor | None = None
         if T == 0 or B == 0:
             gam = g.new_empty((B, H_v, T, T))
         else:
             gc_max = gc.amax(dim=-1, keepdim=True)
             gc_min = gc.amin(dim=-1, keepdim=True)
-            max_span = float((gc_max - gc_min).amax().item())
-            if max_span <= _KDA_SAFE_SPAN:
+            max_span_t = (gc_max - gc_min).amax()
+            if w_dt == torch.float32:
+                max_span, g_min_val, g_max_val = torch.stack(
+                    (max_span_t, g.amin(), g.amax())
+                ).tolist()
+            else:
+                max_span = float(max_span_t.item())
+                g_min_val = 0.0
+                g_max_val = 0.0
+            if max_span <= _KDA_SAFE_SPAN and g_max_val <= 0.0:
                 mid = 0.5 * (gc_max + gc_min)
                 ep = (gc - mid).exp()
                 en = (mid - gc).exp()
                 gam = (ep.unsqueeze(-1) * en.unsqueeze(-2)) * tril
             elif w_dt == torch.float32 and (
-                float(g.amin().item()) <= -50.0 or max_span > 256.0
+                g_min_val <= -50.0 or g_max_val > 0.0 or max_span > 256.0
             ):
-                # Hard-reset / huge-span regime in FP32: accumulate differences in FP64 so
-                # large negative resets don't swallow subsequent small decays.
+                # Hard-reset / positive-rise / huge-span regime in FP32: accumulate differences
+                # in FP64 so large negative resets don't swallow small decays and positive rises
+                # exceeding FP32 exp range don't turn 0 * inf into NaN before multiplying kk/qk.
                 dev64 = f64_device(dev)
                 gc64 = g_safe.to(device=dev64).to(dtype=torch.float64).cumsum(dim=-1)
                 upper64 = causal_mask(T, dev64)
-                gam = (
+                gam64 = (
                     (gc64.unsqueeze(-1) - gc64.unsqueeze(-2))
                     .masked_fill(upper64, float("-inf"))
                     .exp()
-                    .to(device=dev, dtype=w_dt)
                 )
+                gam = gam64.to(device=dev, dtype=w_dt)
             else:
                 upper = causal_mask(T, dev)
                 gam = (gc.unsqueeze(-1) - gc.unsqueeze(-2)).masked_fill(upper, float("-inf")).exp()
 
-        kk = torch.matmul(kh, kh.transpose(-1, -2))
-        qk = torch.matmul(qr * sc, kh.transpose(-1, -2))
-        if rep > 1:
-            kk = kk.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
-            qk = qk.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
-        L_mat = bt[..., None] * (kk * gam)
+        if gam64 is not None:
+            dev64 = gam64.device
+            kh64 = kh.to(device=dev64).to(dtype=torch.float64)
+            qr64 = (qr * sc).to(device=dev64).to(dtype=torch.float64)
+            kk64 = torch.matmul(kh64, kh64.transpose(-1, -2))
+            qk64 = torch.matmul(qr64, kh64.transpose(-1, -2))
+            if rep > 1:
+                kk64 = kk64.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
+                qk64 = qk64.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
+            bt64 = bt.to(device=dev64).to(dtype=torch.float64)
+            L_mat = (bt64[..., None] * (kk64 * gam64)).to(device=dev, dtype=w_dt)
+            W_mat = (qk64 * gam64).to(device=dev, dtype=w_dt)
+        else:
+            kk = torch.matmul(kh, kh.transpose(-1, -2))
+            qk = torch.matmul(qr * sc, kh.transpose(-1, -2))
+            if rep > 1:
+                kk = kk.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
+                qk = qk.unsqueeze(2).expand(B, H_k, rep, T, T).reshape(B, H_v, T, T)
+            L_mat = bt[..., None] * (kk * gam)
+            W_mat = qk * gam
         if T > 0:
             L_mat.diagonal(dim1=-2, dim2=-1).fill_(1.0)
-        W_mat = qk * gam
         if dev.type == "mps":
             eye = torch.eye(T, dtype=w_dt, device=dev)
             L_inv = solve_triangular_lower_unit(L_mat, eye.expand_as(L_mat))
@@ -968,7 +1000,7 @@ def unroll_bkda(
         )
     rep = H_v // H_k
     D_v = v_act.shape[-1]
-    sc = (D_k**-0.5) if scale is None else float(scale)
+    sc = (1.0 if D_k == 0 else D_k**-0.5) if scale is None else float(scale)
 
     with _disable_autocast(dev):
         qr = q_routed.to(device=dev, dtype=w_dt)
@@ -986,17 +1018,24 @@ def unroll_bkda(
         qr_v = (qr * sc) if rep == 1 else (qr * sc).repeat_interleave(rep, dim=1)
         kh_v = kh if rep == 1 else kh.repeat_interleave(rep, dim=1)
 
+        if B > 0 and T > 1 and D_k > 0:
+            # Fuse min/max/span checks into a single host sync and forward leaf=T when safe so
+            # _kda_chunk_gram_pair skips its own redundant _pick_adaptive_leaves sync on MPS.
+            g_min_v, g_max_v, max_span_v = torch.stack(
+                (g.amin(), g.amax(), (gc.amax(dim=2) - gc.amin(dim=2)).amax())
+            ).tolist()
+        else:
+            g_min_v, g_max_v, max_span_v = 0.0, 0.0, 0.0
+
         if (
             w_dt == torch.float32
             and B > 0
             and T > 1
-            and (
-                float(g.amin().item()) <= -50.0
-                or float((gc.amax(dim=2) - gc.amin(dim=2)).amax().item()) > 256.0
-            )
+            and D_k > 0
+            and (g_min_v <= -50.0 or g_max_v > 0.0 or max_span_v > 256.0)
         ):
-            # Hard-reset / huge-span FP32 regime: run cumsum + Gram in FP64 so large negative
-            # resets don't wipe out subsequent small-decay mantissa bits.
+            # Hard-reset / positive-rise / huge-span FP32 regime: run cumsum + Gram in FP64 so
+            # large negative resets don't wipe out subsequent small-decay mantissa bits.
             dev64 = f64_device(dev)
             g64 = g_safe.to(device=dev64).to(dtype=torch.float64)
             gc64 = g64.cumsum(dim=2)
@@ -1010,11 +1049,15 @@ def unroll_bkda(
             kk_dec = kk64.to(device=dev, dtype=w_dt).view(B, H_v, T, T)
             W_mat = w64.to(device=dev, dtype=w_dt).view(B, H_v, T, T)
         else:
+            fast_leaf: int | None = T if (g_max_v <= 0.0 and max_span_v <= _KDA_SAFE_SPAN) else None
+            fast_mono: bool | None = True if g_max_v <= 0.0 else None
             kk_flat, w_flat = _kda_chunk_gram_pair(
                 kh_v.reshape(BH, T, D_k),
                 qr_v.reshape(BH, T, D_k),
                 gc.reshape(BH, T, D_k),
                 gc=g_safe.reshape(BH, T, D_k),
+                leaf=fast_leaf,
+                monotonic=fast_mono,
             )
             assert w_flat is not None
             kk_dec = kk_flat.view(B, H_v, T, T)
@@ -1101,7 +1144,7 @@ def bkda_slot_to_ov_energy(
     with _disable_autocast(dev):
         # When accumulated hard resets push FP32 un.gc past ~1e3, recompute gc in FP64 from
         # exact alpha = exp(g) so subsequent small decays retain full FP32 precision.
-        if w_dt == torch.float32 and float(un.gc.abs().amax().item()) > 1e3:
+        if w_dt == torch.float32 and un.gc.numel() > 0 and float(un.gc.abs().amax().item()) > 1e3:
             dev64 = f64_device(dev)
             g64_re = (
                 un.alpha.to(device=dev64)
@@ -1129,13 +1172,26 @@ def bkda_slot_to_ov_energy(
 
         t_chunk = 64
         norm = max(1, B * T)
-        use_cpu_cumsum = dev.type == "cpu" and gc_ct_hi is None
+        # Precompute per-time-block midpoint safety in a single upfront host sync so both CPU and
+        # MPS use the O(T) midpoint-cumsum path (avoiding 5D gam_local allocations and per-block syncs).
+        block_midpoint_ok: list[bool] = []
+        if gc_ct_hi is None and gc_ct is not None and D_k > 0:
+            span_checks: list[torch.Tensor] = []
+            for t0 in range(0, T, t_chunk):
+                t1 = min(T, t0 + t_chunk)
+                if t1 - t0 > 1:
+                    gb = gc_ct[:, :, :, t0:t1]
+                    span_checks.append((gb.amax(dim=-1) - gb.amin(dim=-1)).amax())
+                else:
+                    span_checks.append(gc_ct.new_zeros(()))
+            span_vals = torch.stack(span_checks).tolist() if span_checks else []
+            block_midpoint_ok = [v <= _KDA_SAFE_SPAN for v in span_vals]
         for c0 in range(0, D_k, chunk_size):
             c1 = min(D_k, c0 + chunk_size)
             cc = c1 - c0
             energy_acc = torch.zeros((H_v, cc, D_v), dtype=w_dt, device=dev)
             state: torch.Tensor | None = None
-            for t0 in range(0, T, t_chunk):
+            for b_idx, t0 in enumerate(range(0, T, t_chunk)):
                 t1 = min(T, t0 + t_chunk)
                 tc = t1 - t0
                 kh_blk = kh_ct[:, :, c0:c1, t0:t1]
@@ -1168,15 +1224,10 @@ def bkda_slot_to_ov_energy(
                 else:
                     assert gc_ct is not None
                     gc_blk = gc_ct[:, :, c0:c1, t0:t1]  # [B, H_v, cc, tc]
-                    if use_cpu_cumsum and tc > 1:
+                    use_midpoint = tc > 1 and bool(block_midpoint_ok[b_idx])
+                    if use_midpoint:
                         gc_max = gc_blk.amax(dim=-1, keepdim=True)
                         gc_min = gc_blk.amin(dim=-1, keepdim=True)
-                        use_midpoint = float((gc_max - gc_min).amax().item()) <= _KDA_SAFE_SPAN
-                    else:
-                        gc_max = gc_min = None
-                        use_midpoint = False
-                    if use_midpoint:
-                        assert gc_max is not None and gc_min is not None
                         mid = 0.5 * (gc_max + gc_min)
                         e_pos = (gc_blk - mid).exp().unsqueeze(-1)
                         e_neg = (mid - gc_blk).exp().unsqueeze(-1)
