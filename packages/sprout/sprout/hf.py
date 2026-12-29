@@ -16,7 +16,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ._device import is_functorch_or_forward_ad, work_dtype
+from ._device import (
+    disable_autocast as _disable_autocast,
+    is_functorch_or_forward_ad,
+    work_dtype,
+)
 from .blocks import (
     BlockRouter,
     HeadRMSNorm,
@@ -361,6 +365,7 @@ def _is_all_ones_mask_2d(
 
 
 _CE_CHUNK_TOKENS: int = 4096
+_CE_CHUNK_ELEMENTS: int = 32 * 1024 * 1024  # ~128 MiB per FP32 chunk (~667 tokens at V=50304)
 
 
 class _ChunkedShiftedCrossEntropyFn(torch.autograd.Function):
@@ -406,7 +411,6 @@ class _ChunkedShiftedCrossEntropyFn(torch.autograd.Function):
         return loss_sum / total_valid.to(w_dt)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_loss: torch.Tensor,
@@ -420,6 +424,15 @@ class _ChunkedShiftedCrossEntropyFn(torch.autograd.Function):
 
         w_dt = work_dtype(logits.dtype)
         ignore_index: int = ctx.ignore_index
+        if torch.is_grad_enabled():
+            loss_re = F.cross_entropy(
+                logits[:, :-1, :].to(w_dt).reshape(-1, V),
+                labels_shift.reshape(-1),
+                ignore_index=ignore_index,
+            )
+            (g_logits,) = torch.autograd.grad(loss_re, logits, grad_loss, create_graph=True)
+            return g_logits, None, None, None
+
         chunk_size: int = ctx.chunk_size
         Tm1 = T - 1
         grad_logits = torch.empty_like(logits)
@@ -459,9 +472,10 @@ def _chunked_shifted_cross_entropy(
     ignore_index: int = -100,
     chunk_size: int = _CE_CHUNK_TOKENS,
 ) -> torch.Tensor:
+    B, T, V = logits.shape
+    w_dt = work_dtype(logits.dtype)
+    eff_chunk = max(1, min(chunk_size, _CE_CHUNK_ELEMENTS // max(1, V)))
     if is_functorch_or_forward_ad(logits, labels):
-        B, T, V = logits.shape
-        w_dt = work_dtype(logits.dtype)
         if B == 0 or T <= 1:
             return torch.full((), float("nan"), dtype=w_dt, device=logits.device)
         return F.cross_entropy(
@@ -469,9 +483,15 @@ def _chunked_shifted_cross_entropy(
             labels[:, 1:].to(device=logits.device, dtype=torch.long).reshape(-1),
             ignore_index=ignore_index,
         )
+    if B > 0 and T > 1 and logits.dtype == w_dt and B * (T - 1) <= eff_chunk:
+        return F.cross_entropy(
+            logits[:, :-1, :].reshape(-1, V),
+            labels[:, 1:].to(device=logits.device, dtype=torch.long).reshape(-1),
+            ignore_index=ignore_index,
+        )
     return cast(
         torch.Tensor,
-        _ChunkedShiftedCrossEntropyFn.apply(logits, labels, ignore_index, chunk_size),
+        _ChunkedShiftedCrossEntropyFn.apply(logits, labels, ignore_index, eff_chunk),
     )
 
 
@@ -750,19 +770,21 @@ class SproutAttention(nn.Module):
         v = self.v_proj(hidden_states).view(B, T, self.num_kv_heads, self.head_dim)
         gate = self.attn_gate(hidden_states)
 
-        if self.qk_silu:
-            q_w = F.silu(q.to(w_dt))
-            k_w = F.silu(k.to(w_dt))
-        else:
-            q_w = q.to(w_dt)
-            k_w = k.to(w_dt)
-        q_w = self.q_norm(q_w)
-        k_w = self.k_norm(k_w)
-        q_w = q_w.transpose(1, 2)
-        if self.qk_bilinear is not None:
-            q_w = torch.matmul(q_w, self.qk_bilinear.to(w_dt))
-        q = q_w.to(hidden_states.dtype)
-        k = k_w.transpose(1, 2).to(hidden_states.dtype)
+        attn_dt = v.dtype
+        with _disable_autocast(hidden_states.device):
+            if self.qk_silu:
+                q_w = F.silu(q.to(w_dt))
+                k_w = F.silu(k.to(w_dt))
+            else:
+                q_w = q.to(w_dt)
+                k_w = k.to(w_dt)
+            q_w = self.q_norm(q_w)
+            k_w = self.k_norm(k_w)
+            q_w = q_w.transpose(1, 2)
+            if self.qk_bilinear is not None:
+                q_w = torch.matmul(q_w, self.qk_bilinear.to(w_dt))
+        q = q_w.to(attn_dt)
+        k = k_w.transpose(1, 2).to(attn_dt)
         v = v.transpose(1, 2)  # [B, H, T, hd]
         if past_key_values is not None:
             k, v = past_key_values.update(k, v, self.layer_idx)
@@ -775,7 +797,11 @@ class SproutAttention(nn.Module):
         gqa = self.num_key_value_groups > 1
 
         attn_impl = str(getattr(self.config, "_attn_implementation", "") or "")
-        need_weights = output_attentions or attn_impl.startswith("eager")
+        need_weights = (
+            output_attentions
+            or attn_impl.startswith("eager")
+            or (q.device.type == "cpu" and is_functorch_or_forward_ad(q, k, v))
+        )
         if not need_weights:
             if attention_mask is not None:
                 m = attention_mask[:, :, :, :kv_len]
@@ -801,28 +827,29 @@ class SproutAttention(nn.Module):
                 )
             attn_weights: torch.Tensor | None = None
         else:
-            if gqa:
-                k = k.repeat_interleave(self.num_key_value_groups, dim=1)
-                v = v.repeat_interleave(self.num_key_value_groups, dim=1)
-            scores = torch.matmul(q.to(w_dt), k.to(w_dt).transpose(2, 3)) * self.scaling
-            if attention_mask is not None:
-                m = attention_mask[:, :, :, :kv_len]
-                scores = (
-                    scores.masked_fill(~m, float("-inf"))
-                    if m.dtype == torch.bool
-                    else scores + m.to(w_dt)
+            with _disable_autocast(q.device):
+                if gqa:
+                    k = k.repeat_interleave(self.num_key_value_groups, dim=1)
+                    v = v.repeat_interleave(self.num_key_value_groups, dim=1)
+                scores = torch.matmul(q.to(w_dt), k.to(w_dt).transpose(2, 3)) * self.scaling
+                if attention_mask is not None:
+                    m = attention_mask[:, :, :, :kv_len]
+                    scores = (
+                        scores.masked_fill(~m, float("-inf"))
+                        if m.dtype == torch.bool
+                        else scores + m.to(w_dt)
+                    )
+                elif T > 1:
+                    q_pos = torch.arange(kv_len - T, kv_len, device=scores.device)[:, None]
+                    k_pos = torch.arange(kv_len, device=scores.device)[None]
+                    scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+                valid_row = torch.isfinite(scores).any(dim=-1, keepdim=True)
+                safe_scores = torch.where(valid_row, scores, torch.zeros_like(scores))
+                w = torch.where(
+                    valid_row, torch.softmax(safe_scores, dim=-1), torch.zeros_like(scores)
                 )
-            elif T > 1:
-                q_pos = torch.arange(kv_len - T, kv_len, device=scores.device)[:, None]
-                k_pos = torch.arange(kv_len, device=scores.device)[None]
-                scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
-            valid_row = torch.isfinite(scores).any(dim=-1, keepdim=True)
-            safe_scores = torch.where(valid_row, scores, torch.zeros_like(scores))
-            w = torch.where(
-                valid_row, torch.softmax(safe_scores, dim=-1), torch.zeros_like(scores)
-            )
-            o = torch.matmul(w, v.to(w_dt)).to(hidden_states.dtype)
-            attn_weights = w.to(hidden_states.dtype)
+                o = torch.matmul(w, v.to(w_dt)).to(attn_dt)
+                attn_weights = w.to(attn_dt) if output_attentions else None
 
         o = o.transpose(1, 2).reshape(B, T, self.num_heads * self.head_dim)
         o = o * torch.sigmoid(gate.to(w_dt)).to(o.dtype)
@@ -1026,15 +1053,6 @@ class SproutGatedDeltaNet(nn.Module):
             q, k = qk_norm.to(x.dtype).split((self.num_k_heads, self.num_k_heads), dim=2)
             v = v_raw.to(x.dtype).view(B, T, self.num_v_heads, self.head_v_dim)
 
-        if self.qk_bilinear is not None:
-            q_h = torch.matmul(
-                q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
-            ).to(q.dtype)
-        else:
-            q_h = q.transpose(1, 2)
-        k_h = k.transpose(1, 2)
-        v_h = v.transpose(1, 2)
-
         raw_a = self.a_proj(x)
         raw_b = self.b_proj(x)
         g_logits = self.g_proj(x).view(B, T, self.num_v_heads, self.head_v_dim)
@@ -1043,6 +1061,23 @@ class SproutGatedDeltaNet(nn.Module):
             and x.dtype != torch.float64
             and should_use_fla_gdn(x.device, T, self.head_k_dim)
         )
+        if self.qk_bilinear is not None:
+            with _disable_autocast(q.device):
+                if defer_gates_to_fla:
+                    q_h = (
+                        torch.matmul(q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt))
+                        .transpose(1, 2)
+                        .to(dtype=q.dtype, memory_format=torch.contiguous_format)
+                        .transpose(1, 2)
+                    )
+                else:
+                    q_h = torch.matmul(
+                        q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
+                    ).to(q.dtype)
+        else:
+            q_h = q.transpose(1, 2)
+        k_h = k.transpose(1, 2)
+        v_h = v.transpose(1, 2)
         decay_h: torch.Tensor | None
         beta_h: torch.Tensor | None
         if defer_gates_to_fla:
@@ -1294,17 +1329,18 @@ class SproutKimiDeltaAttention(nn.Module):
             and should_use_fla_kda(x.device, T, self.head_k_dim)
         )
         if self.qk_bilinear is not None:
-            if defer_gates_to_fla:
-                q_h = (
-                    torch.matmul(q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt))
-                    .transpose(1, 2)
-                    .to(dtype=q.dtype, memory_format=torch.contiguous_format)
-                    .transpose(1, 2)
-                )
-            else:
-                q_h = torch.matmul(
-                    q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
-                ).to(q.dtype)
+            with _disable_autocast(q.device):
+                if defer_gates_to_fla:
+                    q_h = (
+                        torch.matmul(q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt))
+                        .transpose(1, 2)
+                        .to(dtype=q.dtype, memory_format=torch.contiguous_format)
+                        .transpose(1, 2)
+                    )
+                else:
+                    q_h = torch.matmul(
+                        q.to(w_dt).transpose(1, 2), self.qk_bilinear.to(w_dt)
+                    ).to(q.dtype)
         else:
             q_h = q.transpose(1, 2)
         k_h = k.transpose(1, 2)
@@ -1462,6 +1498,7 @@ class SproutPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     _no_split_modules = ["SproutDecoderLayer"]
     _supports_sdpa = True
+    supports_gradient_checkpointing = True
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
@@ -1539,6 +1576,7 @@ class SproutModel(SproutPreTrainedModel):
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = None
+        self.gradient_checkpointing = False
         self.post_init()
 
     def get_input_embeddings(self) -> nn.Embedding:
@@ -1656,9 +1694,15 @@ class SproutModel(SproutPreTrainedModel):
 
         # Hoist the 2D all-ones mask check before embed_tokens so torch.compile keeps one
         # contiguous graph across the full trunk (and 0 graph breaks when attention_mask=None).
+        # Skip the host sync at T == 1 on MPS (where generate() passes an all-ones mask every
+        # token and T == 1 has no scatter/gather overhead) and under torch.compile(fullgraph=True).
         all_ones_2d = False
         is_2d_mask = attention_mask is not None and attention_mask.ndim == 2
-        if is_2d_mask:
+        if (
+            is_2d_mask
+            and not torch.compiler.is_compiling()
+            and not (T == 1 and attention_mask is not None and attention_mask.device.type == "mps")
+        ):
             assert attention_mask is not None
             all_ones_2d = _is_all_ones_mask_2d(attention_mask, kv_len)
 
@@ -1702,6 +1746,9 @@ class SproutModel(SproutPreTrainedModel):
         all_hidden: tuple[torch.Tensor, ...] | None = () if want_hidden_states else None
         all_attns: tuple[torch.Tensor | None, ...] | None = () if want_attentions else None
 
+        use_ckpt = self.gradient_checkpointing and self.training
+        if use_ckpt:
+            pkv = None
         for i, layer in enumerate(self.layers):
             dec = cast(SproutDecoderLayer, layer)
             if all_hidden is not None:
@@ -1715,13 +1762,34 @@ class SproutModel(SproutPreTrainedModel):
                 srcs = [*bank, partial]
                 srcs_inv_rms = None if bank_inv_rms is None else [*bank_inv_rms, None]
             mask_i = linear_mask if dec.layer_type == "linear_attention" else attn_4d
-            partial, aw = dec(
-                srcs,
-                attention_mask=mask_i,
-                past_key_values=pkv,
-                output_attentions=want_attentions,
-                source_inv_rms=srcs_inv_rms,
-            )
+            if use_ckpt:
+                def _run_layer(
+                    *src_args: torch.Tensor,
+                    _dec: SproutDecoderLayer = dec,
+                    _mask: torch.Tensor | None = mask_i,
+                    _want_attn: bool = want_attentions,
+                    _inv_rms: list[torch.Tensor | None] | None = srcs_inv_rms,
+                ) -> tuple[torch.Tensor, torch.Tensor | None]:
+                    return _dec(
+                        list(src_args),
+                        attention_mask=_mask,
+                        past_key_values=None,
+                        output_attentions=_want_attn,
+                        source_inv_rms=_inv_rms,
+                    )
+
+                partial, aw = cast(
+                    tuple[torch.Tensor, torch.Tensor | None],
+                    self._gradient_checkpointing_func(_run_layer, *srcs),
+                )
+            else:
+                partial, aw = dec(
+                    srcs,
+                    attention_mask=mask_i,
+                    past_key_values=pkv,
+                    output_attentions=want_attentions,
+                    source_inv_rms=srcs_inv_rms,
+                )
             if all_attns is not None:
                 all_attns = (*all_attns, aw)
             if (i + 1) % rbs == 0 or i + 1 == len(self.layers):
@@ -1890,13 +1958,18 @@ class SproutForCausalLM(SproutPreTrainedModel, GenerationMixin):
             and attention_mask.ndim == 2
             and cache is None
             and past_key_values is None
+            and not torch.compiler.is_compiling()
         ):
             seq_len = (
                 inputs_embeds.shape[1]
                 if inputs_embeds is not None
                 else (input_ids.shape[1] if input_ids is not None else 0)
             )
-            if seq_len > 0 and _is_all_ones_mask_2d(attention_mask, seq_len):
+            if (
+                seq_len > 0
+                and not (seq_len == 1 and attention_mask.device.type == "mps")
+                and _is_all_ones_mask_2d(attention_mask, seq_len)
+            ):
                 attention_mask = None
         out = self.model(
             input_ids=input_ids,

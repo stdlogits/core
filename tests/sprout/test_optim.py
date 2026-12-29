@@ -1046,3 +1046,119 @@ def test_normuonh_spectral_norm_and_baddbmm_ns_parity() -> None:
         assert torch.allclose(v_mps.cpu(), v_out, atol=1e-5, rtol=1e-5)
         x_mps = _newton_schulz_batched(mat.to("mps"), 5, bf16_ns=False)
         assert torch.allclose(x_mps.cpu(), x_new, atol=1e-5, rtol=1e-5)
+
+
+def test_optim_whole_sprout_audit_r1_fixes() -> None:
+    torch.manual_seed(306)
+    # 1. NorMuonH & NAdam survive CPU BF16 autocast without crashing or drifting.
+    w1 = nn.Parameter(torch.randn(16, 8))
+    w2 = nn.Parameter(w1.detach().clone())
+    v1 = nn.Parameter(torch.randn(8))
+    v2 = nn.Parameter(v1.detach().clone())
+    o_ref = NorMuonH([w1], lr=0.05, hyperball=True)
+    o_ac = NorMuonH([w2], lr=0.05, hyperball=True)
+    n_ref = NAdam([v1], lr=1e-3)
+    n_ac = NAdam([v2], lr=1e-3)
+    g_w = torch.randn_like(w1)
+    g_v = torch.randn_like(v1)
+    w1.grad, w2.grad = g_w.clone(), g_w.clone()
+    v1.grad, v2.grad = g_v.clone(), g_v.clone()
+    o_ref.step()
+    n_ref.step()
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        o_ac.step()
+        n_ac.step()
+    assert torch.allclose(w2.detach(), w1.detach(), atol=1e-6, rtol=1e-6)
+    assert torch.allclose(v2.detach(), v1.detach(), atol=1e-6, rtol=1e-6)
+
+    # 2. Small-norm Hyperball tangent projection and retraction (||W||_F < eps) preserve sphere radius.
+    q = torch.linalg.qr(torch.randn(8, 8))[0]
+    for scale_w in (1e-5, 1e-10):
+        w_small = nn.Parameter(q * scale_w)
+        opt_small = NorMuonH([w_small], lr=0.1, hyperball=True, eps=1e-8)
+        w_small.grad = q.clone()
+        opt_small.step()
+        rel_move = (w_small.detach() - q * scale_w).norm().item() / (q * scale_w).norm().item()
+        assert rel_move < 1e-4
+
+    # Sub-eps Hyperball retraction at tiny LR (all_hyperball and mixed bucket) preserves exact radius.
+    for mixed in (False, True):
+        w_tiny = nn.Parameter(torch.randn(4, 4) * 2e-11)
+        r0 = w_tiny.detach().norm().item()
+        if mixed:
+            w_free = nn.Parameter(torch.randn(4, 4))
+            opt_tiny = NorMuonH(
+                [
+                    {"params": [w_tiny], "lr": 1e-11, "hyperball": True, "eps": 1e-8},
+                    {"params": [w_free], "lr": 1e-11, "hyperball": False, "eps": 1e-8},
+                ]
+            )
+            w_free.grad = torch.randn_like(w_free)
+        else:
+            opt_tiny = NorMuonH([w_tiny], lr=1e-11, hyperball=True, eps=1e-8)
+        w_tiny.grad = torch.randn_like(w_tiny)
+        opt_tiny.step()
+        r1 = w_tiny.detach().norm().item()
+        assert abs(r1 - r0) / r0 < 1e-5
+
+    # 3. Popping or replacing any parameter state tensor invalidates bucket/fast-plan in NorMuonH & NAdam.
+    for opt_cls in (NorMuonH, NAdam):
+        p1, p2 = nn.Parameter(torch.randn(8, 8)), nn.Parameter(torch.randn(8, 8))
+        opt = opt_cls([p1, p2], lr=0.05)
+        p1.grad, p2.grad = torch.randn_like(p1), torch.randn_like(p2)
+        opt.step()
+        opt.state.pop(p2)
+        p1.grad, p2.grad = torch.randn_like(p1), torch.randn_like(p2)
+        opt.step()
+        assert p2 in opt.state
+
+    p_rep = nn.Parameter(torch.randn(4, 4))
+    o_rep = NorMuonH([p_rep], lr=0.05)
+    p_rep.grad = torch.randn_like(p_rep)
+    o_rep.step()
+    o_rep.state[p_rep]["radius"] = torch.tensor(2.0)
+    p_rep.grad = torch.randn_like(p_rep)
+    o_rep.step()
+    assert abs(p_rep.detach().norm().item() - 2.0) < 1e-4
+
+    p_rep2 = nn.Parameter(torch.randn(4, 4))
+    n_rep2 = NAdam([p_rep2], lr=0.05)
+    p_rep2.grad = torch.randn_like(p_rep2)
+    n_rep2.step()
+    n_rep2.state[p_rep2]["master"] = torch.zeros_like(p_rep2)
+    p_rep2.grad = torch.zeros_like(p_rep2)
+    n_rep2.step()
+    assert p_rep2.detach().abs().max().item() < 0.2
+
+    # 4. Zero-row and zero-column 2D/3D params in NorMuonH do not crash.
+    for zshape in ((0, 8), (8, 0), (2, 4, 0)):
+        p_empty = nn.Parameter(torch.empty(zshape))
+        opt_empty = NorMuonH([p_empty], lr=0.05)
+        p_empty.grad = torch.empty(zshape)
+        opt_empty.step()
+
+    # 5. WSDSchedule multiplier agrees with phase() during warmup when rsqrt_flat_frac * ref_steps < warmup_steps.
+    sched = WSDSchedule(
+        total_steps=100, warmup_frac=0.5, cooldown_frac=0.2, ref_steps=100, rsqrt_flat_frac=0.1
+    )
+    assert sched.phase(25) == "warmup"
+    assert abs(sched.multiplier(25) - 0.5) < 1e-12
+    assert abs(sched.multiplier(50) - 1.0) < 1e-12
+
+    # 6. MPS multi-bucket fused padded Newton-Schulz matches CPU step and stays exact under FP16 autocast.
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        p_cpu = [nn.Parameter(torch.randn(16, 8)), nn.Parameter(torch.randn(12, 12)), nn.Parameter(torch.randn(4, 8, 8))]
+        p_mps = [nn.Parameter(p.detach().to(dev)) for p in p_cpu]
+        o_cpu = NorMuonH(p_cpu, lr=0.05, hyperball=True)
+        o_mps = NorMuonH(p_mps, lr=0.05, hyperball=True)
+        for _ in range(2):
+            for pc, pm in zip(p_cpu, p_mps):
+                g = torch.randn_like(pc)
+                pc.grad = g
+                pm.grad = g.to(dev)
+            o_cpu.step()
+            with torch.amp.autocast("mps", dtype=torch.float16):
+                o_mps.step()
+        for pc, pm in zip(p_cpu, p_mps):
+            assert torch.allclose(pm.detach().cpu(), pc.detach(), atol=5e-5, rtol=5e-5)

@@ -9,7 +9,6 @@ dispatch (``chunk_kda``, ``fused_recurrent_kda``, ``fused_kda_gate``).
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import inspect
 import math
@@ -20,7 +19,13 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
-from ._device import is_functorch_or_forward_ad, solve_triangular_lower_unit, work_dtype
+from ._device import (
+    clone_if_inference as _clone_if_inference,
+    disable_autocast as _disable_autocast,
+    is_functorch_or_forward_ad,
+    solve_triangular_lower_unit,
+    work_dtype,
+)
 from .gdn_ops import _fn_params, _has_params, _resolve_gva_heads, gdn_tril_mask
 
 KDA_WY_CHUNK_SIZE = 64
@@ -28,25 +33,6 @@ _KDA_SAFE_SPAN = 64.0  # exp(+-32) ~ 7.9e13; exp(64) ~ 6.2e27 << FP32 max (3.4e3
 _KDA_FLA_MAX_HEAD_DIM = 256
 _KDA_SAFE_GATE_MIN_LOWER_BOUND = -5.0
 _KDA_RECOMPUTE_GRAM_MIN_NUMEL = 32768
-
-
-def _clone_if_inference(t: torch.Tensor) -> torch.Tensor:
-    """Exit inference-tensor status outside ``inference_mode`` (compile-safe)."""
-    if (
-        not torch.compiler.is_compiling()
-        and t.is_inference()
-        and not torch.is_inference_mode_enabled()
-    ):
-        return t.clone()
-    return t
-
-
-def _disable_autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
-    """Disable AMP autocast on ``device`` so FP32/FP64 recurrence matmuls aren't downcast."""
-    dev_type = device.type
-    if torch.amp.autocast_mode.is_autocast_available(dev_type):
-        return torch.amp.autocast(dev_type, enabled=False)
-    return contextlib.nullcontext()
 
 # --- Optional CUDA FLA KDA kernel discovery (lazy so `import sprout` stays pure-PyTorch) --------
 
@@ -974,7 +960,13 @@ def _pick_adaptive_leaves(
             monos[idx] = True
             continue
         static = _static_safe_leaf(C, lower_bound)
-        if static is not None and (static >= C or (G.device.type == "mps" and static >= C // 2)):
+        if static is not None and (
+            static >= C
+            or (
+                G.device.type == "mps"
+                and (static >= C // 2 or (not torch.is_grad_enabled() and static >= 8))
+            )
+        ):
             results[idx] = static
             monos[idx] = True
             continue
@@ -1564,7 +1556,7 @@ def _kda_wy_precompute_impl(
 ) -> KDAWYCache:
     k_w = k_h.to(w_dt)
     v_w = v_h.to(w_dt)
-    g_w = decay_h.to(w_dt)
+    g_w = decay_h.to(w_dt).clamp_min(-105.0 if w_dt == torch.float32 else -750.0)
     b_w = beta_h.to(w_dt)
     k_v = k_w if rep == 1 else k_w.unsqueeze(2).expand(B, H_k, rep, T, D_k).reshape(B, H_v, T, D_k)
 
@@ -1991,7 +1983,7 @@ def _kda_recurrence_wy_impl(
         q_w = q_w * scale
     k_w = k_h.to(w_dt)
     v_w = v_h.to(w_dt)
-    g_w = decay_h.to(w_dt)
+    g_w = decay_h.to(w_dt).clamp_min(-105.0 if w_dt == torch.float32 else -750.0)
     b_w = beta_h.to(w_dt)
     BH = B * H_v
 

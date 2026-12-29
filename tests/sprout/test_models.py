@@ -3174,26 +3174,42 @@ def test_functorch_transforms_across_chunked_ce_l2norm_and_downstream_vmap() -> 
         assert torch.isfinite(y_m).all() and torch.isfinite(dy_m).all()
 
 
-def test_once_differentiable_and_frozen_kv_multistep_cache_autograd() -> None:
-    """Custom autograd.Functions reject create_graph=True cleanly, and frozen-KV cached backward works."""
-    from sprout.blocks import _BlockRouterFn
+def test_second_order_autograd_and_frozen_kv_multistep_cache_autograd() -> None:
+    """Custom autograd.Functions support exact create_graph=True 2nd-order grads, and frozen-KV cached backward works."""
+    import torch.nn.functional as F
+    from sprout.blocks import _BlockRouterFn, _route_impl
     from sprout.hf import SproutCache, SproutConfig, SproutForCausalLM, _chunked_shifted_cross_entropy
 
     torch.manual_seed(313)
-    # 1. @once_differentiable fails loudly on create_graph=True instead of silently returning wrong 2nd grads.
+    # 1. Exact 2nd-order gradients through _BlockRouterFn and _chunked_shifted_cross_entropy (both single- and multi-chunk).
     q = torch.randn(8, dtype=torch.float64, requires_grad=True)
     b = torch.randn(2, dtype=torch.float64, requires_grad=True)
     s0 = torch.randn(2, 4, 8, dtype=torch.float64, requires_grad=True)
     s1 = torch.randn(2, 4, 8, dtype=torch.float64, requires_grad=True)
     out_r, _ = cast(tuple[torch.Tensor, torch.Tensor], _BlockRouterFn.apply(q, b, 1e-6, s0, s1))
-    (g_s0,) = torch.autograd.grad(out_r.sum(), (s0,), create_graph=True)
-    assert not g_s0.requires_grad
+    out_ref, _ = _route_impl(q, b, 1e-6, s0, s1)
+    g1_r = torch.autograd.grad(out_r.square().sum(), (q, b, s0, s1), create_graph=True)
+    g1_ref = torch.autograd.grad(out_ref.square().sum(), (q, b, s0, s1), create_graph=True)
+    g2_r = torch.autograd.grad(
+        torch.stack([g.square().sum() for g in g1_r]).sum(), (q, b, s0, s1)
+    )
+    g2_ref = torch.autograd.grad(
+        torch.stack([g.square().sum() for g in g1_ref]).sum(), (q, b, s0, s1)
+    )
+    for gr, gf in zip(g2_r, g2_ref):
+        assert torch.allclose(gr, gf, atol=1e-6, rtol=1e-6)
 
-    logits = torch.randn(2, 5, 8, requires_grad=True)
+    logits = torch.randn(2, 5, 8, dtype=torch.float64, requires_grad=True)
     labels = torch.randint(0, 8, (2, 5))
-    loss = _chunked_shifted_cross_entropy(logits, labels)
-    (g_l,) = torch.autograd.grad(loss, (logits,), create_graph=True)
-    assert not g_l.requires_grad
+    loss_ref = F.cross_entropy(logits[:, :-1, :].reshape(-1, 8), labels[:, 1:].reshape(-1))
+    (g1_ref_l,) = torch.autograd.grad(loss_ref, (logits,), create_graph=True)
+    (g2_ref_l,) = torch.autograd.grad(g1_ref_l.square().sum(), (logits,))
+    for cs in (2, 4096):
+        loss = _chunked_shifted_cross_entropy(logits, labels, chunk_size=cs)
+        (g1_l,) = torch.autograd.grad(loss, (logits,), create_graph=True)
+        assert g1_l.requires_grad
+        (g2_l,) = torch.autograd.grad(g1_l.square().sum(), (logits,))
+        assert torch.allclose(g2_l, g2_ref_l, atol=1e-6, rtol=1e-6)
 
     # 2. Multi-step cached autograd when K/V are frozen (requires_grad=False) and only Q is trainable.
     cfg = SproutConfig(
@@ -3221,6 +3237,104 @@ def test_once_differentiable_and_frozen_kv_multistep_cache_autograd() -> None:
     (cast(torch.Tensor, o1.logits).sum() + cast(torch.Tensor, o2.logits).sum()).backward()
     assert layer0.self_attn.q_proj.weight.grad is not None
     assert torch.isfinite(layer0.self_attn.q_proj.weight.grad).all()
+
+
+def test_whole_sprout_audit_r1_blocks_and_hf() -> None:
+    from sprout import BGDNMixer, BlockRouter, BTGAAttention, HybridTransformer, OrganismConfig
+    from sprout.hf import SproutConfig, SproutForCausalLM
+
+    torch.manual_seed(314)
+    # 1. BlockRouter preserves FP32 math under CPU BF16 autocast.
+    router = BlockRouter(16, 3)
+    router.query.data.normal_()
+    srcs = [torch.randn(2, 8, 16, requires_grad=True) for _ in range(3)]
+    out_ref = router(srcs)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out_ac = router(srcs)
+    assert torch.allclose(out_ac, out_ref, atol=1e-6, rtol=1e-6)
+
+    # 2. T == 0 with last_only=True in BTGAAttention and BGDNMixer.
+    btga = BTGAAttention(16, 2, causal=True)
+    assert btga(torch.randn(2, 0, 16), last_only=True).shape == (2, 0, 16)
+    bgdn = BGDNMixer(16, 2)
+    assert bgdn(torch.randn(2, 0, 16), last_only=True).shape == (2, 0, 16)
+    assert bgdn(torch.randn(0, 0, 16), last_only=True).shape == (0, 0, 16)
+
+    # 3. CPU forward-mode AD (torch.func.jvp) works for BTGAAttention and SproutForCausalLM.
+    x_jvp = torch.randn(2, 8, 16)
+    jvp_btga = torch.func.jvp(btga, (x_jvp,), (torch.ones_like(x_jvp),))
+    assert torch.isfinite(cast(torch.Tensor, jvp_btga[1])).all()
+
+    cfg = SproutConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        routing_block_size=2,
+        vocab_size=64,
+        dtype="float32",
+    )
+    lm = SproutForCausalLM(cfg).eval()
+    emb = torch.randn(2, 6, 16)
+    jvp_lm = torch.func.jvp(
+        lambda e: lm(inputs_embeds=e).logits, (emb,), (torch.ones_like(emb),)
+    )
+    assert torch.isfinite(cast(torch.Tensor, jvp_lm[1])).all()
+
+    # 4. SproutAttention caches matching KV dtypes under autocast so subsequent non-autocast decode works.
+    ids = torch.randint(0, 64, (2, 6))
+    with torch.no_grad():
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            o1 = lm(ids[:, :4], use_cache=True)
+        assert o1.cache is not None
+        assert o1.cache.key_cache[1] is not None and o1.cache.value_cache[1] is not None
+        assert o1.cache.key_cache[1].dtype == o1.cache.value_cache[1].dtype
+        o2 = lm(ids[:, 4:5], cache=o1.cache, use_cache=True)
+        assert torch.isfinite(o2.logits).all()
+
+    # 5. HF gradient_checkpointing_enable() works cleanly on SproutForCausalLM.
+    lm_gc = SproutForCausalLM(cfg).train()
+    lm_gc.gradient_checkpointing_enable()
+    out_gc = lm_gc(ids, labels=ids)
+    assert out_gc.loss is not None and torch.isfinite(out_gc.loss)
+    out_gc.loss.backward()
+    assert lm_gc.model.embed_tokens.weight.grad is not None
+
+    # 6. torch.compile(fullgraph=True) with 2D attention_mask on SproutForCausalLM (direct compile).
+    mask2d = torch.ones((2, 6), dtype=torch.long)
+    lm_compiled = torch.compile(lm, fullgraph=True)
+    out_c = lm_compiled(ids, attention_mask=mask2d)
+    assert torch.isfinite(out_c.logits).all()
+
+    # 7. MPS BTGAAttention FP16 T <= 32 stability + HybridTransformer(readout="last") MPS grad parity.
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        m_fp16 = BTGAAttention(64, 1, head_dim=64, causal=True).to(dev, dtype=torch.float16).eval()
+        with torch.no_grad():
+            m_fp16.q_proj.weight.copy_(torch.eye(64, device=dev, dtype=torch.float16))
+            m_fp16.k_proj.weight.copy_(torch.eye(64, device=dev, dtype=torch.float16))
+            m_fp16.q_norm.weight.fill_(1500.0)
+            x16 = torch.ones(1, 16, 64, device=dev, dtype=torch.float16)
+            assert torch.isfinite(m_fp16(x16)).all()
+
+        ocfg = OrganismConfig(
+            arch="hybrid", vocab_size=32, d_model=64, n_layers=4, n_heads=4, readout="last"
+        )
+        m_cpu = HybridTransformer(ocfg)
+        m_mps = HybridTransformer(ocfg).to(dev)
+        m_mps.load_state_dict(m_cpu.state_dict())
+        toks = torch.randint(0, 32, (2, 70))
+        y_cpu = m_cpu(toks)
+        y_mps = m_mps(toks.to(dev))
+        assert torch.allclose(y_mps.cpu(), y_cpu, atol=1e-4, rtol=1e-4)
+        y_cpu.square().sum().backward()
+        y_mps.square().sum().backward()
+        for (n, pc), (_, pm) in zip(m_cpu.named_parameters(), m_mps.named_parameters()):
+            assert pc.grad is not None and pm.grad is not None, f"missing grad for {n}"
+            assert torch.allclose(pm.grad.cpu(), pc.grad, atol=3e-3, rtol=3e-3), f"mismatch {n}"
 
 
 

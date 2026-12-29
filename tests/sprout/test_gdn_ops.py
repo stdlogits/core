@@ -888,3 +888,189 @@ def test_causal_depthwise_conv_stateful_noncontiguous_and_gdn_decay_compile_guar
     out = gdn_decay(raw_a, a_log, dt_bias)
     assert not fla_called
     assert out.shape == (2, 4, 3) and (out <= 0.0).all()
+
+
+def test_gdn_chunk_parallel_wy_amp_edges_and_fla_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sprout.gdn_ops as gdn_mod
+    from sprout import GDNWYCache, l2norm
+
+    torch.manual_seed(901)
+    # 1. Exact FP64 multi-chunk UT/WY parity (with/without initial_state, GVA, non-square, last_only).
+    for rep, D_k, D_v, T, cs in ((1, 8, 8, 130, 64), (2, 6, 10, 70, 16), (2, 8, 6, 12, 16)):
+        B, H_k = 2, 2
+        H_v = H_k * rep
+        q = l2norm(torch.randn(B, H_k, T, D_k, dtype=torch.float64))
+        k = l2norm(torch.randn(B, H_k, T, D_k, dtype=torch.float64))
+        v = torch.randn(B, H_v, T, D_v, dtype=torch.float64)
+        g = -torch.rand(B, H_v, T, dtype=torch.float64) * 0.3
+        b = 2.0 * torch.sigmoid(torch.randn(B, H_v, T, dtype=torch.float64))
+        st0 = torch.randn(B, H_v, D_k, D_v, dtype=torch.float64) * 0.2
+        for init_st in (None, st0):
+            for lo in (False, True):
+                o_wy, s_wy = gdn_recurrence_wy(
+                    q, k, v, g, b, initial_state=init_st, last_only=lo, output_final_state=True, chunk_size=cs
+                )
+                o_sq, s_sq = gdn_recurrence_sequential(
+                    q, k, v, g.exp(), b, initial_state=init_st, last_only=lo, output_final_state=True
+                )
+                assert s_wy is not None and s_sq is not None
+                assert torch.allclose(o_wy, o_sq, atol=1e-10, rtol=1e-10)
+                assert torch.allclose(s_wy, s_sq, atol=1e-10, rtol=1e-10)
+
+                cache = gdn_wy_precompute(k, v, g, b, initial_state=init_st, last_only=lo, chunk_size=cs)
+                assert isinstance(cache, GDNWYCache)
+                o_q = gdn_wy_query(q, cache, last_only=lo)
+                assert torch.allclose(o_q, o_sq, atol=1e-10, rtol=1e-10)
+
+    # 2. AMP autocast must not downcast FP32 GDN recurrences or T=1 final_state dtype.
+    q32 = l2norm(torch.randn(2, 2, 64, 16))
+    k32 = l2norm(torch.randn(2, 2, 64, 16))
+    v32 = torch.randn(2, 4, 64, 16)
+    g32 = -torch.rand(2, 4, 64) * 0.2
+    b32 = torch.rand(2, 4, 64) * 1.8
+    st32 = torch.randn(2, 4, 16, 16)
+    o_ref, s_ref = gdn_recurrence_wy(q32, k32, v32, g32, b32, initial_state=st32, output_final_state=True, chunk_size=16)
+    assert s_ref is not None
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        o_ac, s_ac = gdn_recurrence_wy(q32, k32, v32, g32, b32, initial_state=st32, output_final_state=True, chunk_size=16)
+        _, st_t1 = gdn_recurrence_sequential(
+            q32[:, :, :1], k32[:, :, :1], v32[:, :, :1], g32[:, :, :1].exp(), b32[:, :, :1], output_final_state=True
+        )
+    assert s_ac is not None and st_t1 is not None
+    assert torch.allclose(o_ac, o_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(s_ac, s_ref, atol=1e-6, rtol=1e-6)
+    assert st_t1.dtype == torch.float32
+
+    # 3. Empty T == 0 / B == 0, invalid chunk_size, last_only cache mismatch, inference_mode -> autograd.
+    q0 = torch.randn(2, 2, 0, 8)
+    v0 = torch.randn(2, 4, 0, 6)
+    g0 = torch.randn(2, 4, 0)
+    b0 = torch.randn(2, 4, 0)
+    o0, s0 = gdn_recurrence(q0, q0, v0, None, b0, decay_h=g0, output_final_state=True)
+    assert o0.shape == (2, 0, 4, 6) and s0 is not None and s0.shape == (2, 4, 8, 6)
+    c0 = gdn_wy_precompute(q0, v0, g0, b0)
+    assert gdn_wy_query(q0, c0).shape == (2, 0, 4, 6)
+    with pytest.raises(ValueError, match="chunk_size"):
+        gdn_recurrence_wy(q32, k32, v32, g32, b32, chunk_size=0)
+    with pytest.raises(ValueError, match="last_only=True"):
+        c_lo = gdn_wy_precompute(k32, v32, g32, b32, last_only=True)
+        gdn_wy_query(q32, c_lo, last_only=False)
+
+    with torch.inference_mode():
+        c_inf = gdn_wy_precompute(k32, v32, g32, b32, initial_state=st32, chunk_size=16)
+    q_req = q32.clone().requires_grad_(True)
+    gdn_wy_query(q_req, c_inf).sum().backward()
+    assert q_req.grad is not None and torch.isfinite(q_req.grad).all()
+
+    # 4. torch.compile(fullgraph=True) with initial_state and vmap with unbatched initial_state.
+    exp_wy = torch._dynamo.explain(
+        lambda q_, k_, v_, g_, b_, s_: gdn_recurrence_wy(q_, k_, v_, g_, b_, initial_state=s_, chunk_size=16)[0]
+    )(q32, k32, v32, g32, b32, st32)
+    assert exp_wy.graph_break_count == 0, f"gdn_recurrence_wy breaks: {exp_wy.break_reasons}"
+
+    with torch.no_grad():
+        qv = torch.randn(3, 2, 2, 1, 8)
+        av = torch.rand(3, 2, 2, 1)
+        bv = torch.rand(3, 2, 2, 1)
+        stv = torch.randn(2, 2, 8, 8)
+        out_v = torch.func.vmap(
+            lambda q_, a_, b_: gdn_recurrence_sequential(q_, q_, q_, a_, b_, initial_state=stv)[0]
+        )(qv, av, bv)
+        assert out_v.shape == (3, 2, 1, 2, 8)
+
+    # 5. FLA dispatch guards: explicit beta/decay precedence, FP32 initial_state, T == 0 rejection.
+    assert not gdn_mod.should_use_fla_gdn(torch.device("cuda"), seq_len=0, head_dim=128)
+    captured: dict[str, object] = {}
+
+    def spy_chunk_gdn(
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_beta_sigmoid_in_kernel: bool = False,
+        allow_neg_eigval: bool = False,
+        use_gate_in_kernel: bool = False,
+        A_log: torch.Tensor | None = None,
+        dt_bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        captured.update(
+            {
+                "beta": beta,
+                "g": g,
+                "initial_state": initial_state,
+                "use_beta_sigmoid_in_kernel": use_beta_sigmoid_in_kernel,
+                "use_gate_in_kernel": use_gate_in_kernel,
+            }
+        )
+        return v, initial_state
+
+    monkeypatch.setattr(gdn_mod, "_fla_chunk_gdn", spy_chunk_gdn)
+    monkeypatch.setattr(gdn_mod, "_fla_rec_gdn", None)
+    monkeypatch.setattr(gdn_mod, "_FLA_LOADED", True)
+    q_fl = torch.randn(2, 4, 2, 8)
+    v_fl = torch.randn(2, 4, 2, 8)
+    gdn_mod.fla_gdn_recurrence(
+        q=q_fl,
+        k=q_fl,
+        v=v_fl,
+        scale=0.5,
+        beta=torch.zeros(2, 4, 2),
+        b_logits=torch.full((2, 4, 2), 5.0),
+        decay=torch.zeros(2, 4, 2),
+        raw_decay=torch.full((2, 4, 2), 5.0),
+        A_log=torch.zeros(2),
+        dt_bias=torch.zeros(2),
+        initial_state=torch.zeros(2, 2, 8, 8, dtype=torch.bfloat16),
+    )
+    assert captured["use_beta_sigmoid_in_kernel"] is False
+    assert captured["use_gate_in_kernel"] is False
+    assert isinstance(captured["initial_state"], torch.Tensor)
+    assert captured["initial_state"].dtype == torch.float32
+
+    # 6. Extreme -inf hard-reset decay in WY matches sequential without NaN.
+    from sprout import kda_recurrence_sequential, kda_recurrence_wy
+
+    q_inf = l2norm(torch.randn(1, 1, 8, 4))
+    k_inf = l2norm(torch.randn(1, 1, 8, 4))
+    v_inf = torch.randn(1, 1, 8, 4)
+    b_inf = torch.full((1, 1, 8), 0.5)
+    g_inf = torch.full((1, 1, 8), -0.1)
+    g_inf[:, :, 3] = float("-inf")
+    o_sq_inf, _ = gdn_recurrence_sequential(q_inf, k_inf, v_inf, g_inf.exp(), b_inf)
+    o_wy_inf, _ = gdn_recurrence_wy(q_inf, k_inf, v_inf, g_inf, b_inf, chunk_size=8)
+    assert torch.isfinite(o_wy_inf).all() and torch.allclose(o_wy_inf, o_sq_inf, atol=1e-5, rtol=1e-5)
+
+    g_inf_k = g_inf.unsqueeze(-1).expand_as(q_inf).clone()
+    ok_sq_inf, _ = kda_recurrence_sequential(q_inf, k_inf, v_inf, g_inf_k.exp(), b_inf)
+    ok_wy_inf, _ = kda_recurrence_wy(q_inf, k_inf, v_inf, g_inf_k, b_inf, chunk_size=8)
+    assert torch.isfinite(ok_wy_inf).all() and torch.allclose(ok_wy_inf, ok_sq_inf, atol=1e-5, rtol=1e-5)
+
+    # 7. MPS checks: _L2NormFn 2nd-order grads, conv_state contiguous storage size, autocast conv dtype.
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        xm = torch.randn(2, 4, 8, device=dev, requires_grad=True)
+        g1m = torch.autograd.grad(l2norm(xm).square().sum(), xm, create_graph=True)[0]
+        (g2m,) = torch.autograd.grad(g1m.square().sum(), xm)
+        assert torch.isfinite(g2m).all()
+
+        with torch.no_grad():
+            _, st_conv = causal_depthwise_conv_stateful(
+                torch.randn(2, 256, 32, device=dev), torch.randn(32, 4, device=dev), update_state=True
+            )
+        assert st_conv is not None and st_conv.is_contiguous()
+        assert st_conv.untyped_storage().nbytes() == st_conv.numel() * st_conv.element_size()
+
+        xc = torch.randn(2, 6, 8, device=dev, requires_grad=True)
+        wc = torch.randn(8, 4, device=dev, requires_grad=True)
+        with torch.autocast("mps", dtype=torch.float16):
+            dt_grad = causal_depthwise_conv(xc, wc).dtype
+            with torch.no_grad():
+                dt_nograd = causal_depthwise_conv(xc, wc).dtype
+        assert dt_grad == dt_nograd == torch.float32

@@ -8,6 +8,7 @@ recurrence, and signature-probed optional CUDA ``fla`` dispatch.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import functools
 import inspect
 from typing import Any, cast
@@ -15,7 +16,15 @@ from typing import Any, cast
 import torch
 import torch.nn.functional as F
 
-from ._device import is_functorch_or_forward_ad, solve_triangular_lower_unit, work_dtype
+from ._device import (
+    clone_if_inference,
+    disable_autocast,
+    is_functorch_or_forward_ad,
+    solve_triangular_lower_unit,
+    work_dtype,
+)
+
+_GDN_FLA_MAX_HEAD_DIM = 256
 
 GDN_WY_CHUNK_SIZE = 64
 
@@ -153,9 +162,11 @@ def fla_conv_available() -> bool:
 
 
 def should_use_fla_gdn(device: torch.device, seq_len: int, head_dim: int) -> bool:
-    """Dispatch to FLA on CUDA at shapes (T >= 32 or head_dim >= 32) where it beats WY."""
+    """Dispatch to FLA on CUDA at shapes (1 <= T, K <= 256, T >= 32 or K >= 32) where it beats WY."""
     return (
         device.type == "cuda"
+        and seq_len >= 1
+        and head_dim <= _GDN_FLA_MAX_HEAD_DIM
         and (seq_len >= 32 or head_dim >= 32)
         and fla_gdn_available()
     )
@@ -226,20 +237,23 @@ def rms_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
 
 class _L2NormFn(torch.autograd.Function):
-    """Exact analytical backward for ``x * rsqrt(sum(x^2) + eps)`` (MPS-safe for any eps >= 0)."""
+    """Exact analytical backward for ``x * rsqrt(sum(x^2) + eps)`` (supports 2nd-order grads)."""
 
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, eps: float) -> torch.Tensor:
         inv = torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + eps)
         y = x * inv
-        ctx.save_for_backward(y, inv)
+        ctx.eps = eps
+        ctx.save_for_backward(x, y, inv)
         return y
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, None]:  # type: ignore[override]
         dy = grad_outputs[0]
-        y, inv = ctx.saved_tensors
+        x, y, inv = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            inv = torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + ctx.eps)
+            y = x * inv
         dx = inv * (dy - y * (dy * y).sum(dim=-1, keepdim=True))
         return dx, None
 
@@ -318,7 +332,7 @@ def causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             w2.to(x.dtype).unsqueeze(1),
             padding=K - 1,
             groups=x.shape[-1],
-        )[:, :, :T].transpose(1, 2)
+        )[:, :, :T].transpose(1, 2).to(x.dtype)
     w_t = w2.to(x.dtype)
     if (
         not (torch.is_grad_enabled() and (x.requires_grad or w2.requires_grad))
@@ -375,9 +389,9 @@ def causal_depthwise_conv_stateful(
         new_state: torch.Tensor | None = None
         if update_state:
             if combined.shape[-1] >= K:
-                new_state = combined[:, :, -K:]
+                new_state = combined[:, :, -K:].contiguous()
             else:
-                new_state = F.pad(combined, (K - combined.shape[-1], 0))
+                new_state = F.pad(combined, (K - combined.shape[-1], 0)).contiguous()
             if not torch.is_grad_enabled():
                 new_state = new_state.detach()
         return out, new_state
@@ -450,15 +464,15 @@ def causal_depthwise_conv_stateful(
             combined = F.pad(xt, (K - 1, 0))
     else:
         combined = xt
-    out = F.conv1d(combined, w3.to(xt.dtype), bias=None, groups=C).transpose(1, 2)
+    out = F.conv1d(combined, w3.to(xt.dtype), bias=None, groups=C).transpose(1, 2).to(x.dtype)
     if contiguous:
         out = out.contiguous()
     new_state = None
     if update_state:
         if combined.shape[-1] >= K:
-            new_state = combined[:, :, -K:]
+            new_state = combined[:, :, -K:].contiguous()
         else:
-            new_state = F.pad(combined, (K - combined.shape[-1], 0))
+            new_state = F.pad(combined, (K - combined.shape[-1], 0)).contiguous()
         if not torch.is_grad_enabled():
             new_state = new_state.detach()
     return out, new_state
@@ -543,6 +557,7 @@ def gdn_decay(raw_a: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor) -
     """Compute log-decay ``g = -exp(A_log) * softplus(raw_a + dt_bias)`` (``[B, T, H]``, ``<= 0``)."""
     if (
         raw_a.device.type == "cuda"
+        and raw_a.numel() > 0
         and raw_a.dtype != torch.float64
         and raw_a.ndim == 3
         and not torch.compiler.is_compiling()
@@ -550,12 +565,18 @@ def gdn_decay(raw_a: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor) -
     ):
         _ensure_fla_loaded()
         if _fla_fused_gdn_gate is not None:
-            return _fla_gate_call(raw_a, A_log.float(), dt_bias.float(), torch.float32)
+            return _fla_gate_call(
+                raw_a,
+                A_log.reshape(-1).float().contiguous(),
+                dt_bias.reshape(-1).float().contiguous(),
+                torch.float32,
+            )
     w_dt = work_dtype(raw_a.dtype)
-    a_w = raw_a.to(w_dt)
-    al_w = A_log.to(w_dt)
-    dt_w = dt_bias.to(w_dt)
-    return -torch.exp(al_w)[None, None, :] * F.softplus(a_w + dt_w[None, None, :])
+    with disable_autocast(raw_a.device):
+        a_w = raw_a.to(w_dt)
+        al_w = A_log.to(w_dt)
+        dt_w = dt_bias.to(w_dt)
+        return -torch.exp(al_w)[None, None, :] * F.softplus(a_w + dt_w[None, None, :])
 
 
 def _resolve_gva_heads(
@@ -607,7 +628,21 @@ def fla_gdn_recurrence(
         raise ValueError(
             f"For GVA, num_v_heads ({v.shape[2]}) must be divisible by num_k_heads ({q.shape[2]})"
         )
-    T = q.shape[1]
+    B, T, _, D_k = k.shape
+    H_v, D_v = v.shape[2], v.shape[3]
+    if T == 0 or B == 0:
+        out = q.new_empty((B, T, H_v, D_v))
+        final_state: torch.Tensor | None = None
+        if output_final_state:
+            if initial_state is not None:
+                final_state = (
+                    initial_state.to(device=q.device, dtype=torch.float32)
+                    .reshape(B, H_v, D_k, D_v)
+                    .clone()
+                )
+            else:
+                final_state = q.new_zeros((B, H_v, D_k, D_v), dtype=torch.float32)
+        return out, final_state
     compute_dtype = (
         q.dtype if q.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.float32
     )
@@ -640,7 +675,7 @@ def fla_gdn_recurrence(
     if initial_state is not None:
         if "initial_state" not in fn_params:
             raise ValueError("Selected FLA GDN kernel does not support initial_state")
-        st_in = initial_state.contiguous()
+        st_in = initial_state.to(device=q.device, dtype=torch.float32).contiguous()
         if st_in.is_inference() and not torch.is_inference_mode_enabled():
             st_in = st_in.clone()
         kwargs["initial_state"] = st_in
@@ -659,7 +694,7 @@ def fla_gdn_recurrence(
     if "disable_recompute" in fn_params:
         kwargs["disable_recompute"] = False
 
-    if has_neg_eig and b_logits is not None:
+    if beta is None and has_neg_eig and b_logits is not None:
         kwargs["beta"] = b_logits.float().contiguous()
         kwargs["use_beta_sigmoid_in_kernel"] = True
         kwargs["allow_neg_eigval"] = True
@@ -673,10 +708,16 @@ def fla_gdn_recurrence(
         if "allow_neg_eigval" in fn_params:
             kwargs["allow_neg_eigval"] = False
 
-    if has_gate_in_kernel and raw_decay is not None and A_log is not None and dt_bias is not None:
-        kwargs["g"] = raw_decay.contiguous()
-        kwargs["A_log"] = A_log.float()
-        kwargs["dt_bias"] = dt_bias.float()
+    if (
+        decay is None
+        and has_gate_in_kernel
+        and raw_decay is not None
+        and A_log is not None
+        and dt_bias is not None
+    ):
+        kwargs["g"] = raw_decay.to(compute_dtype).contiguous()
+        kwargs["A_log"] = A_log.reshape(H_v).float().contiguous()
+        kwargs["dt_bias"] = dt_bias.reshape(H_v).float().contiguous()
         kwargs["use_gate_in_kernel"] = True
     else:
         if decay is None:
@@ -688,6 +729,34 @@ def fla_gdn_recurrence(
 
     out, st = fn(**kwargs)
     return cast(torch.Tensor, out), cast(torch.Tensor | None, st)
+
+
+def _empty_gdn_recurrence_result(
+    q_h: torch.Tensor,
+    H_v: int,
+    D_k: int,
+    D_v: int,
+    *,
+    w_dt: torch.dtype,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    return_bhtd: bool,
+    T: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    B = q_h.shape[0]
+    out_shape = (B, H_v, T, D_v) if return_bhtd else (B, T, H_v, D_v)
+    out = q_h.new_empty(out_shape)
+    final_state: torch.Tensor | None = None
+    if output_final_state:
+        if initial_state is not None:
+            final_state = (
+                initial_state.to(device=q_h.device, dtype=w_dt)
+                .reshape(B, H_v, D_k, D_v)
+                .clone()
+            )
+        else:
+            final_state = q_h.new_zeros((B, H_v, D_k, D_v), dtype=w_dt)
+    return out, final_state
 
 
 def gdn_recurrence_sequential(
@@ -714,6 +783,59 @@ def gdn_recurrence_sequential(
     B, _, T, D_k = k_h.shape
     D_v = v_h.shape[-1]
     w_dt = work_dtype(k_h.dtype)
+    if T == 0 or B == 0:
+        return _empty_gdn_recurrence_result(
+            q_h,
+            H_v,
+            D_k,
+            D_v,
+            w_dt=w_dt,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            return_bhtd=return_bhtd,
+            T=0 if T == 0 else (1 if last_only else T),
+        )
+
+    with disable_autocast(q_h.device):
+        return _gdn_recurrence_sequential_impl(
+            q_h,
+            k_h,
+            v_h,
+            alpha_h,
+            beta_h,
+            H_k=H_k,
+            H_v=H_v,
+            rep=rep,
+            w_dt=w_dt,
+            scale=scale,
+            initial_state=initial_state,
+            last_only=last_only,
+            output_final_state=output_final_state,
+            return_bhtd=return_bhtd,
+            inplace_state=inplace_state,
+        )
+
+
+def _gdn_recurrence_sequential_impl(
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    alpha_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    H_k: int,
+    H_v: int,
+    rep: int,
+    w_dt: torch.dtype,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    last_only: bool,
+    output_final_state: bool,
+    return_bhtd: bool,
+    inplace_state: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    B, _, T, D_k = k_h.shape
+    D_v = v_h.shape[-1]
     q_w = q_h.to(w_dt)
     if scale != 1.0:
         q_w = q_w * scale
@@ -727,83 +849,50 @@ def gdn_recurrence_sequential(
         if rep == 1:
             q1 = q_w.reshape(BH, 1, D_k)
             k1 = k_w.reshape(BH, 1, D_k)
-            v1 = v_w.reshape(BH, 1, D_v)
-            a1 = a_w.reshape(BH, 1, 1)
-            bk1 = (b_w.reshape(BH, 1, 1) * k1).transpose(1, 2)  # [BH, D_k, 1]
-            if initial_state is None:
-                state = torch.bmm(bk1, v1)
-            elif not torch.is_grad_enabled():
-                if (
-                    inplace_state
-                    and initial_state.device == k_w.device
-                    and initial_state.dtype == w_dt
-                    and initial_state.is_contiguous()
-                    and not initial_state.requires_grad
-                    and (not initial_state.is_inference() or torch.is_inference_mode_enabled())
-                ):
-                    state = initial_state.view(BH, D_k, D_v)
-                else:
-                    state = (
-                        initial_state.to(device=k_w.device, dtype=w_dt)
-                        .reshape(BH, D_k, D_v)
-                        .clone(memory_format=torch.contiguous_format)
-                    )
-                state.mul_(a1)
-                res = v1 - torch.bmm(k1, state)
-                state.baddbmm_(bk1, res)
-            else:
-                st_in = initial_state.to(device=k_w.device, dtype=w_dt)
-                if st_in.is_inference() and not torch.is_inference_mode_enabled():
-                    st_in = st_in.clone()
-                state = st_in.reshape(BH, D_k, D_v) * a1
-                res = v1 - torch.bmm(k1, state)
-                state = state + torch.bmm(bk1, res)
-            out = torch.bmm(q1, state).view(B, H_v, 1, D_v)
-            if not return_bhtd:
-                out = out.transpose(1, 2)
-            final_state = state.view(B, H_v, D_k, D_v) if output_final_state else None
-            return out.to(q_h.dtype), final_state
-
-        q1_g = q_w.unsqueeze(2)  # [B, H_k, 1, 1, D_k]
-        k1_g = k_w.unsqueeze(2)  # [B, H_k, 1, 1, D_k]
-        v1_g = v_w.reshape(B, H_k, rep, 1, D_v)
-        a1_g = a_w.reshape(B, H_k, rep, 1, 1)
-        b1_g = b_w.reshape(B, H_k, rep, 1, 1)
-        bk1_g = (b1_g * k1_g).transpose(-2, -1)  # [B, H_k, rep, D_k, 1]
+        else:
+            q1 = q_w.unsqueeze(2).expand(B, H_k, rep, 1, D_k).reshape(BH, 1, D_k)
+            k1 = k_w.unsqueeze(2).expand(B, H_k, rep, 1, D_k).reshape(BH, 1, D_k)
+        v1 = v_w.reshape(BH, 1, D_v)
+        a1 = a_w.reshape(BH, 1, 1)
+        bk1 = (b_w.reshape(BH, 1, 1) * k1).transpose(1, 2)  # [BH, D_k, 1]
+        allow_inplace = (
+            not torch.is_grad_enabled()
+            and not is_functorch_or_forward_ad(q_h, k_h, v_h, alpha_h, beta_h, initial_state)
+        )
         if initial_state is None:
-            state_g = torch.matmul(bk1_g, v1_g)
-        elif not torch.is_grad_enabled():
+            state = torch.bmm(bk1, v1)
+        elif allow_inplace:
             if (
                 inplace_state
                 and initial_state.device == k_w.device
                 and initial_state.dtype == w_dt
                 and initial_state.is_contiguous()
                 and not initial_state.requires_grad
-                and (not initial_state.is_inference() or torch.is_inference_mode_enabled())
+                and (
+                    torch.compiler.is_compiling()
+                    or not initial_state.is_inference()
+                    or torch.is_inference_mode_enabled()
+                )
             ):
-                state_g = initial_state.view(B, H_k, rep, D_k, D_v)
+                state = initial_state.view(BH, D_k, D_v)
             else:
-                state_g = (
+                state = (
                     initial_state.to(device=k_w.device, dtype=w_dt)
-                    .reshape(B, H_k, rep, D_k, D_v)
+                    .reshape(BH, D_k, D_v)
                     .clone(memory_format=torch.contiguous_format)
                 )
-            state_g.mul_(a1_g)
-            res_g = v1_g - torch.matmul(k1_g, state_g)
-            state_g.view(BH, D_k, D_v).baddbmm_(
-                bk1_g.reshape(BH, D_k, 1), res_g.reshape(BH, 1, D_v)
-            )
+            state.mul_(a1)
+            res = v1 - torch.bmm(k1, state)
+            state.baddbmm_(bk1, res)
         else:
-            st_in = initial_state.to(device=k_w.device, dtype=w_dt)
-            if st_in.is_inference() and not torch.is_inference_mode_enabled():
-                st_in = st_in.clone()
-            state_g = st_in.reshape(B, H_k, rep, D_k, D_v) * a1_g
-            res_g = v1_g - torch.matmul(k1_g, state_g)
-            state_g = state_g + torch.matmul(bk1_g, res_g)
-        out = torch.matmul(q1_g, state_g).reshape(B, H_v, 1, D_v)
+            st_in = clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt))
+            state = st_in.reshape(BH, D_k, D_v) * a1
+            res = v1 - torch.bmm(k1, state)
+            state = state + torch.bmm(bk1, res)
+        out = torch.bmm(q1, state).view(B, H_v, 1, D_v)
         if not return_bhtd:
             out = out.transpose(1, 2)
-        final_state = state_g.reshape(B, H_v, D_k, D_v) if output_final_state else None
+        final_state = state.view(B, H_v, D_k, D_v) if output_final_state else None
         return out.to(q_h.dtype), final_state
 
     if rep == 1:
@@ -814,7 +903,11 @@ def gdn_recurrence_sequential(
         alphas = a_w.reshape(BH, T, 1, 1).unbind(1)
 
         if initial_state is not None:
-            state = initial_state.to(device=k_w.device, dtype=w_dt).reshape(BH, D_k, D_v).clone()
+            state = (
+                clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt))
+                .reshape(BH, D_k, D_v)
+                .clone()
+            )
         else:
             state = k_w.new_zeros(BH, D_k, D_v)
 
@@ -850,7 +943,9 @@ def gdn_recurrence_sequential(
 
     if initial_state is not None:
         state_g = (
-            initial_state.to(device=k_w.device, dtype=w_dt).reshape(B, H_k, rep, D_k, D_v).clone()
+            clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt))
+            .reshape(B, H_k, rep, D_k, D_v)
+            .clone()
         )
     else:
         state_g = k_w.new_zeros(B, H_k, rep, D_k, D_v)
@@ -883,6 +978,35 @@ def gdn_recurrence_sequential(
     return out.to(q_h.dtype), final_state
 
 
+@dataclass
+class _GDNWYChunk:
+    k_c_t: torch.Tensor            # [N_k, D_k, C] (N_k = B * H_k * nc for full, B * H_k for tail)
+    decay_causal: torch.Tensor     # [N_v, C, C]
+    U_c: torch.Tensor              # [N_v, C, D_v]
+    G_c: torch.Tensor              # [N_v, C]
+    state_in: torch.Tensor | None  # [N_v, D_k, D_v]
+    e_in: torch.Tensor | None      # [N_v, C, 1]
+
+
+@dataclass
+class GDNWYCache:
+    """Precomputed query-independent GDN WY state for repeated ``q_h`` / ``B_h`` evaluation."""
+
+    B: int
+    H_k: int
+    H_v: int
+    T: int
+    D_k: int
+    D_v: int
+    dtype: torch.dtype
+    last_only: bool
+    final_state: torch.Tensor | None  # [BH, D_k, D_v] when last_only=True
+    full_chunks: _GDNWYChunk | None = None
+    n_full: int = 0
+    chunk_size: int = GDN_WY_CHUNK_SIZE
+    tail_chunk: _GDNWYChunk | None = None
+
+
 def gdn_wy_precompute(
     k_h: torch.Tensor,
     v_h: torch.Tensor,
@@ -892,20 +1016,13 @@ def gdn_wy_precompute(
     initial_state: torch.Tensor | None = None,
     last_only: bool = False,
     chunk_size: int = GDN_WY_CHUNK_SIZE,
-) -> list[
-    tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ]
-]:
+) -> GDNWYCache:
     """Precompute query-independent WY chunk factors for repeated ``q_h`` / ``B_h`` evaluation.
 
     Supports native GVA (``k_h: [B, H_k, T, D_k]``, ``v_h: [B, H_v, T, D_v]``, ``H_v % H_k == 0``).
     """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     B, H_k, T, D_k = k_h.shape
     H_v = v_h.shape[1]
     D_v = v_h.shape[-1]
@@ -913,174 +1030,446 @@ def gdn_wy_precompute(
         raise ValueError(
             f"For GVA, num_v_heads ({H_v}) must be a positive multiple of num_k_heads ({H_k})"
         )
+    if decay_h.shape != (B, H_v, T):
+        raise ValueError(f"decay_h must have shape {(B, H_v, T)}, got {tuple(decay_h.shape)}")
     rep = H_v // H_k
+    BH = B * H_v
     w_dt = work_dtype(k_h.dtype)
+
+    if T == 0 or B == 0:
+        fin = (
+            clone_if_inference(initial_state.to(device=k_h.device, dtype=w_dt))
+            .reshape(BH, D_k, D_v)
+            .clone()
+            if initial_state is not None
+            else k_h.new_zeros((BH, D_k, D_v), dtype=w_dt)
+        )
+        return GDNWYCache(
+            B=B,
+            H_k=H_k,
+            H_v=H_v,
+            T=T,
+            D_k=D_k,
+            D_v=D_v,
+            dtype=w_dt,
+            last_only=last_only,
+            final_state=fin if last_only else None,
+            chunk_size=chunk_size,
+        )
+
+    with disable_autocast(k_h.device):
+        return _gdn_wy_precompute_impl(
+            k_h,
+            v_h,
+            decay_h,
+            beta_h,
+            B=B,
+            H_k=H_k,
+            H_v=H_v,
+            T=T,
+            D_k=D_k,
+            D_v=D_v,
+            rep=rep,
+            BH=BH,
+            w_dt=w_dt,
+            initial_state=initial_state,
+            last_only=last_only,
+            chunk_size=chunk_size,
+        )
+
+
+def _gdn_wy_precompute_impl(
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    decay_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    B: int,
+    H_k: int,
+    H_v: int,
+    T: int,
+    D_k: int,
+    D_v: int,
+    rep: int,
+    BH: int,
+    w_dt: torch.dtype,
+    initial_state: torch.Tensor | None,
+    last_only: bool,
+    chunk_size: int,
+) -> GDNWYCache:
     k_w = k_h.to(w_dt)
     v_w = v_h.to(w_dt)
-    g_w = decay_h.to(w_dt)
+    g_w = decay_h.to(w_dt).clamp_min(-105.0 if w_dt == torch.float32 else -750.0)
     b_w = beta_h.to(w_dt)
 
     state: torch.Tensor | None = (
-        initial_state.to(device=k_w.device, dtype=w_dt) if initial_state is not None else None
+        clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt)).reshape(BH, D_k, D_v)
+        if initial_state is not None
+        else None
     )
-    if state is not None and state.is_inference() and not torch.is_inference_mode_enabled():
-        state = state.clone()
-    chunks: list[
-        tuple[
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor | None,
-            torch.Tensor | None,
-        ]
-    ] = []
-    for start in range(0, T, chunk_size):
-        end = min(start + chunk_size, T)
-        C = end - start
-        is_last = end == T
-        tril = gdn_tril_mask(C, k_w.device, w_dt)
 
-        kc = k_w[:, :, start:end]
-        vc = v_w[:, :, start:end]
-        gc = g_w[:, :, start:end]
-        bc = b_w[:, :, start:end]
+    # Single-chunk fast path (T <= chunk_size): skip W_k solve when initial_state is None.
+    if T <= chunk_size:
+        tril = gdn_tril_mask(T, k_w.device, w_dt)
+        kc_k = k_w.reshape(B * H_k, T, D_k)
+        kc_k_t = kc_k.transpose(-2, -1)
+        vc_s = v_w.reshape(BH, T, D_v)
+        gc_s = g_w.reshape(BH, T)
+        bc_s = b_w.reshape(BH, T)
 
-        G = gc.cumsum(dim=-1)
-        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
-        decay_causal = (diff * tril).exp() * tril
-
-        kk = torch.matmul(kc, kc.transpose(-2, -1))
-        state_in = state
-        if rep == 1:
-            M = (bc.unsqueeze(-1) * decay_causal) * kk
-            if state_in is None:
-                rhs = bc.unsqueeze(-1) * vc
-                e_in = None
-            else:
-                e_in = G.exp().unsqueeze(-1)
-                rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_in * kc, state_in))
-            U = solve_triangular_lower_unit(M, rhs)
-            if not last_only or is_last:
-                chunks.append((kc, decay_causal, U, G, state_in, e_in))
-            if not is_last:
-                G_end = G[:, :, -1:]
-                end_decay = (G_end - G).exp().unsqueeze(-1)
-                state_write = torch.matmul(kc.transpose(-2, -1), end_decay * U)
-                state = (
-                    state_write
-                    if state_in is None
-                    else G_end.exp().unsqueeze(-1) * state_in + state_write
-                )
+        G_s = gc_s.cumsum(dim=-1)
+        dc_s = ((G_s.unsqueeze(-1) - G_s.unsqueeze(-2)) * tril).exp() * tril
+        kk_k = torch.bmm(kc_k, kc_k_t)
+        kk_v = (
+            kk_k
+            if rep == 1
+            else kk_k.view(B, H_k, 1, T, T).expand(B, H_k, rep, T, T).reshape(BH, T, T)
+        )
+        kc_v = (
+            kc_k
+            if rep == 1
+            else kc_k.view(B, H_k, 1, T, D_k).expand(B, H_k, rep, T, D_k).reshape(BH, T, D_k)
+        )
+        M_s = (bc_s.unsqueeze(-1) * dc_s) * kk_v
+        if state is None:
+            e_in_s: torch.Tensor | None = None
+            rhs_s = bc_s.unsqueeze(-1) * vc_s
         else:
-            kc5 = kc.unsqueeze(2)
-            vc5 = vc.reshape(B, H_k, rep, C, D_v)
-            bc5 = bc.reshape(B, H_k, rep, C)
-            dc5 = decay_causal.reshape(B, H_k, rep, C, C)
-            M5 = (bc5.unsqueeze(-1) * dc5) * kk.unsqueeze(2)
-            if state_in is None:
-                rhs5 = bc5.unsqueeze(-1) * vc5
-                e_in = None
-            else:
-                e_in = G.exp().unsqueeze(-1)
-                e_in5 = e_in.reshape(B, H_k, rep, C, 1)
-                rhs5 = bc5.unsqueeze(-1) * (
-                    vc5 - torch.matmul(e_in5 * kc5, state_in.reshape(B, H_k, rep, D_k, D_v))
-                )
-            U = solve_triangular_lower_unit(
-                M5.reshape(B * H_v, C, C), rhs5.reshape(B * H_v, C, D_v)
-            ).view(B, H_v, C, D_v)
-            if not last_only or is_last:
-                chunks.append((kc, decay_causal, U, G, state_in, e_in))
-            if not is_last:
-                G_end = G[:, :, -1:]
-                end_decay5 = (G_end - G).exp().reshape(B, H_k, rep, C, 1)
-                U5 = U.reshape(B, H_k, rep, C, D_v)
-                state_write = torch.matmul(kc5.transpose(-2, -1), end_decay5 * U5).reshape(
-                    B, H_v, D_k, D_v
-                )
-                state = (
-                    state_write
-                    if state_in is None
-                    else G_end.exp().unsqueeze(-1) * state_in + state_write
-                )
+            e_in_s = G_s.exp().unsqueeze(-1)
+            rhs_s = bc_s.unsqueeze(-1) * (vc_s - torch.bmm(e_in_s * kc_v, state))
+        U_s = solve_triangular_lower_unit(M_s, rhs_s)
 
-    return chunks
+        if last_only:
+            end_decay_s = (G_s[:, -1:] - G_s).exp().unsqueeze(-1)
+            sw_s = torch.bmm(kc_v.transpose(-2, -1), end_decay_s * U_s)
+            if state is None:
+                fin_s = sw_s
+            else:
+                assert e_in_s is not None
+                fin_s = e_in_s[:, -1:, :] * state + sw_s
+            return GDNWYCache(
+                B=B,
+                H_k=H_k,
+                H_v=H_v,
+                T=T,
+                D_k=D_k,
+                D_v=D_v,
+                dtype=w_dt,
+                last_only=True,
+                final_state=fin_s,
+                chunk_size=chunk_size,
+            )
+
+        chunk_s = _GDNWYChunk(
+            k_c_t=kc_k_t,
+            decay_causal=dc_s,
+            U_c=U_s,
+            G_c=G_s,
+            state_in=state,
+            e_in=e_in_s,
+        )
+        return GDNWYCache(
+            B=B,
+            H_k=H_k,
+            H_v=H_v,
+            T=T,
+            D_k=D_k,
+            D_v=D_v,
+            dtype=w_dt,
+            last_only=False,
+            final_state=None,
+            full_chunks=None,
+            n_full=0,
+            chunk_size=chunk_size,
+            tail_chunk=chunk_s,
+        )
+
+    nc = T // chunk_size
+    rem = T - nc * chunk_size
+    t_full = nc * chunk_size
+    tril_f = gdn_tril_mask(chunk_size, k_w.device, w_dt)
+
+    kc_f_k = k_w[:, :, :t_full].reshape(B * H_k * nc, chunk_size, D_k)
+    kc_f_k_t = kc_f_k.transpose(-2, -1)
+    vc_f = v_w[:, :, :t_full].reshape(BH * nc, chunk_size, D_v)
+    gc_f = g_w[:, :, :t_full].reshape(BH * nc, chunk_size)
+    bc_f = b_w[:, :, :t_full].reshape(BH * nc, chunk_size)
+
+    G_f = gc_f.cumsum(dim=-1)
+    dc_f = ((G_f.unsqueeze(-1) - G_f.unsqueeze(-2)) * tril_f).exp() * tril_f
+    kk_f_k = torch.bmm(kc_f_k, kc_f_k_t)
+    kk_f = (
+        kk_f_k
+        if rep == 1
+        else kk_f_k.view(B, H_k, 1, nc, chunk_size, chunk_size)
+        .expand(B, H_k, rep, nc, chunk_size, chunk_size)
+        .reshape(BH * nc, chunk_size, chunk_size)
+    )
+    kc_f_v = (
+        kc_f_k
+        if rep == 1
+        else kc_f_k.view(B, H_k, 1, nc, chunk_size, D_k)
+        .expand(B, H_k, rep, nc, chunk_size, D_k)
+        .reshape(BH * nc, chunk_size, D_k)
+    )
+
+    M_f = (bc_f.unsqueeze(-1) * dc_f) * kk_f
+    e_c_f = G_f.exp().unsqueeze(-1)
+    rhs_cat = torch.cat((bc_f.unsqueeze(-1) * (e_c_f * kc_f_v), bc_f.unsqueeze(-1) * vc_f), dim=-1)
+    WU = solve_triangular_lower_unit(M_f, rhs_cat)
+    W_k_f, U_v_f = WU.split((D_k, D_v), dim=-1)
+
+    W_k_steps = W_k_f.view(BH, nc, chunk_size, D_k).unbind(1)
+    U_v_steps = U_v_f.view(BH, nc, chunk_size, D_v).unbind(1)
+    end_decay_f = (G_f[:, -1:] - G_f).exp().unsqueeze(-1)
+    k_end_t_steps = (
+        (end_decay_f * kc_f_v).transpose(-2, -1).view(BH, nc, D_k, chunk_size).unbind(1)
+    )
+    e_end_steps = e_c_f[:, -1:, :].view(BH, nc, 1, 1).unbind(1)
+
+    u_list: list[torch.Tensor] = []
+    st_list: list[torch.Tensor] = []
+    zero_st = k_w.new_zeros((BH, D_k, D_v))
+    for i in range(nc):
+        st_in = state
+        u_i = U_v_steps[i] if st_in is None else (U_v_steps[i] - torch.bmm(W_k_steps[i], st_in))
+        if not last_only:
+            u_list.append(u_i)
+            st_list.append(zero_st if st_in is None else st_in)
+        sw = torch.bmm(k_end_t_steps[i], u_i)
+        state = sw if st_in is None else (e_end_steps[i] * st_in + sw)
+
+    full_chunk_obj: _GDNWYChunk | None = None
+    if not last_only:
+        full_chunk_obj = _GDNWYChunk(
+            k_c_t=kc_f_k_t,
+            decay_causal=dc_f,
+            U_c=torch.stack(u_list, dim=1).reshape(BH * nc, chunk_size, D_v),
+            G_c=G_f,
+            state_in=torch.stack(st_list, dim=1).reshape(BH * nc, D_k, D_v),
+            e_in=e_c_f,
+        )
+
+    tail_chunk_obj: _GDNWYChunk | None = None
+    if rem > 0:
+        assert state is not None
+        tril_r = gdn_tril_mask(rem, k_w.device, w_dt)
+        kc_r_k = k_w[:, :, t_full:].reshape(B * H_k, rem, D_k)
+        kc_r_k_t = kc_r_k.transpose(-2, -1)
+        vc_r = v_w[:, :, t_full:].reshape(BH, rem, D_v)
+        gc_r = g_w[:, :, t_full:].reshape(BH, rem)
+        bc_r = b_w[:, :, t_full:].reshape(BH, rem)
+
+        G_r = gc_r.cumsum(dim=-1)
+        dc_r = ((G_r.unsqueeze(-1) - G_r.unsqueeze(-2)) * tril_r).exp() * tril_r
+        kk_r_k = torch.bmm(kc_r_k, kc_r_k_t)
+        kk_r = (
+            kk_r_k
+            if rep == 1
+            else kk_r_k.view(B, H_k, 1, rem, rem).expand(B, H_k, rep, rem, rem).reshape(BH, rem, rem)
+        )
+        kc_r_v = (
+            kc_r_k
+            if rep == 1
+            else kc_r_k.view(B, H_k, 1, rem, D_k).expand(B, H_k, rep, rem, D_k).reshape(BH, rem, D_k)
+        )
+
+        M_r = (bc_r.unsqueeze(-1) * dc_r) * kk_r
+        e_in_r = G_r.exp().unsqueeze(-1)
+        rhs_r = bc_r.unsqueeze(-1) * (vc_r - torch.bmm(e_in_r * kc_r_v, state))
+        U_r = solve_triangular_lower_unit(M_r, rhs_r)
+
+        if last_only:
+            end_decay_r = (G_r[:, -1:] - G_r).exp().unsqueeze(-1)
+            sw_r = torch.bmm(kc_r_v.transpose(-2, -1), end_decay_r * U_r)
+            state = e_in_r[:, -1:, :] * state + sw_r
+        else:
+            tail_chunk_obj = _GDNWYChunk(
+                k_c_t=kc_r_k_t,
+                decay_causal=dc_r,
+                U_c=U_r,
+                G_c=G_r,
+                state_in=state,
+                e_in=e_in_r,
+            )
+
+    return GDNWYCache(
+        B=B,
+        H_k=H_k,
+        H_v=H_v,
+        T=T,
+        D_k=D_k,
+        D_v=D_v,
+        dtype=w_dt,
+        last_only=last_only,
+        final_state=state if last_only else None,
+        full_chunks=full_chunk_obj,
+        n_full=nc,
+        chunk_size=chunk_size,
+        tail_chunk=tail_chunk_obj,
+    )
+
+
+def _eval_gdn_wy_chunk_query(
+    qc_k: torch.Tensor,
+    chunk: _GDNWYChunk,
+    *,
+    B: int,
+    H_k: int,
+    rep: int,
+    nc: int,
+    need_grad: bool = False,
+) -> torch.Tensor:
+    C = qc_k.shape[1]
+    D_k = qc_k.shape[2]
+    k_c_t = clone_if_inference(chunk.k_c_t) if need_grad else chunk.k_c_t
+    dc = clone_if_inference(chunk.decay_causal) if need_grad else chunk.decay_causal
+    u_c = clone_if_inference(chunk.U_c) if need_grad else chunk.U_c
+
+    qk_k = torch.bmm(qc_k, k_c_t)
+    if rep == 1:
+        a = dc * qk_k
+        qc_v = qc_k
+    else:
+        a = dc * qk_k.view(B, H_k, 1, nc, C, C).expand(B, H_k, rep, nc, C, C).reshape(
+            B * H_k * rep * nc, C, C
+        )
+        qc_v = qc_k.view(B, H_k, 1, nc, C, D_k).expand(B, H_k, rep, nc, C, D_k).reshape(
+            B * H_k * rep * nc, C, D_k
+        )
+    oc = torch.bmm(a, u_c)
+    if chunk.state_in is not None and chunk.e_in is not None:
+        e_in = clone_if_inference(chunk.e_in) if need_grad else chunk.e_in
+        st_in = clone_if_inference(chunk.state_in) if need_grad else chunk.state_in
+        oc = oc + torch.bmm(e_in * qc_v, st_in)
+    return oc
 
 
 def gdn_wy_query(
     q_h: torch.Tensor,
-    cache: list[
-        tuple[
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor | None,
-            torch.Tensor | None,
-        ]
-    ],
+    cache: GDNWYCache,
     *,
     last_only: bool = False,
 ) -> torch.Tensor:
     """Evaluate exact bGDN output ``[B, Tq, H_v, D_v]`` for ``q_h`` using ``gdn_wy_precompute``."""
-    w_dt = cache[0][0].dtype
-    q_w = q_h.to(w_dt)
-    B, H_k = q_w.shape[0], q_w.shape[1]
-    H_v = cache[0][2].shape[1]
-    if H_v % H_k != 0:
+    B, H_k, T_q, D_k = q_h.shape
+    if B != cache.B or H_k != cache.H_k or D_k != cache.D_k:
         raise ValueError(
-            f"For GVA, cached num_v_heads ({H_v}) must be divisible by q_h num_k_heads ({H_k})"
+            f"q_h shape {(B, H_k, T_q, D_k)} incompatible with cache "
+            f"(B={cache.B}, H_k={cache.H_k}, D_k={cache.D_k})"
         )
-    rep = H_v // H_k
-    if last_only:
-        kc, decay_causal, U, G, state_in, _ = cache[-1]
-        qc_last = q_w[:, :, -1:]
-        if rep == 1:
-            a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
-            oc = torch.matmul(a_last, U)
-            if state_in is not None:
-                e_last = G[:, :, -1:].exp().unsqueeze(-1)
-                oc = oc + torch.matmul(e_last * qc_last, state_in)
-            return oc.transpose(1, 2).to(q_h.dtype)
-        C = kc.shape[2]
-        D_v = U.shape[-1]
-        D_k = kc.shape[-1]
-        qk_last = torch.matmul(qc_last, kc.transpose(-2, -1)).unsqueeze(2)
-        a_last = decay_causal[:, :, -1:, :].view(B, H_k, rep, 1, C) * qk_last
-        oc5 = torch.matmul(a_last, U.view(B, H_k, rep, C, D_v))
-        if state_in is not None:
-            e_last5 = G[:, :, -1:].exp().view(B, H_k, rep, 1, 1)
-            oc5 = oc5 + torch.matmul(
-                e_last5 * qc_last.unsqueeze(2), state_in.view(B, H_k, rep, D_k, D_v)
+    if not last_only:
+        if cache.last_only:
+            raise ValueError(
+                "gdn_wy_query(last_only=False) cannot evaluate a cache built with last_only=True"
             )
-        return oc5.reshape(B, H_v, 1, D_v).transpose(1, 2).to(q_h.dtype)
+        if T_q != cache.T:
+            raise ValueError(f"q_h length ({T_q}) must match cached sequence length ({cache.T})")
+    elif cache.T > 0 and T_q < 1:
+        raise ValueError("last_only=True requires q_h with at least 1 token")
+    if cache.T == 0 or B == 0:
+        out_t = 0 if cache.T == 0 else (1 if last_only else T_q)
+        return q_h.new_empty((B, out_t, cache.H_v, cache.D_v))
 
-    chunks_out: list[torch.Tensor] = []
-    pos = 0
-    for kc, decay_causal, U, _G, state_in, e_in in cache:
-        C = kc.shape[2]
-        qc = q_w[:, :, pos : pos + C]
-        pos += C
-        if rep == 1:
-            a = decay_causal * torch.matmul(qc, kc.transpose(-2, -1))
-            oc = torch.matmul(a, U)
-            if state_in is not None and e_in is not None:
-                oc = oc + torch.matmul(e_in * qc, state_in)
-            chunks_out.append(oc)
+    with disable_autocast(q_h.device):
+        return _gdn_wy_query_impl(q_h, cache, last_only=last_only)
+
+
+def _gdn_wy_query_impl(
+    q_h: torch.Tensor,
+    cache: GDNWYCache,
+    *,
+    last_only: bool,
+) -> torch.Tensor:
+    B, H_k, T_q, D_k = q_h.shape
+    rep = cache.H_v // H_k
+    BH = B * cache.H_v
+    q_w = q_h.to(cache.dtype)
+    need_grad = (
+        torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and q_h.requires_grad
+    )
+
+    if last_only:
+        qc_last = q_w[:, :, -1:]
+        qc_last3 = (
+            qc_last.reshape(BH, 1, D_k)
+            if rep == 1
+            else qc_last.unsqueeze(2).expand(B, H_k, rep, 1, D_k).reshape(BH, 1, D_k)
+        )
+        if cache.last_only:
+            assert cache.final_state is not None
+            fin = clone_if_inference(cache.final_state) if need_grad else cache.final_state
+            oc = torch.bmm(qc_last3, fin)
+            return oc.view(B, cache.H_v, 1, cache.D_v).transpose(1, 2).to(q_h.dtype)
+
+        last_chunk = cache.tail_chunk if cache.tail_chunk is not None else cache.full_chunks
+        assert last_chunk is not None
+        if cache.tail_chunk is None:
+            nc = cache.n_full
+            C = cache.chunk_size
+            kc_t = last_chunk.k_c_t.view(B * H_k, nc, D_k, C)[:, -1]
+            dc_last = last_chunk.decay_causal.view(BH, nc, C, C)[:, -1, -1:, :]
+            U3 = last_chunk.U_c.view(BH, nc, C, cache.D_v)[:, -1]
+            G3 = last_chunk.G_c.view(BH, nc, C)[:, -1]
+            st_in = (
+                None
+                if last_chunk.state_in is None
+                else last_chunk.state_in.view(BH, nc, D_k, cache.D_v)[:, -1]
+            )
         else:
-            D_v = U.shape[-1]
-            D_k = kc.shape[-1]
-            qk = torch.matmul(qc, kc.transpose(-2, -1)).unsqueeze(2)
-            a = decay_causal.view(B, H_k, rep, C, C) * qk
-            oc5 = torch.matmul(a, U.view(B, H_k, rep, C, D_v))
-            if state_in is not None and e_in is not None:
-                e_in5 = e_in.view(B, H_k, rep, C, 1)
-                oc5 = oc5 + torch.matmul(
-                    e_in5 * qc.unsqueeze(2), state_in.view(B, H_k, rep, D_k, D_v)
-                )
-            chunks_out.append(oc5.reshape(B, H_v, C, D_v))
-    out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
+            C = last_chunk.k_c_t.shape[-1]
+            kc_t = last_chunk.k_c_t
+            dc_last = last_chunk.decay_causal[:, -1:, :]
+            U3 = last_chunk.U_c
+            G3 = last_chunk.G_c
+            st_in = last_chunk.state_in
+        if need_grad:
+            kc_t = clone_if_inference(kc_t)
+            dc_last = clone_if_inference(dc_last)
+            U3 = clone_if_inference(U3)
+            G3 = clone_if_inference(G3)
+            if st_in is not None:
+                st_in = clone_if_inference(st_in)
+        qk_last = torch.bmm(qc_last.reshape(B * H_k, 1, D_k), kc_t)
+        if rep > 1:
+            qk_last = qk_last.view(B, H_k, 1, 1, C).expand(B, H_k, rep, 1, C).reshape(BH, 1, C)
+        oc = torch.bmm(dc_last * qk_last, U3)
+        if st_in is not None:
+            e_last = G3[:, -1:].exp().unsqueeze(-1)
+            oc = oc + torch.bmm(e_last * qc_last3, st_in)
+        return oc.view(B, cache.H_v, 1, cache.D_v).transpose(1, 2).to(q_h.dtype)
+
+    parts: list[torch.Tensor] = []
+    t_full = cache.n_full * cache.chunk_size
+    if cache.full_chunks is not None:
+        qc_full_k = q_w[:, :, :t_full].reshape(B * H_k * cache.n_full, cache.chunk_size, D_k)
+        oc_full = _eval_gdn_wy_chunk_query(
+            qc_full_k,
+            cache.full_chunks,
+            B=B,
+            H_k=H_k,
+            rep=rep,
+            nc=cache.n_full,
+            need_grad=need_grad,
+        )
+        parts.append(oc_full.view(B, cache.H_v, t_full, cache.D_v))
+    if cache.tail_chunk is not None:
+        rem = T_q - t_full
+        qc_tail_k = q_w[:, :, t_full:].reshape(B * H_k, rem, D_k)
+        oc_tail = _eval_gdn_wy_chunk_query(
+            qc_tail_k,
+            cache.tail_chunk,
+            B=B,
+            H_k=H_k,
+            rep=rep,
+            nc=1,
+            need_grad=need_grad,
+        )
+        parts.append(oc_tail.view(B, cache.H_v, rem, cache.D_v))
+    out_h = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
     return out_h.transpose(1, 2).to(q_h.dtype)
 
 
@@ -1098,195 +1487,398 @@ def gdn_recurrence_wy(
     return_bhtd: bool = False,
     chunk_size: int = GDN_WY_CHUNK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Exact parallel chunked WY delta-rule recurrence (differentiable, GPU & CPU fast path).
+    """Exact chunk-parallel WY delta-rule recurrence (differentiable, GPU & CPU fast path).
 
     Supports native GVA (``q_h, k_h: [B, H_k, T, D_k]``, ``v_h: [B, H_v, T, D_v]``, ``H_v % H_k == 0``)
-    without repeating ``q_h`` or ``k_h`` (``kk`` and ``qk`` are computed once at ``H_k``).
+    without repeating ``q_h`` or ``k_h`` for Gram products (``kk`` and ``qk`` run once at ``H_k``).
     """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     H_k, H_v, rep = _resolve_gva_heads(q_h, k_h, v_h)
     B, _, T, D_k = k_h.shape
     D_v = v_h.shape[-1]
+    if decay_h.shape != (B, H_v, T):
+        raise ValueError(f"decay_h must have shape {(B, H_v, T)}, got {tuple(decay_h.shape)}")
     w_dt = work_dtype(k_h.dtype)
+    if T == 0 or B == 0:
+        return _empty_gdn_recurrence_result(
+            q_h,
+            H_v,
+            D_k,
+            D_v,
+            w_dt=w_dt,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            return_bhtd=return_bhtd,
+            T=0 if T == 0 else (1 if last_only else T),
+        )
+
+    with disable_autocast(q_h.device):
+        return _gdn_recurrence_wy_impl(
+            q_h,
+            k_h,
+            v_h,
+            decay_h,
+            beta_h,
+            H_k=H_k,
+            H_v=H_v,
+            rep=rep,
+            w_dt=w_dt,
+            scale=scale,
+            initial_state=initial_state,
+            last_only=last_only,
+            output_final_state=output_final_state,
+            return_bhtd=return_bhtd,
+            chunk_size=chunk_size,
+        )
+
+
+def _gdn_recurrence_wy_impl(
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    decay_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    H_k: int,
+    H_v: int,
+    rep: int,
+    w_dt: torch.dtype,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    last_only: bool,
+    output_final_state: bool,
+    return_bhtd: bool,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    B, _, T, D_k = k_h.shape
+    D_v = v_h.shape[-1]
+    BH = B * H_v
+
+    # On MPS with autograd enabled and full-length q_h, avoid extra M=1 last_only bmm shapes
+    # (which evict MPS's 15-entry bmm MPSGraph cache) by slicing the last token at the end.
+    slice_last = (
+        last_only
+        and q_h.device.type == "mps"
+        and torch.is_grad_enabled()
+        and q_h.shape[2] == T
+        and T > 1
+    )
+    eff_last_only = last_only and not slice_last
+
     q_w = q_h.to(w_dt)
     if scale != 1.0:
         q_w = q_w * scale
     k_w = k_h.to(w_dt)
     v_w = v_h.to(w_dt)
-    g_w = decay_h.to(w_dt)
+    g_w = decay_h.to(w_dt).clamp_min(-105.0 if w_dt == torch.float32 else -750.0)
     b_w = beta_h.to(w_dt)
 
-    if T <= chunk_size and not output_final_state and initial_state is None:
+    # Single-chunk fast path (T <= chunk_size): zero chunking loop overhead.
+    if T <= chunk_size:
         tril = gdn_tril_mask(T, k_w.device, w_dt)
-        if rep == 1:
-            BH = B * H_v
-            k3 = k_w.reshape(BH, T, D_k)
-            v3 = v_w.reshape(BH, T, D_v)
-            g3 = g_w.reshape(BH, T)
-            b3 = b_w.reshape(BH, T)
+        kc_k = k_w.reshape(B * H_k, T, D_k)
+        kc_k_t = kc_k.transpose(-2, -1)
+        vc3 = v_w.reshape(BH, T, D_v)
+        gc3 = g_w.reshape(BH, T)
+        bc3 = b_w.reshape(BH, T)
 
-            G = g3.cumsum(dim=-1)
-            decay_causal = ((G.unsqueeze(-1) - G.unsqueeze(-2)) * tril).exp() * tril
-            M = (b3.unsqueeze(-1) * decay_causal) * torch.bmm(k3, k3.transpose(-2, -1))
-            U = solve_triangular_lower_unit(M, b3.unsqueeze(-1) * v3)
-
-            if last_only:
-                q3 = q_w[:, :, -1:].reshape(BH, 1, D_k)
-                a_last = decay_causal[:, -1:, :] * torch.bmm(q3, k3.transpose(-2, -1))
-                out_h = torch.bmm(a_last, U).view(B, H_v, 1, D_v)
-            else:
-                q3 = q_w.reshape(BH, T, D_k)
-                a = decay_causal * torch.bmm(q3, k3.transpose(-2, -1))
-                out_h = torch.bmm(a, U).view(B, H_v, T, D_v)
+        G3 = gc3.cumsum(dim=-1)
+        dc3 = ((G3.unsqueeze(-1) - G3.unsqueeze(-2)) * tril).exp() * tril
+        kk_k = torch.bmm(kc_k, kc_k_t)
+        kk3 = (
+            kk_k
+            if rep == 1
+            else kk_k.view(B, H_k, 1, T, T).expand(B, H_k, rep, T, T).reshape(BH, T, T)
+        )
+        kc3 = (
+            kc_k
+            if rep == 1
+            else kc_k.view(B, H_k, 1, T, D_k).expand(B, H_k, rep, T, D_k).reshape(BH, T, D_k)
+        )
+        M3 = (bc3.unsqueeze(-1) * dc3) * kk3
+        state_in: torch.Tensor | None = None
+        e_c3: torch.Tensor | None = None
+        if initial_state is None:
+            rhs3 = bc3.unsqueeze(-1) * vc3
         else:
-            kk = torch.matmul(k_w, k_w.transpose(-2, -1)).unsqueeze(2)  # [B, H_k, 1, T, T]
-            g5 = g_w.reshape(B, H_k, rep, T)
-            b5 = b_w.reshape(B, H_k, rep, T)
-            v5 = v_w.reshape(B, H_k, rep, T, D_v)
+            st_in = clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt))
+            state_in = st_in.reshape(BH, D_k, D_v)
+            e_c3 = G3.exp().unsqueeze(-1)
+            rhs3 = bc3.unsqueeze(-1) * (vc3 - torch.bmm(e_c3 * kc3, state_in))
 
-            G = g5.cumsum(dim=-1)
-            decay_causal = ((G.unsqueeze(-1) - G.unsqueeze(-2)) * tril).exp() * tril
-            M = ((b5.unsqueeze(-1) * decay_causal) * kk).reshape(B * H_v, T, T)
-            rhs = (b5.unsqueeze(-1) * v5).reshape(B * H_v, T, D_v)
-            U5 = solve_triangular_lower_unit(M, rhs).view(B, H_k, rep, T, D_v)
+        U3 = solve_triangular_lower_unit(M3, rhs3)
 
-            if last_only:
-                qk_last = torch.matmul(q_w[:, :, -1:], k_w.transpose(-2, -1)).unsqueeze(2)
-                a_last = decay_causal[..., -1:, :] * qk_last
-                out_h = torch.matmul(a_last, U5).reshape(B, H_v, 1, D_v)
+        if eff_last_only:
+            qc_last_k = q_w[:, :, -1:].reshape(B * H_k, 1, D_k)
+            qk_last = torch.bmm(qc_last_k, kc_k_t)
+            if rep > 1:
+                qk_last = qk_last.view(B, H_k, 1, 1, T).expand(B, H_k, rep, 1, T).reshape(BH, 1, T)
+            oc3 = torch.bmm(dc3[:, -1:, :] * qk_last, U3)
+            if state_in is not None:
+                assert e_c3 is not None
+                qc_last3 = (
+                    qc_last_k
+                    if rep == 1
+                    else qc_last_k.view(B, H_k, 1, 1, D_k)
+                    .expand(B, H_k, rep, 1, D_k)
+                    .reshape(BH, 1, D_k)
+                )
+                oc3 = oc3 + torch.bmm(e_c3[:, -1:, :] * qc_last3, state_in)
+            out_h = oc3.view(B, H_v, 1, D_v)
+        else:
+            qc_k = q_w.reshape(B * H_k, T, D_k)
+            qk_k = torch.bmm(qc_k, kc_k_t)
+            qk3 = (
+                qk_k
+                if rep == 1
+                else qk_k.view(B, H_k, 1, T, T).expand(B, H_k, rep, T, T).reshape(BH, T, T)
+            )
+            oc3 = torch.bmm(dc3 * qk3, U3)
+            if state_in is not None:
+                assert e_c3 is not None
+                qc3 = (
+                    qc_k
+                    if rep == 1
+                    else qc_k.view(B, H_k, 1, T, D_k)
+                    .expand(B, H_k, rep, T, D_k)
+                    .reshape(BH, T, D_k)
+                )
+                oc3 = oc3 + torch.bmm(e_c3 * qc3, state_in)
+            out_h = oc3.view(B, H_v, T, D_v)
+            if slice_last:
+                out_h = out_h[:, :, -1:]
+
+        final_state: torch.Tensor | None = None
+        if output_final_state:
+            end_decay3 = (G3[:, -1:] - G3).exp().unsqueeze(-1)
+            sw3 = torch.bmm(kc3.transpose(-2, -1), end_decay3 * U3)
+            if state_in is None:
+                final_state = sw3.view(B, H_v, D_k, D_v)
             else:
-                qk = torch.matmul(q_w, k_w.transpose(-2, -1)).unsqueeze(2)
-                a = decay_causal * qk
-                out_h = torch.matmul(a, U5).reshape(B, H_v, T, D_v)
+                assert e_c3 is not None
+                final_state = (e_c3[:, -1:, :] * state_in + sw3).view(B, H_v, D_k, D_v)
+
         if not return_bhtd:
             out_h = out_h.transpose(1, 2)
-        return out_h.to(q_h.dtype), None
+        return out_h.to(q_h.dtype), final_state
 
-    BH = B * H_v
+    # Multi-chunk UT/WY path: batch all full chunks' Gram + triangular solves + output matmuls,
+    # keeping only the tiny inter-chunk state loop with .unbind(1) (O(nc) backward).
     state: torch.Tensor | None = (
-        initial_state.to(device=k_w.device, dtype=w_dt) if initial_state is not None else None
+        clone_if_inference(initial_state.to(device=k_w.device, dtype=w_dt)).reshape(BH, D_k, D_v)
+        if initial_state is not None
+        else None
     )
-    if state is not None and state.is_inference() and not torch.is_inference_mode_enabled():
-        state = state.clone()
-    if state is not None:
-        state = state.reshape(BH, D_k, D_v) if rep == 1 else state.reshape(B, H_k, rep, D_k, D_v)
+
+    nc = T // chunk_size
+    rem = T - nc * chunk_size
+    t_full = nc * chunk_size
+    tril_f = gdn_tril_mask(chunk_size, k_w.device, w_dt)
+
+    kc_f_k = k_w[:, :, :t_full].reshape(B * H_k * nc, chunk_size, D_k)
+    kc_f_k_t = kc_f_k.transpose(-2, -1)
+    vc_f = v_w[:, :, :t_full].reshape(BH * nc, chunk_size, D_v)
+    gc_f = g_w[:, :, :t_full].reshape(BH * nc, chunk_size)
+    bc_f = b_w[:, :, :t_full].reshape(BH * nc, chunk_size)
+
+    G_f = gc_f.cumsum(dim=-1)
+    dc_f = ((G_f.unsqueeze(-1) - G_f.unsqueeze(-2)) * tril_f).exp() * tril_f
+    kk_f_k = torch.bmm(kc_f_k, kc_f_k_t)
+    kk_f = (
+        kk_f_k
+        if rep == 1
+        else kk_f_k.view(B, H_k, 1, nc, chunk_size, chunk_size)
+        .expand(B, H_k, rep, nc, chunk_size, chunk_size)
+        .reshape(BH * nc, chunk_size, chunk_size)
+    )
+    kc_f_v = (
+        kc_f_k
+        if rep == 1
+        else kc_f_k.view(B, H_k, 1, nc, chunk_size, D_k)
+        .expand(B, H_k, rep, nc, chunk_size, D_k)
+        .reshape(BH * nc, chunk_size, D_k)
+    )
+
+    M_f = (bc_f.unsqueeze(-1) * dc_f) * kk_f
+    e_c_f = G_f.exp().unsqueeze(-1)
+    rhs_cat = torch.cat((bc_f.unsqueeze(-1) * (e_c_f * kc_f_v), bc_f.unsqueeze(-1) * vc_f), dim=-1)
+    WU = solve_triangular_lower_unit(M_f, rhs_cat)
+    W_k_f, U_v_f = WU.split((D_k, D_v), dim=-1)
+
+    W_k_steps = W_k_f.view(BH, nc, chunk_size, D_k).unbind(1)
+    U_v_steps = U_v_f.view(BH, nc, chunk_size, D_v).unbind(1)
+    end_decay_f = (G_f[:, -1:] - G_f).exp().unsqueeze(-1)
+    k_end_t_steps = (
+        (end_decay_f * kc_f_v).transpose(-2, -1).view(BH, nc, D_k, chunk_size).unbind(1)
+    )
+    e_end_steps = e_c_f[:, -1:, :].view(BH, nc, 1, 1).unbind(1)
+
     chunks_out: list[torch.Tensor] = []
+    if not eff_last_only:
+        qc_f_k = q_w[:, :, :t_full].reshape(B * H_k * nc, chunk_size, D_k)
+        qk_f_k = torch.bmm(qc_f_k, kc_f_k_t)
+        qk_f = (
+            qk_f_k
+            if rep == 1
+            else qk_f_k.view(B, H_k, 1, nc, chunk_size, chunk_size)
+            .expand(B, H_k, rep, nc, chunk_size, chunk_size)
+            .reshape(BH * nc, chunk_size, chunk_size)
+        )
+        a_f = dc_f * qk_f
+        qc_f_v = (
+            qc_f_k
+            if rep == 1
+            else qc_f_k.view(B, H_k, 1, nc, chunk_size, D_k)
+            .expand(B, H_k, rep, nc, chunk_size, D_k)
+            .reshape(BH * nc, chunk_size, D_k)
+        )
 
-    for start in range(0, T, chunk_size):
-        end = min(start + chunk_size, T)
-        C = end - start
-        is_last = end == T
-        tril = gdn_tril_mask(C, k_w.device, w_dt)
+        # On MPS with <= 16 chunks, compute per-chunk o_state inside the state loop so it reuses
+        # W_k @ state's [BH, C, D_k] @ [BH, D_k, D_v] bmm graph cache entry.
+        loop_o_state = k_w.device.type == "mps" and nc <= 16
+        u_steps: list[torch.Tensor] = []
+        st_steps: list[torch.Tensor] = []
+        o_state_steps: list[torch.Tensor] = []
+        q_e_steps = (
+            (e_c_f * qc_f_v).view(BH, nc, chunk_size, D_k).unbind(1) if loop_o_state else ()
+        )
+        had_init = state is not None
+        for i in range(nc):
+            st_in = state
+            u_i = U_v_steps[i] if st_in is None else (U_v_steps[i] - torch.bmm(W_k_steps[i], st_in))
+            u_steps.append(u_i)
+            if st_in is not None:
+                if loop_o_state:
+                    o_state_steps.append(torch.bmm(q_e_steps[i], st_in))
+                else:
+                    st_steps.append(st_in)
+            if i < nc - 1 or rem > 0 or output_final_state:
+                sw = torch.bmm(k_end_t_steps[i], u_i)
+                state = sw if st_in is None else (e_end_steps[i] * st_in + sw)
 
-        kc = k_w[:, :, start:end]
-        vc = v_w[:, :, start:end]
-        gc = g_w[:, :, start:end]
-        bc = b_w[:, :, start:end]
-
-        if rep == 1:
-            kc3 = kc.reshape(BH, C, D_k)
-            vc3 = vc.reshape(BH, C, D_v)
-            gc3 = gc.reshape(BH, C)
-            bc3 = bc.reshape(BH, C)
-
-            G3 = gc3.cumsum(dim=-1)
-            decay_causal3 = ((G3.unsqueeze(-1) - G3.unsqueeze(-2)) * tril).exp() * tril
-
-            M3 = (bc3.unsqueeze(-1) * decay_causal3) * torch.bmm(kc3, kc3.transpose(-2, -1))
-            e_c3: torch.Tensor | None = None
-            if state is None:
-                rhs3 = bc3.unsqueeze(-1) * vc3
+        u_all = torch.stack(u_steps, dim=1).reshape(BH * nc, chunk_size, D_v)
+        o_full = torch.bmm(a_f, u_all).view(BH, nc, chunk_size, D_v)
+        if loop_o_state:
+            if o_state_steps:
+                o_st = torch.stack(o_state_steps, dim=1)
+                if had_init:
+                    o_full = o_full + o_st
+                else:
+                    o_full = torch.cat((o_full[:, :1], o_full[:, 1:] + o_st), dim=1)
+        elif st_steps:
+            q_e_all = (e_c_f * qc_f_v).view(BH, nc, chunk_size, D_k)
+            if had_init:
+                st_all = torch.stack(st_steps, dim=1).reshape(BH * nc, D_k, D_v)
+                o_full = o_full + torch.bmm(
+                    q_e_all.reshape(BH * nc, chunk_size, D_k), st_all
+                ).view(BH, nc, chunk_size, D_v)
             else:
-                e_c3 = G3.exp().unsqueeze(-1)
-                rhs3 = bc3.unsqueeze(-1) * (vc3 - torch.bmm(e_c3 * kc3, state))
+                st_all = torch.stack(st_steps, dim=1).reshape(BH * (nc - 1), D_k, D_v)
+                q_e_tail = q_e_all[:, 1:].reshape(BH * (nc - 1), chunk_size, D_k)
+                o_state = torch.bmm(q_e_tail, st_all).view(BH, nc - 1, chunk_size, D_v)
+                o_full = torch.cat((o_full[:, :1], o_full[:, 1:] + o_state), dim=1)
+        chunks_out.append(o_full.reshape(B, H_v, t_full, D_v))
+    else:
+        for i in range(nc):
+            st_in = state
+            u_i = U_v_steps[i] if st_in is None else (U_v_steps[i] - torch.bmm(W_k_steps[i], st_in))
+            if rem == 0 and i == nc - 1:
+                qc_last = q_w[:, :, -1:]
+                qc_last3 = (
+                    qc_last.reshape(BH, 1, D_k)
+                    if rep == 1
+                    else qc_last.unsqueeze(2).expand(B, H_k, rep, 1, D_k).reshape(BH, 1, D_k)
+                )
+                a_last3 = torch.bmm(qc_last3, k_end_t_steps[i])
+                o_last = torch.bmm(a_last3, u_i)
+                if st_in is not None:
+                    o_last = o_last + torch.bmm(e_end_steps[i] * qc_last3, st_in)
+                chunks_out.append(o_last.view(B, H_v, 1, D_v))
+            if i < nc - 1 or rem > 0 or output_final_state:
+                sw = torch.bmm(k_end_t_steps[i], u_i)
+                state = sw if st_in is None else (e_end_steps[i] * st_in + sw)
 
-            U3 = solve_triangular_lower_unit(M3, rhs3)
+    if rem > 0:
+        assert state is not None
+        tril_r = gdn_tril_mask(rem, k_w.device, w_dt)
+        kc_r_k = k_w[:, :, t_full:].reshape(B * H_k, rem, D_k)
+        kc_r_k_t = kc_r_k.transpose(-2, -1)
+        vc_r = v_w[:, :, t_full:].reshape(BH, rem, D_v)
+        gc_r = g_w[:, :, t_full:].reshape(BH, rem)
+        bc_r = b_w[:, :, t_full:].reshape(BH, rem)
 
-            if not last_only or is_last:
-                if last_only:
-                    qc_last3 = q_w[:, :, -1:].reshape(BH, 1, D_k)
-                    a_last3 = decay_causal3[:, -1:, :] * torch.bmm(qc_last3, kc3.transpose(-2, -1))
-                    oc3 = torch.bmm(a_last3, U3)
-                    if state is not None:
-                        assert e_c3 is not None
-                        oc3 = oc3 + torch.bmm(e_c3[:, -1:, :] * qc_last3, state)
-                    chunks_out.append(oc3.view(B, H_v, 1, D_v))
-                else:
-                    qc3 = q_w[:, :, start:end].reshape(BH, C, D_k)
-                    a3 = decay_causal3 * torch.bmm(qc3, kc3.transpose(-2, -1))
-                    oc3 = torch.bmm(a3, U3)
-                    if state is not None:
-                        assert e_c3 is not None
-                        oc3 = oc3 + torch.bmm(e_c3 * qc3, state)
-                    chunks_out.append(oc3.view(B, H_v, C, D_v))
+        G_r = gc_r.cumsum(dim=-1)
+        dc_r = ((G_r.unsqueeze(-1) - G_r.unsqueeze(-2)) * tril_r).exp() * tril_r
+        kk_r_k = torch.bmm(kc_r_k, kc_r_k_t)
+        kk_r = (
+            kk_r_k
+            if rep == 1
+            else kk_r_k.view(B, H_k, 1, rem, rem).expand(B, H_k, rep, rem, rem).reshape(BH, rem, rem)
+        )
+        kc_r_v = (
+            kc_r_k
+            if rep == 1
+            else kc_r_k.view(B, H_k, 1, rem, D_k).expand(B, H_k, rep, rem, D_k).reshape(BH, rem, D_k)
+        )
 
-            if not is_last or output_final_state:
-                G_end3 = G3[:, -1:]
-                end_decay3 = (G_end3 - G3).exp().unsqueeze(-1)
-                state_write3 = torch.bmm(kc3.transpose(-2, -1), end_decay3 * U3)
-                if state is None:
-                    state = state_write3
-                else:
-                    assert e_c3 is not None
-                    state = e_c3[:, -1:, :] * state + state_write3
+        M_r = (bc_r.unsqueeze(-1) * dc_r) * kk_r
+        e_c_r = G_r.exp().unsqueeze(-1)
+        rhs_r = bc_r.unsqueeze(-1) * (vc_r - torch.bmm(e_c_r * kc_r_v, state))
+        U_r = solve_triangular_lower_unit(M_r, rhs_r)
+
+        if eff_last_only:
+            qc_last_k = q_w[:, :, -1:].reshape(B * H_k, 1, D_k)
+            qk_last_r = torch.bmm(qc_last_k, kc_r_k_t)
+            if rep > 1:
+                qk_last_r = (
+                    qk_last_r.view(B, H_k, 1, 1, rem).expand(B, H_k, rep, 1, rem).reshape(BH, 1, rem)
+                )
+            qc_last3 = (
+                qc_last_k
+                if rep == 1
+                else qc_last_k.view(B, H_k, 1, 1, D_k)
+                .expand(B, H_k, rep, 1, D_k)
+                .reshape(BH, 1, D_k)
+            )
+            o_r = torch.bmm(dc_r[:, -1:, :] * qk_last_r, U_r) + torch.bmm(
+                e_c_r[:, -1:, :] * qc_last3, state
+            )
+            chunks_out.append(o_r.view(B, H_v, 1, D_v))
         else:
-            kc5 = kc.unsqueeze(2)
-            vc5 = vc.reshape(B, H_k, rep, C, D_v)
-            gc5 = gc.reshape(B, H_k, rep, C)
-            bc5 = bc.reshape(B, H_k, rep, C)
+            qc_r_k = q_w[:, :, t_full:].reshape(B * H_k, rem, D_k)
+            qk_r_k = torch.bmm(qc_r_k, kc_r_k_t)
+            qk_r = (
+                qk_r_k
+                if rep == 1
+                else qk_r_k.view(B, H_k, 1, rem, rem)
+                .expand(B, H_k, rep, rem, rem)
+                .reshape(BH, rem, rem)
+            )
+            qc_r_v = (
+                qc_r_k
+                if rep == 1
+                else qc_r_k.view(B, H_k, 1, rem, D_k)
+                .expand(B, H_k, rep, rem, D_k)
+                .reshape(BH, rem, D_k)
+            )
+            o_r = torch.bmm(dc_r * qk_r, U_r) + torch.bmm(e_c_r * qc_r_v, state)
+            chunks_out.append(o_r.view(B, H_v, rem, D_v))
 
-            G5 = gc5.cumsum(dim=-1)
-            decay_causal5 = ((G5.unsqueeze(-1) - G5.unsqueeze(-2)) * tril).exp() * tril
-
-            kk = torch.matmul(kc, kc.transpose(-2, -1)).unsqueeze(2)
-            M5 = (bc5.unsqueeze(-1) * decay_causal5) * kk
-            e_c5: torch.Tensor | None = None
-            if state is None:
-                rhs5 = bc5.unsqueeze(-1) * vc5
-            else:
-                e_c5 = G5.exp().unsqueeze(-1)
-                rhs5 = bc5.unsqueeze(-1) * (vc5 - torch.matmul(e_c5 * kc5, state))
-
-            U5 = solve_triangular_lower_unit(
-                M5.reshape(BH, C, C), rhs5.reshape(BH, C, D_v)
-            ).view(B, H_k, rep, C, D_v)
-
-            if not last_only or is_last:
-                if last_only:
-                    qc_last = q_w[:, :, -1:]
-                    qk_last = torch.matmul(qc_last, kc.transpose(-2, -1)).unsqueeze(2)
-                    a_last5 = decay_causal5[..., -1:, :] * qk_last
-                    oc5 = torch.matmul(a_last5, U5)
-                    if state is not None:
-                        assert e_c5 is not None
-                        oc5 = oc5 + torch.matmul(e_c5[..., -1:, :] * qc_last.unsqueeze(2), state)
-                    chunks_out.append(oc5.reshape(B, H_v, 1, D_v))
-                else:
-                    qc = q_w[:, :, start:end]
-                    qk = torch.matmul(qc, kc.transpose(-2, -1)).unsqueeze(2)
-                    a5 = decay_causal5 * qk
-                    oc5 = torch.matmul(a5, U5)
-                    if state is not None:
-                        assert e_c5 is not None
-                        oc5 = oc5 + torch.matmul(e_c5 * qc.unsqueeze(2), state)
-                    chunks_out.append(oc5.reshape(B, H_v, C, D_v))
-
-            if not is_last or output_final_state:
-                G_end5 = G5[..., -1:]
-                end_decay5 = (G_end5 - G5).exp().unsqueeze(-1)
-                state_write5 = torch.matmul(kc5.transpose(-2, -1), end_decay5 * U5)
-                if state is None:
-                    state = state_write5
-                else:
-                    assert e_c5 is not None
-                    state = e_c5[..., -1:, :] * state + state_write5
+        if output_final_state:
+            end_decay_r = (G_r[:, -1:] - G_r).exp().unsqueeze(-1)
+            sw_r = torch.bmm(kc_r_v.transpose(-2, -1), end_decay_r * U_r)
+            state = e_c_r[:, -1:, :] * state + sw_r
 
     out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
+    if slice_last:
+        out_h = out_h[:, :, -1:]
     if not return_bhtd:
         out_h = out_h.transpose(1, 2)
-    final_state = (
+    final_state_out = (
         state.reshape(B, H_v, D_k, D_v) if (output_final_state and state is not None) else None
     )
-    return out_h.to(q_h.dtype), final_state
+    return out_h.to(q_h.dtype), final_state_out
 
 
 def gdn_recurrence(
@@ -1316,13 +1908,38 @@ def gdn_recurrence(
     returns ``(output [B, Tq, H_v, D_v] or [B, H_v, Tq, D_v] if return_bhtd,
     final_state | None)``.
     """
-    _resolve_gva_heads(q_h, k_h, v_h)
-    T, D = k_h.shape[2], k_h.shape[3]
+    _, H_v, _ = _resolve_gva_heads(q_h, k_h, v_h)
+    B, T, D = q_h.shape[0], k_h.shape[2], k_h.shape[3]
+    D_v = v_h.shape[-1]
+    if T == 0 or B == 0:
+        return _empty_gdn_recurrence_result(
+            q_h,
+            H_v,
+            D,
+            D_v,
+            w_dt=work_dtype(k_h.dtype),
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            return_bhtd=return_bhtd,
+            T=0 if T == 0 else (1 if last_only else T),
+        )
     can_use_fla = (
         allow_fla
         and not last_only
         and k_h.dtype != torch.float64
-        and not is_functorch_or_forward_ad(q_h, k_h, v_h, alpha_h, beta_h, decay_h, b_logits, raw_decay, initial_state)
+        and not is_functorch_or_forward_ad(
+            q_h,
+            k_h,
+            v_h,
+            alpha_h,
+            beta_h,
+            decay_h,
+            b_logits,
+            raw_decay,
+            A_log,
+            dt_bias,
+            initial_state,
+        )
         and should_use_fla_gdn(k_h.device, T, D)
         and (
             decay_h is not None

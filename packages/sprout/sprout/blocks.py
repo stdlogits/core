@@ -19,7 +19,11 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.modules import module as _nn_module
 
-from ._device import is_functorch_or_forward_ad as _is_functorch_or_forward_ad, work_dtype
+from ._device import (
+    disable_autocast as _disable_autocast,
+    is_functorch_or_forward_ad as _is_functorch_or_forward_ad,
+    work_dtype,
+)
 from .gdn_ops import (
     causal_depthwise_conv,
     causal_mask,
@@ -39,6 +43,7 @@ from .kda_ops import (
 DECAY_STEP_RANGE: tuple[float, float] = (1e-3, 1e-1)
 _FUSE_LINEAR_MAX_DIM: int = 128
 _STACKED_ROUTER_MAX_ELEMENTS: int = 512 * 1024
+_STACKED_ROUTER_MAX_LOWP_ELEMENTS: int = 256 * 1024
 
 
 def _has_global_hooks() -> bool:
@@ -233,23 +238,26 @@ def _route_impl_stacked(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dt = sources[0].dtype
     w_dt = qw.dtype
-    s_stack = torch.stack(sources, dim=0)
-    sw = s_stack if s_stack.dtype == w_dt else s_stack.to(w_dt)
-    dots = torch.matmul(sw, qw)
-    if source_inv_rms is not None and all(r is not None for r in source_inv_rms):
-        inv_rms = torch.stack(cast(list[torch.Tensor], list(source_inv_rms)), dim=0)
-    else:
-        inv_rms = torch.rsqrt(sw.square().mean(dim=-1) + eps)
-    if len(sources) == 2:
-        w1 = torch.sigmoid(dots[1] * inv_rms[1] - dots[0] * inv_rms[0] + (bw[1] - bw[0]))
-        routed = (sources[0].to(w_dt) + w1.unsqueeze(-1) * (sources[1].to(w_dt) - sources[0].to(w_dt))).to(dt)
-        weights = torch.stack((1.0 - w1, w1), dim=0)
+    with _disable_autocast(sources[0].device):
+        s_stack = torch.stack(sources, dim=0)
+        sw = s_stack if s_stack.dtype == w_dt else s_stack.to(w_dt)
+        dots = torch.matmul(sw, qw)
+        if source_inv_rms is not None and all(r is not None for r in source_inv_rms):
+            inv_rms = torch.stack(cast(list[torch.Tensor], list(source_inv_rms)), dim=0)
+        else:
+            inv_rms = torch.rsqrt(sw.square().mean(dim=-1) + eps)
+        if len(sources) == 2:
+            w1 = torch.sigmoid(dots[1] * inv_rms[1] - dots[0] * inv_rms[0] + (bw[1] - bw[0]))
+            routed = (
+                sources[0].to(w_dt) + w1.unsqueeze(-1) * (sources[1].to(w_dt) - sources[0].to(w_dt))
+            ).to(dt)
+            weights = torch.stack((1.0 - w1, w1), dim=0)
+            return routed, weights
+        lead_ndim = s_stack.ndim - 2
+        logits = dots * inv_rms + bw.view((len(sources),) + (1,) * lead_ndim)
+        weights = logits.softmax(dim=0)
+        routed = (weights.unsqueeze(-1) * sw).sum(dim=0).to(dt)
         return routed, weights
-    lead_ndim = s_stack.ndim - 2
-    logits = dots * inv_rms + bw.view((len(sources),) + (1,) * lead_ndim)
-    weights = logits.softmax(dim=0)
-    routed = (weights.unsqueeze(-1) * sw).sum(dim=0).to(dt)
-    return routed, weights
 
 
 def _route_impl_cached(
@@ -261,33 +269,34 @@ def _route_impl_cached(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dt = sources[0].dtype
     w_dt = qw.dtype
-    if len(sources) == 2:
-        s0, s1 = sources[0], sources[1]
-        s0_w = s0 if s0.dtype == w_dt else s0.to(w_dt)
-        s1_w = s1 if s1.dtype == w_dt else s1.to(w_dt)
-        r0 = source_inv_rms[0]
-        r1 = source_inv_rms[1]
-        inv0 = torch.rsqrt(s0_w.square().mean(dim=-1) + eps) if r0 is None else r0
-        inv1 = torch.rsqrt(s1_w.square().mean(dim=-1) + eps) if r1 is None else r1
-        l0 = torch.matmul(s0_w, qw) * inv0
-        l1 = torch.matmul(s1_w, qw) * inv1
-        w1 = torch.sigmoid(l1 - l0 + (bw[1] - bw[0]))
-        routed = s0 + w1.to(dt).unsqueeze(-1) * (s1 - s0)
-        weights = torch.stack((1.0 - w1, w1), dim=0)
-        return routed, weights
+    with _disable_autocast(sources[0].device):
+        if len(sources) == 2:
+            s0, s1 = sources[0], sources[1]
+            s0_w = s0 if s0.dtype == w_dt else s0.to(w_dt)
+            s1_w = s1 if s1.dtype == w_dt else s1.to(w_dt)
+            r0 = source_inv_rms[0]
+            r1 = source_inv_rms[1]
+            inv0 = torch.rsqrt(s0_w.square().mean(dim=-1) + eps) if r0 is None else r0
+            inv1 = torch.rsqrt(s1_w.square().mean(dim=-1) + eps) if r1 is None else r1
+            l0 = torch.matmul(s0_w, qw) * inv0
+            l1 = torch.matmul(s1_w, qw) * inv1
+            w1 = torch.sigmoid(l1 - l0 + (bw[1] - bw[0]))
+            routed = s0 + w1.to(dt).unsqueeze(-1) * (s1 - s0)
+            weights = torch.stack((1.0 - w1, w1), dim=0)
+            return routed, weights
 
-    logits: list[torch.Tensor] = []
-    for i, s in enumerate(sources):
-        sw = s if s.dtype == w_dt else s.to(w_dt)
-        dots = torch.matmul(sw, qw)
-        ri = source_inv_rms[i]
-        inv_rms = torch.rsqrt(sw.square().mean(dim=-1) + eps) if ri is None else ri
-        logits.append(dots * inv_rms + bw[i])
-    weights = torch.stack(logits, dim=0).softmax(dim=0)
-    routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
-    for i in range(1, len(sources)):
-        routed = routed + weights[i].to(dt).unsqueeze(-1) * sources[i]
-    return routed, weights
+        logits: list[torch.Tensor] = []
+        for i, s in enumerate(sources):
+            sw = s if s.dtype == w_dt else s.to(w_dt)
+            dots = torch.matmul(sw, qw)
+            ri = source_inv_rms[i]
+            inv_rms = torch.rsqrt(sw.square().mean(dim=-1) + eps) if ri is None else ri
+            logits.append(dots * inv_rms + bw[i])
+        weights = torch.stack(logits, dim=0).softmax(dim=0)
+        routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
+        for i in range(1, len(sources)):
+            routed = routed + weights[i].to(dt).unsqueeze(-1) * sources[i]
+        return routed, weights
 
 
 def _route_impl(
@@ -298,28 +307,29 @@ def _route_impl(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dt = sources[0].dtype
     w_dt = qw.dtype
-    if len(sources) == 2:
-        s0, s1 = sources[0], sources[1]
-        s0_w = s0 if s0.dtype == w_dt else s0.to(w_dt)
-        s1_w = s1 if s1.dtype == w_dt else s1.to(w_dt)
-        l0 = torch.matmul(s0_w, qw) * torch.rsqrt(s0_w.square().mean(dim=-1) + eps)
-        l1 = torch.matmul(s1_w, qw) * torch.rsqrt(s1_w.square().mean(dim=-1) + eps)
-        w1 = torch.sigmoid(l1 - l0 + (bw[1] - bw[0]))
-        routed = s0 + w1.to(dt).unsqueeze(-1) * (s1 - s0)
-        weights = torch.stack((1.0 - w1, w1), dim=0)
-        return routed, weights
+    with _disable_autocast(sources[0].device):
+        if len(sources) == 2:
+            s0, s1 = sources[0], sources[1]
+            s0_w = s0 if s0.dtype == w_dt else s0.to(w_dt)
+            s1_w = s1 if s1.dtype == w_dt else s1.to(w_dt)
+            l0 = torch.matmul(s0_w, qw) * torch.rsqrt(s0_w.square().mean(dim=-1) + eps)
+            l1 = torch.matmul(s1_w, qw) * torch.rsqrt(s1_w.square().mean(dim=-1) + eps)
+            w1 = torch.sigmoid(l1 - l0 + (bw[1] - bw[0]))
+            routed = s0 + w1.to(dt).unsqueeze(-1) * (s1 - s0)
+            weights = torch.stack((1.0 - w1, w1), dim=0)
+            return routed, weights
 
-    logits: list[torch.Tensor] = []
-    for i, s in enumerate(sources):
-        sw = s if s.dtype == w_dt else s.to(w_dt)
-        dots = torch.matmul(sw, qw)
-        inv_rms = torch.rsqrt(sw.square().mean(dim=-1) + eps)
-        logits.append(dots * inv_rms + bw[i])
-    weights = torch.stack(logits, dim=0).softmax(dim=0)
-    routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
-    for i in range(1, len(sources)):
-        routed = routed + weights[i].to(dt).unsqueeze(-1) * sources[i]
-    return routed, weights
+        logits: list[torch.Tensor] = []
+        for i, s in enumerate(sources):
+            sw = s if s.dtype == w_dt else s.to(w_dt)
+            dots = torch.matmul(sw, qw)
+            inv_rms = torch.rsqrt(sw.square().mean(dim=-1) + eps)
+            logits.append(dots * inv_rms + bw[i])
+        weights = torch.stack(logits, dim=0).softmax(dim=0)
+        routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
+        for i in range(1, len(sources)):
+            routed = routed + weights[i].to(dt).unsqueeze(-1) * sources[i]
+        return routed, weights
 
 
 @functools.cache
@@ -343,36 +353,40 @@ def _block_router_fwd_core(
     dev = sources[0].device
     lead_shape = sources[0].shape[:-1]
     w_dt = work_dtype(dt)
-    qw = query if query.dtype == w_dt else query.to(w_dt)
-    bw = None if bias is None else (bias if bias.dtype == w_dt else bias.to(w_dt))
+    with _disable_autocast(dev):
+        qw = query if query.dtype == w_dt else query.to(w_dt)
+        bw = None if bias is None else (bias if bias.dtype == w_dt else bias.to(w_dt))
 
-    dots = torch.empty((n_sources, *lead_shape), dtype=w_dt, device=dev)
-    inv_rms = torch.empty((n_sources, *lead_shape), dtype=w_dt, device=dev)
-    for i, s in enumerate(sources):
-        sw = s if s.dtype == w_dt else s.to(w_dt)
-        dots[i] = torch.matmul(sw, qw)
-        ri = None if cached_inv_rms is None else cached_inv_rms[i]
-        inv_rms[i] = torch.rsqrt(sw.square().mean(dim=-1) + eps) if ri is None else ri
+        dots = torch.empty((n_sources, *lead_shape), dtype=w_dt, device=dev)
+        inv_rms = torch.empty((n_sources, *lead_shape), dtype=w_dt, device=dev)
+        for i, s in enumerate(sources):
+            sw = s if s.dtype == w_dt else s.to(w_dt)
+            dots[i] = torch.matmul(sw, qw)
+            ri = None if cached_inv_rms is None else cached_inv_rms[i]
+            inv_rms[i] = torch.rsqrt(sw.square().mean(dim=-1) + eps) if ri is None else ri
 
-    if n_sources == 2:
-        diff = dots[1] * inv_rms[1] - dots[0] * inv_rms[0]
-        if bw is not None:
-            diff = diff + (bw[1] - bw[0])
-        w1 = torch.sigmoid(diff)
-        weights = torch.stack((1.0 - w1, w1), dim=0)
-        routed = sources[0] + w1.to(dt).unsqueeze(-1) * (sources[1] - sources[0])
-    else:
-        logits = dots * inv_rms
-        if bw is not None:
-            logits = logits + bw.view((n_sources,) + (1,) * len(lead_shape))
-        weights = logits.softmax(dim=0)
-        routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
-        for i in range(1, n_sources):
-            routed.addcmul_(weights[i].to(dt).unsqueeze(-1), sources[i])
+        if n_sources == 2:
+            diff = dots[1] * inv_rms[1] - dots[0] * inv_rms[0]
+            if bw is not None:
+                diff = diff + (bw[1] - bw[0])
+            w1 = torch.sigmoid(diff)
+            weights = torch.stack((1.0 - w1, w1), dim=0)
+            routed = sources[0] + w1.to(dt).unsqueeze(-1) * (sources[1] - sources[0])
+        else:
+            logits = dots * inv_rms
+            if bw is not None:
+                logits = logits + bw.view((n_sources,) + (1,) * len(lead_shape))
+            weights = logits.softmax(dim=0)
+            routed = weights[0].to(dt).unsqueeze(-1) * sources[0]
+            for i in range(1, n_sources):
+                routed.addcmul_(weights[i].to(dt).unsqueeze(-1), sources[i])
 
     ctx.work_dtype = w_dt
+    ctx.eps = eps
+    ctx.has_bias = bias is not None
     ctx.bias_dtype = None if bias is None else bias.dtype
-    ctx.save_for_backward(query, dots, inv_rms, weights, *sources)
+    bias_save = query.new_empty(0) if bias is None else bias
+    ctx.save_for_backward(query, bias_save, dots, inv_rms, weights, *sources)
     return routed, weights
 
 
@@ -383,78 +397,126 @@ def _block_router_bwd_core(
     src_offset: int,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, list[torch.Tensor | None]]:
     saved: tuple[torch.Tensor, ...] = ctx.saved_tensors
-    query, dots, inv_rms, weights = saved[0], saved[1], saved[2], saved[3]
-    sources = saved[4:]
+    query, bias_saved, dots, inv_rms, weights = (
+        saved[0],
+        saved[1],
+        saved[2],
+        saved[3],
+        saved[4],
+    )
+    bias = bias_saved if ctx.has_bias else None
+    sources = saved[5:]
     n_sources = len(sources)
     if grad_out is None and grad_weights is None:
         return None, None, [None] * n_sources
 
     w_dt: torch.dtype = ctx.work_dtype
-    d_model = sources[0].shape[-1]
-    qw = query if query.dtype == w_dt else query.to(w_dt)
-    g_rw = (
-        None
-        if grad_out is None
-        else (grad_out if grad_out.dtype == w_dt else grad_out.to(w_dt))
-    )
-    g_ww = (
-        None
-        if grad_weights is None
-        else (grad_weights if grad_weights.dtype == w_dt else grad_weights.to(w_dt))
-    )
+    dev = sources[0].device
 
-    if g_rw is not None:
-        dw = torch.empty_like(weights)
-        for i, s in enumerate(sources):
-            sw = s if s.dtype == w_dt else s.to(w_dt)
-            dw[i] = (g_rw * sw).sum(dim=-1)
-        if g_ww is not None:
-            dw.add_(g_ww)
-    else:
-        assert g_ww is not None
-        dw = g_ww
+    if torch.is_grad_enabled():
+        with _disable_autocast(dev):
+            qw = query if query.dtype == w_dt else query.to(w_dt)
+            bw = (
+                torch.zeros(n_sources, dtype=w_dt, device=dev)
+                if bias is None
+                else (bias if bias.dtype == w_dt else bias.to(w_dt))
+            )
+            r_re, w_re = _route_impl(qw, bw, ctx.eps, *sources)
+        outs: list[torch.Tensor] = []
+        grads: list[torch.Tensor] = []
+        if grad_out is not None:
+            outs.append(r_re)
+            grads.append(grad_out)
+        if grad_weights is not None:
+            outs.append(w_re)
+            grads.append(grad_weights)
+        all_inputs: list[torch.Tensor | None] = [query, bias, *sources]
+        need_flags = [
+            ctx.needs_input_grad[0],
+            ctx.needs_input_grad[1],
+            *(ctx.needs_input_grad[src_offset + i] for i in range(n_sources)),
+        ]
+        req_inputs: list[torch.Tensor] = []
+        req_slots: list[int] = []
+        for idx_in, (t_in, need_flag) in enumerate(zip(all_inputs, need_flags)):
+            if t_in is not None and need_flag:
+                req_inputs.append(t_in)
+                req_slots.append(idx_in)
+        res_grads: list[torch.Tensor | None] = [None] * (2 + n_sources)
+        if req_inputs and outs:
+            computed = torch.autograd.grad(
+                outs, req_inputs, grads, create_graph=True, allow_unused=True
+            )
+            for slot, g_val in zip(req_slots, computed):
+                res_grads[slot] = g_val
+        return res_grads[0], res_grads[1], res_grads[2:]
 
-    dot_w_dw = (weights * dw).sum(dim=0, keepdim=True)
-    d_logits = weights * (dw - dot_w_dw)
+    with _disable_autocast(dev):
+        d_model = sources[0].shape[-1]
+        qw = query if query.dtype == w_dt else query.to(w_dt)
+        g_rw = (
+            None
+            if grad_out is None
+            else (grad_out if grad_out.dtype == w_dt else grad_out.to(w_dt))
+        )
+        g_ww = (
+            None
+            if grad_weights is None
+            else (grad_weights if grad_weights.dtype == w_dt else grad_weights.to(w_dt))
+        )
 
-    bias_dtype: torch.dtype | None = ctx.bias_dtype
-    d_bias: torch.Tensor | None
-    if bias_dtype is not None and ctx.needs_input_grad[1]:
-        reduce_dims = tuple(range(1, d_logits.ndim))
-        d_bias_w = d_logits.sum(dim=reduce_dims) if reduce_dims else d_logits
-        d_bias = d_bias_w if d_bias_w.dtype == bias_dtype else d_bias_w.to(bias_dtype)
-    else:
-        d_bias = None
-
-    need_dq: bool = ctx.needs_input_grad[0]
-    d_query_w = torch.zeros_like(qw) if need_dq else None
-    d_sources: list[torch.Tensor | None] = []
-    inv_d = 1.0 / d_model
-    for i, s in enumerate(sources):
-        need_ds: bool = ctx.needs_input_grad[src_offset + i]
-        if not need_dq and not need_ds:
-            d_sources.append(None)
-            continue
-        sw = s if s.dtype == w_dt else s.to(w_dt)
-        inv_rms_i = inv_rms[i]
-        c_i = d_logits[i] * inv_rms_i
-        if d_query_w is not None:
-            d_query_w.add_(torch.matmul(c_i.reshape(-1), sw.reshape(-1, d_model)))
-        if need_ds:
-            alpha_i = -(c_i * dots[i] * (inv_rms_i * inv_rms_i) * inv_d)
-            ds_w = sw * alpha_i.unsqueeze(-1)
-            ds_w.addcmul_(c_i.unsqueeze(-1), qw)
-            if g_rw is not None:
-                ds_w.addcmul_(weights[i].unsqueeze(-1), g_rw)
-            d_sources.append(ds_w if ds_w.dtype == s.dtype else ds_w.to(s.dtype))
+        if g_rw is not None:
+            dw = torch.empty_like(weights)
+            for i, s in enumerate(sources):
+                sw = s if s.dtype == w_dt else s.to(w_dt)
+                dw[i] = (g_rw * sw).sum(dim=-1)
+            if g_ww is not None:
+                dw.add_(g_ww)
         else:
-            d_sources.append(None)
+            assert g_ww is not None
+            dw = g_ww
 
-    d_query: torch.Tensor | None
-    if d_query_w is not None:
-        d_query = d_query_w if d_query_w.dtype == query.dtype else d_query_w.to(query.dtype)
-    else:
-        d_query = None
+        dot_w_dw = (weights * dw).sum(dim=0, keepdim=True)
+        d_logits = weights * (dw - dot_w_dw)
+
+        bias_dtype: torch.dtype | None = ctx.bias_dtype
+        d_bias: torch.Tensor | None
+        if bias_dtype is not None and ctx.needs_input_grad[1]:
+            reduce_dims = tuple(range(1, d_logits.ndim))
+            d_bias_w = d_logits.sum(dim=reduce_dims) if reduce_dims else d_logits
+            d_bias = d_bias_w if d_bias_w.dtype == bias_dtype else d_bias_w.to(bias_dtype)
+        else:
+            d_bias = None
+
+        need_dq: bool = ctx.needs_input_grad[0]
+        d_query_w = torch.zeros_like(qw) if need_dq else None
+        d_sources: list[torch.Tensor | None] = []
+        inv_d = 1.0 / d_model
+        for i, s in enumerate(sources):
+            need_ds: bool = ctx.needs_input_grad[src_offset + i]
+            if not need_dq and not need_ds:
+                d_sources.append(None)
+                continue
+            sw = s if s.dtype == w_dt else s.to(w_dt)
+            inv_rms_i = inv_rms[i]
+            c_i = d_logits[i] * inv_rms_i
+            if d_query_w is not None:
+                d_query_w.add_(torch.matmul(c_i.reshape(-1), sw.reshape(-1, d_model)))
+            if need_ds:
+                alpha_i = -(c_i * dots[i] * (inv_rms_i * inv_rms_i) * inv_d)
+                ds_w = sw * alpha_i.unsqueeze(-1)
+                ds_w.addcmul_(c_i.unsqueeze(-1), qw)
+                if g_rw is not None:
+                    ds_w.addcmul_(weights[i].unsqueeze(-1), g_rw)
+                d_sources.append(ds_w if ds_w.dtype == s.dtype else ds_w.to(s.dtype))
+            else:
+                d_sources.append(None)
+
+        d_query: torch.Tensor | None
+        if d_query_w is not None:
+            d_query = d_query_w if d_query_w.dtype == query.dtype else d_query_w.to(query.dtype)
+        else:
+            d_query = None
     return d_query, d_bias, d_sources
 
 
@@ -477,7 +539,6 @@ class _BlockRouterFn(torch.autograd.Function):
         return _block_router_fwd_core(ctx, query, bias, eps, sources, None)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_out: torch.Tensor | None,
@@ -505,7 +566,6 @@ class _BlockRouterCachedFn(torch.autograd.Function):
         return _block_router_fwd_core(ctx, query, bias, eps, sources, cached_inv_rms)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_out: torch.Tensor | None,
@@ -602,9 +662,9 @@ class BlockRouter(nn.Module):
             out, weights = _route_cuda_for(self.n_sources)(qw, bw, self.eps, *sources)
         elif torch.is_grad_enabled():
             w_dt = work_dtype(s0.dtype)
-            if (
-                s0.dtype == w_dt
-                and s0.numel() * self.n_sources <= _STACKED_ROUTER_MAX_ELEMENTS
+            total_els = s0.numel() * self.n_sources
+            if (s0.dtype == w_dt and total_els <= _STACKED_ROUTER_MAX_ELEMENTS) or (
+                s0.device.type == "mps" and total_els <= _STACKED_ROUTER_MAX_LOWP_ELEMENTS
             ):
                 qw = self.query if self.query.dtype == w_dt else self.query.to(w_dt)
                 bw = self.bias if self.bias.dtype == w_dt else self.bias.to(w_dt)
@@ -734,11 +794,32 @@ class BTGAAttention(nn.Module):
         kv_dim = self.kv_dim
         w_dt = work_dtype(x.dtype)
 
+        if T == 0:
+            empty_out = x.new_empty((B, 0, self.d_model))
+            if not return_cache:
+                return empty_out
+            return empty_out, {
+                "q_pre": x.new_empty((B, 0, H, D_h)),
+                "q": x.new_empty((B, 0, H, D_h)),
+                "q_routed": x.new_empty((B, 0, H, D_h)),
+                "k_pre": x.new_empty((B, 0, H_kv, D_h)),
+                "k": x.new_empty((B, 0, H_kv, D_h)),
+                "v": x.new_empty((B, 0, H_kv, D_h)),
+                "attn_weights": x.new_empty((B, H, 0, 0)),
+                "attn_gate": x.new_empty((B, 0, self.q_dim)),
+                "ov_units": x.new_empty((B, 0, self.q_dim)),
+            }
+
         fuse_projs = self.d_model <= _FUSE_LINEAR_MAX_DIM and _can_fuse_linears(
             self.q_proj, self.k_proj, self.v_proj, self.gate_proj
         )
 
-        if last_only:
+        # On MPS with autograd enabled and T > 1, running full-T attention and slicing the last
+        # token avoids M=1 matmul shapes that evict MPS's 15-entry MPSGraph cache in hybrid stacks.
+        eff_last_only = last_only and not (
+            x.device.type == "mps" and torch.is_grad_enabled() and T > 1
+        )
+        if eff_last_only:
             if fuse_projs:
                 kv = F.linear(x, torch.cat((self.k_proj.weight, self.v_proj.weight), dim=0))
                 k_pre, v = kv.split((kv_dim, kv_dim), dim=-1)
@@ -759,37 +840,38 @@ class BTGAAttention(nn.Module):
                 g_pre = self.gate_proj(x_last)
             q_pre = q_pre.view(B, 1, H, D_h)
 
-            q_act = F.silu(q_pre.to(w_dt)) if self.qk_silu else q_pre.to(w_dt)
-            k_act = F.silu(k_pre.to(w_dt)) if self.qk_silu else k_pre.to(w_dt)
-            q = self.q_norm(q_act)
-            q_scaled = q.transpose(1, 2) * (D_h**-0.5)
-            if self.qk_bilinear is not None:
-                q_h = torch.matmul(q_scaled, self.qk_bilinear.to(w_dt))
-            else:
-                q_h = q_scaled
-            k = self.k_norm(k_act)
+            with _disable_autocast(x.device):
+                q_act = F.silu(q_pre.to(w_dt)) if self.qk_silu else q_pre.to(w_dt)
+                k_act = F.silu(k_pre.to(w_dt)) if self.qk_silu else k_pre.to(w_dt)
+                q = self.q_norm(q_act)
+                q_scaled = q.transpose(1, 2) * (D_h**-0.5)
+                if self.qk_bilinear is not None:
+                    q_h = torch.matmul(q_scaled, self.qk_bilinear.to(w_dt))
+                else:
+                    q_h = q_scaled
+                k = self.k_norm(k_act)
 
-            k_h = k.transpose(1, 2)
-            v_h = v.transpose(1, 2).to(w_dt)
-            if self.kv_repeat > 1:
-                q_g = q_h.view(B, H_kv, self.kv_repeat, 1, D_h)
-                scores = torch.matmul(q_g, k_h.unsqueeze(2).transpose(-2, -1))
-                attn_out = (
-                    torch.matmul(F.softmax(scores, dim=-1), v_h.unsqueeze(2))
-                    .reshape(B, H, 1, D_h)
-                    .transpose(1, 2)
-                    .reshape(B, 1, self.q_dim)
-                    .to(x.dtype)
-                )
-            else:
-                scores = torch.matmul(q_h, k_h.transpose(-2, -1))
-                attn_out = (
-                    torch.matmul(F.softmax(scores, dim=-1), v_h)
-                    .transpose(1, 2)
-                    .reshape(B, 1, self.q_dim)
-                    .to(x.dtype)
-                )
-            attn_gate = torch.sigmoid(g_pre.to(w_dt)).to(x.dtype)
+                k_h = k.transpose(1, 2)
+                v_h = v.transpose(1, 2).to(w_dt)
+                if self.kv_repeat > 1:
+                    q_g = q_h.view(B, H_kv, self.kv_repeat, 1, D_h)
+                    scores = torch.matmul(q_g, k_h.unsqueeze(2).transpose(-2, -1))
+                    attn_out = (
+                        torch.matmul(F.softmax(scores, dim=-1), v_h.unsqueeze(2))
+                        .reshape(B, H, 1, D_h)
+                        .transpose(1, 2)
+                        .reshape(B, 1, self.q_dim)
+                        .to(v.dtype)
+                    )
+                else:
+                    scores = torch.matmul(q_h, k_h.transpose(-2, -1))
+                    attn_out = (
+                        torch.matmul(F.softmax(scores, dim=-1), v_h)
+                        .transpose(1, 2)
+                        .reshape(B, 1, self.q_dim)
+                        .to(v.dtype)
+                    )
+                attn_gate = torch.sigmoid(g_pre.to(w_dt)).to(v.dtype)
             return self.o_proj(attn_gate * attn_out)
 
         if fuse_projs:
@@ -815,49 +897,57 @@ class BTGAAttention(nn.Module):
             g_pre = self.gate_proj(x)
 
         if not return_cache:
-            q_act = F.silu(q_pre_f.to(w_dt)) if self.qk_silu else q_pre_f.to(w_dt)
-            k_act = F.silu(k_pre_f.to(w_dt)) if self.qk_silu else k_pre_f.to(w_dt)
-            q = self.q_norm(q_act.view(B, T, H, D_h))
-            k = self.k_norm(k_act.view(B, T, H_kv, D_h))
-            if self.qk_bilinear is not None:
-                q_h = torch.matmul(q.transpose(1, 2), self.qk_bilinear.to(w_dt)).to(x.dtype)
-            else:
-                q_h = q.transpose(1, 2).to(x.dtype)
-            k_h = k.transpose(1, 2).to(x.dtype)
-            v_h = v_f.view(B, T, H_kv, D_h).transpose(1, 2)
-            attn_gate = torch.sigmoid(g_pre.to(w_dt)).to(x.dtype)
-
-            if x.device.type == "mps" and T <= 32:
-                if self.kv_repeat > 1:
-                    q_g = q_h.view(B, H_kv, self.kv_repeat, T, D_h)
-                    scores = torch.matmul(
-                        q_g, k_h.unsqueeze(2).transpose(-2, -1)
-                    ) * (D_h**-0.5)
-                    if self.causal:
-                        scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
-                    attn_out = (
-                        torch.matmul(F.softmax(scores, dim=-1), v_h.unsqueeze(2))
-                        .reshape(B, H, T, D_h)
-                        .transpose(1, 2)
-                        .reshape(B, T, self.q_dim)
-                        .to(x.dtype)
-                    )
+            attn_dt = v_f.dtype
+            with _disable_autocast(x.device):
+                q_act = F.silu(q_pre_f.to(w_dt)) if self.qk_silu else q_pre_f.to(w_dt)
+                k_act = F.silu(k_pre_f.to(w_dt)) if self.qk_silu else k_pre_f.to(w_dt)
+                q = self.q_norm(q_act.view(B, T, H, D_h))
+                k = self.k_norm(k_act.view(B, T, H_kv, D_h))
+                if self.qk_bilinear is not None:
+                    q_h_w = torch.matmul(q.transpose(1, 2), self.qk_bilinear.to(w_dt))
                 else:
-                    bh = B * H
-                    scores = (
-                        torch.bmm(q_h.reshape(bh, T, D_h), k_h.reshape(bh, T, D_h).transpose(-2, -1))
-                        * (D_h**-0.5)
-                    )
-                    if self.causal:
-                        scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
-                    attn_out = (
-                        torch.bmm(F.softmax(scores, dim=-1), v_h.reshape(bh, T, D_h))
-                        .view(B, H, T, D_h)
-                        .transpose(1, 2)
-                        .reshape(B, T, self.q_dim)
-                        .to(x.dtype)
-                    )
+                    q_h_w = q.transpose(1, 2)
+                k_h_w = k.transpose(1, 2)
+            v_h = v_f.view(B, T, H_kv, D_h).transpose(1, 2)
+            attn_gate = torch.sigmoid(g_pre.to(w_dt)).to(attn_dt)
+
+            use_eager_attn = (x.device.type == "mps" and T <= 32) or (
+                x.device.type == "cpu" and _is_functorch_or_forward_ad(q_h_w, k_h_w, v_h)
+            )
+            if use_eager_attn:
+                with _disable_autocast(x.device):
+                    q_h_s = q_h_w * (D_h**-0.5)
+                    v_h_w = v_h.to(w_dt)
+                    if self.kv_repeat > 1:
+                        q_g = q_h_s.view(B, H_kv, self.kv_repeat, T, D_h)
+                        scores = torch.matmul(q_g, k_h_w.unsqueeze(2).transpose(-2, -1))
+                        if self.causal:
+                            scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
+                        attn_out = (
+                            torch.matmul(F.softmax(scores, dim=-1), v_h_w.unsqueeze(2))
+                            .reshape(B, H, T, D_h)
+                            .transpose(1, 2)
+                            .reshape(B, T, self.q_dim)
+                            .to(attn_dt)
+                        )
+                    else:
+                        bh = B * H
+                        scores = torch.bmm(
+                            q_h_s.reshape(bh, T, D_h),
+                            k_h_w.reshape(bh, T, D_h).transpose(-2, -1),
+                        )
+                        if self.causal:
+                            scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
+                        attn_out = (
+                            torch.bmm(F.softmax(scores, dim=-1), v_h_w.reshape(bh, T, D_h))
+                            .view(B, H, T, D_h)
+                            .transpose(1, 2)
+                            .reshape(B, T, self.q_dim)
+                            .to(attn_dt)
+                        )
             else:
+                q_h = q_h_w.to(attn_dt)
+                k_h = k_h_w.to(attn_dt)
                 attn_out = (
                     F.scaled_dot_product_attention(
                         q_h,
@@ -868,9 +958,12 @@ class BTGAAttention(nn.Module):
                     )
                     .transpose(1, 2)
                     .reshape(B, T, self.q_dim)
-                    .to(x.dtype)
+                    .to(attn_dt)
                 )
-            return self.o_proj(attn_gate * attn_out)
+            ov = attn_gate * attn_out
+            if last_only and not eff_last_only:
+                ov = ov[:, -1:]
+            return self.o_proj(ov)
 
         q_pre = q_pre_f.view(B, T, H, D_h)
         k_pre = k_pre_f.view(B, T, H_kv, D_h)
@@ -1147,11 +1240,25 @@ class BGDNMixer(nn.Module):
             decay = gdn_decay(raw_decay, self.A_log, self.dt_bias)
             beta = 2.0 * torch.sigmoid(b_logits.to(rec_dt))
 
-        q_in = q_f_unit[:, -1:] if fast_last else q_f_unit
+        # On MPS with autograd enabled and T > 1, running the full recurrence and slicing the last
+        # token reuses the same bmm shapes as non-last layers, avoiding MPS's 15-entry bmm cache cliff.
+        rec_last_only = fast_last and not (
+            x.device.type == "mps" and torch.is_grad_enabled() and T > 1
+        )
+        q_in = q_f_unit[:, -1:] if rec_last_only else q_f_unit
         if self.qk_bilinear is not None:
-            q_routed_h = torch.matmul(
-                q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt)
-            ).to(q_f_unit.dtype)
+            with _disable_autocast(q_in.device):
+                if defer_gates_to_fla:
+                    q_routed_h = (
+                        torch.matmul(q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt))
+                        .transpose(1, 2)
+                        .to(dtype=q_f_unit.dtype, memory_format=torch.contiguous_format)
+                        .transpose(1, 2)
+                    )
+                else:
+                    q_routed_h = torch.matmul(
+                        q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt)
+                    ).to(q_f_unit.dtype)
         else:
             q_routed_h = q_in.transpose(1, 2)
 
@@ -1168,13 +1275,15 @@ class BGDNMixer(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
             initial_state=initial_state,
-            last_only=fast_last,
+            last_only=rec_last_only,
             output_final_state=return_cache,
             allow_fla=not return_cache,
             return_bhtd=False,
         )
+        if fast_last and not rec_last_only and T > 0:
+            output = output[:, -1:]
 
-        out_t = 1 if fast_last else T
+        out_t = 0 if T == 0 else (1 if fast_last else T)
         gate_logits = gate_logits.view(B, out_t, H_v, D_v)
         normalized = self.output_norm(output).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.to(w_dt)).to(x.dtype)
@@ -1457,17 +1566,18 @@ class BKDAMixer(nn.Module):
         )
         q_in = q_f_unit[:, -1:] if rec_last_only else q_f_unit
         if self.qk_bilinear is not None:
-            if defer_gates_to_fla:
-                q_routed_h = (
-                    torch.matmul(q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt))
-                    .transpose(1, 2)
-                    .to(dtype=q_f_unit.dtype, memory_format=torch.contiguous_format)
-                    .transpose(1, 2)
-                )
-            else:
-                q_routed_h = torch.matmul(
-                    q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt)
-                ).to(q_f_unit.dtype)
+            with _disable_autocast(q_in.device):
+                if defer_gates_to_fla:
+                    q_routed_h = (
+                        torch.matmul(q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt))
+                        .transpose(1, 2)
+                        .to(dtype=q_f_unit.dtype, memory_format=torch.contiguous_format)
+                        .transpose(1, 2)
+                    )
+                else:
+                    q_routed_h = torch.matmul(
+                        q_in.to(rec_dt).transpose(1, 2), self.qk_bilinear.to(rec_dt)
+                    ).to(q_f_unit.dtype)
         else:
             q_routed_h = q_in.transpose(1, 2)
 

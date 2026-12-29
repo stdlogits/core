@@ -2,7 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
+from typing import Any
+
 import torch
+
+
+def clone_if_inference(t: torch.Tensor) -> torch.Tensor:
+    """Exit inference-tensor status outside ``inference_mode`` (compile-safe)."""
+    if (
+        not torch.compiler.is_compiling()
+        and t.is_inference()
+        and not torch.is_inference_mode_enabled()
+    ):
+        return t.clone()
+    return t
+
+
+def disable_autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
+    """Disable AMP autocast on ``device`` so FP32/FP64 recurrence/norm matmuls aren't downcast."""
+    dev_type = device.type
+    if torch.amp.autocast_mode.is_autocast_available(dev_type):
+        return torch.amp.autocast(dev_type, enabled=False)
+    return contextlib.nullcontext()
 
 
 def f64_device(device: torch.device | str | None = None) -> torch.device:

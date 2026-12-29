@@ -558,3 +558,112 @@ def test_pos_energy_frac_scale_invariance_and_edges() -> None:
         torch.zeros((3,), dtype=torch.float32),
     )
     assert pos_energy_frac(torch.empty((0, 4), dtype=torch.float32), dim=-1).shape == (0,)
+
+
+def test_diagnostics_whole_sprout_audit_r1_fixes() -> None:
+    from sprout import (
+        bkda_slot_to_ov_energy,
+        gdn_recurrence_sequential,
+        kda_recurrence_sequential,
+        unroll_bkda,
+    )
+
+    torch.manual_seed(404)
+    # 1. Autocast safety for unroll_bgdn, bgdn_slot_to_ov_energy, and btga_pair_credits.
+    q_r = torch.randn(2, 2, 40, 6)
+    k = torch.randn(2, 2, 40, 6)
+    k = k / k.norm(dim=-1, keepdim=True)
+    v = torch.randn(2, 4, 40, 8)
+    decay = -torch.rand(2, 4, 40) * 0.2
+    beta = 2.0 * torch.sigmoid(torch.randn(2, 4, 40))
+
+    ref = unroll_bgdn(q_r, k, v, decay, beta, scale=1.0)
+    en_ref = bgdn_slot_to_ov_energy(ref, include_gate_and_norm=False)
+    en_exp = bgdn_slot_to_ov_energy(ref, include_gate_and_norm=False, scale=1.0)
+    assert torch.allclose(en_ref, en_exp, atol=1e-6, rtol=1e-6)
+
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        ac = unroll_bgdn(q_r, k, v, decay, beta, scale=1.0)
+        en_ac = bgdn_slot_to_ov_energy(ref, include_gate_and_norm=False)
+    assert ac.o_raw.dtype == torch.float32
+    assert torch.allclose(ac.o_raw, ref.o_raw, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(en_ac, en_ref, atol=1e-6, rtol=1e-6)
+
+    q_b = torch.randn(2, 16, 2, 6)
+    k_b = torch.randn(2, 16, 2, 6)
+    aw = torch.softmax(torch.randn(2, 2, 16, 16), dim=-1)
+    r_ref, s_ref = btga_pair_credits(q_b, k_b, aw)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        r_ac, s_ac = btga_pair_credits(q_b, k_b, aw)
+    assert torch.allclose(r_ac, r_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(s_ac, s_ref, atol=1e-6, rtol=1e-6)
+
+    # 2. Hard-reset decays (100x -1000, single -1e8, -1e37) preserve FP32 accuracy in unroll_bgdn & unroll_bkda.
+    B, H, T, D = 1, 2, 160, 4
+    qh = torch.randn(B, H, T, D)
+    kh = torch.randn(B, H, T, D)
+    kh = kh / kh.norm(dim=-1, keepdim=True)
+    vh = torch.randn(B, H, T, D)
+    bh = torch.full((B, H, T), 0.5)
+    for g_hard in (
+        torch.cat([torch.full((B, H, 100), -1000.0), torch.full((B, H, 60), -0.01)], dim=-1),
+        torch.cat(
+            [torch.full((B, H, 5), -0.05), torch.full((B, H, 1), -1e8), torch.full((B, H, 154), -0.05)],
+            dim=-1,
+        ),
+        torch.cat([torch.full((B, H, 10), -1e37), torch.full((B, H, 150), -0.05)], dim=-1),
+    ):
+        o_seq, _ = gdn_recurrence_sequential(qh, kh, vh, g_hard.exp(), bh, scale=D**-0.5)
+        un_g = unroll_bgdn(qh, kh, vh, g_hard, bh)
+        assert torch.isfinite(un_g.o_raw).all()
+        assert torch.allclose(un_g.o_raw, o_seq, atol=1e-4, rtol=1e-4)
+
+        g_kda = g_hard.unsqueeze(-1).expand(B, H, T, D).clone()
+        ok_seq, _ = kda_recurrence_sequential(qh, kh, vh, g_kda.exp(), bh, scale=D**-0.5)
+        un_k = unroll_bkda(qh, kh, vh, g_kda, bh)
+        assert torch.isfinite(un_k.o_raw).all()
+        assert torch.allclose(un_k.o_raw, ok_seq, atol=1e-4, rtol=1e-4)
+
+    # 3. Negative chunk_size / top_k raise ValueError.
+    with pytest.raises(ValueError, match="chunk_size"):
+        bgdn_slot_to_ov_energy(ref, chunk_size=-1)
+    un_k0 = unroll_bkda(q_r, k, v, decay.unsqueeze(-1).expand(2, 4, 40, 6), beta)
+    with pytest.raises(ValueError, match="chunk_size"):
+        bkda_slot_to_ov_energy(un_k0, chunk_size=0)
+    with pytest.raises(ValueError, match="top_k"):
+        qk_dot_concentration(q_b, k_b, top_k=-2)
+
+    # 4. Accumulated hard resets (un.gc ~ -2e5) preserve slot_to_ov_energy precision vs FP64.
+    B2, H2, T2, D2 = 1, 1, 2048, 4
+    q2 = torch.randn(B2, H2, T2, D2)
+    q2 = q2 / q2.norm(dim=-1, keepdim=True)
+    k2 = torch.randn(B2, H2, T2, D2)
+    k2 = k2 / k2.norm(dim=-1, keepdim=True)
+    v2 = torch.randn(B2, H2, T2, D2)
+    b2 = torch.full((B2, H2, T2), 0.5)
+    g2 = torch.full((B2, H2, T2), -0.005)
+    g2[:, :, :1900] = -105.0
+    u32 = unroll_bgdn(q2, k2, v2, g2, b2)
+    u64 = unroll_bgdn(q2.double(), k2.double(), v2.double(), g2.double(), b2.double())
+    assert torch.allclose(
+        bgdn_slot_to_ov_energy(u32), bgdn_slot_to_ov_energy(u64).float(), atol=1e-5, rtol=1e-5
+    )
+    g2k = g2.unsqueeze(-1).expand_as(q2).clone()
+    uk32 = unroll_bkda(q2, k2, v2, g2k, b2)
+    uk64 = unroll_bkda(q2.double(), k2.double(), v2.double(), g2k.double(), b2.double())
+    assert torch.allclose(
+        bkda_slot_to_ov_energy(uk32), bkda_slot_to_ov_energy(uk64).float(), atol=1e-5, rtol=1e-5
+    )
+
+    # 5. MPS hard-reset FP32 regime must not raise Undefined type Double.
+    if torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        qm = torch.randn(1, 1, 16, 4, device=dev)
+        km = torch.randn(1, 1, 16, 4, device=dev)
+        km = km / km.norm(dim=-1, keepdim=True)
+        vm = torch.randn(1, 1, 16, 4, device=dev)
+        bm = torch.full((1, 1, 16), 0.5, device=dev)
+        gm = torch.full((1, 1, 16), -105.0, device=dev)
+        ug_m = unroll_bgdn(qm, km, vm, gm, bm)
+        uk_m = unroll_bkda(qm, km, vm, gm.unsqueeze(-1).expand_as(qm), bm)
+        assert torch.isfinite(ug_m.o_raw).all() and torch.isfinite(uk_m.o_raw).all()

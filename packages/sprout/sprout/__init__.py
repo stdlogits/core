@@ -38,6 +38,7 @@ from .diagnostics import (
 )
 from .gdn_ops import (
     GDN_WY_CHUNK_SIZE,
+    GDNWYCache,
     causal_depthwise_conv,
     causal_depthwise_conv_stateful,
     causal_mask,
@@ -115,6 +116,7 @@ def register_auto() -> None:
 __all__ = [
     # gdn_ops
     "GDN_WY_CHUNK_SIZE",
+    "GDNWYCache",
     "causal_depthwise_conv",
     "causal_depthwise_conv_stateful",
     "causal_mask",
