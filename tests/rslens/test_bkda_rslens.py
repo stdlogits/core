@@ -74,7 +74,6 @@ def _make_sprout_hf_kda(*, decay_lower_bound: float | None = -5.0) -> SproutForC
         layer_types=["linear_attention", "full_attention"],
         kda_decay_lower_bound=decay_lower_bound,
         kda_safe_gate=(decay_lower_bound is not None),
-        use_bar=False,
     )
     return SproutForCausalLM(cfg).eval()
 

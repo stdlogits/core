@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
 import torch
@@ -46,6 +47,36 @@ SampledIndicesResolver = Callable[[tuple[str, int], int], torch.Tensor | None]
 DEFAULT_MAX_POSITIONS: int = 48
 _LANCZOS_THRESHOLD: int = 256
 _LANCZOS_STEPS: int = 36
+
+
+_EIGH_POOL: ThreadPoolExecutor | None = None
+
+
+def _eigh_pool() -> ThreadPoolExecutor:
+    global _EIGH_POOL
+    if _EIGH_POOL is None:
+        _EIGH_POOL = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+    return _EIGH_POOL
+
+
+def _eigh_fast(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Threaded batched CPU ``eigh`` (PyTorch CPU batched ``eigh`` runs single-threaded across batch)."""
+    if M.device.type == "cpu" and M.ndim == 3 and int(M.shape[0]) > 1:
+        res = list(_eigh_pool().map(torch.linalg.eigh, M.unbind(0)))
+        return torch.stack([r[0] for r in res], dim=0), torch.stack([r[1] for r in res], dim=0)
+    return torch.linalg.eigh(M)
+
+
+def _eigvalsh_fast(M: torch.Tensor) -> torch.Tensor:
+    """Fast symmetric eigenvalues: threaded across CPU batch and using ``eigh`` for CPU ``d >= 512``."""
+    if M.device.type == "cpu" and M.ndim >= 2:
+        d = int(M.shape[-1])
+        if M.ndim == 3 and int(M.shape[0]) > 1:
+            fn = (lambda x: torch.linalg.eigh(x).eigenvalues) if d >= 512 else torch.linalg.eigvalsh
+            return torch.stack(list(_eigh_pool().map(fn, M.unbind(0))), dim=0)
+        if d >= 512:
+            return torch.linalg.eigh(M).eigenvalues
+    return torch.linalg.eigvalsh(M)
 
 
 def _safe_to(
@@ -203,16 +234,19 @@ def _top_eig_scaled(xs: torch.Tensor, *, gram: torch.Tensor | None = None) -> to
     N, d = int(xs.shape[0]), int(xs.shape[1])
     if min(N, d) > _LANCZOS_THRESHOLD:
         return _lanczos_top_eig(xs)
+    dev = xs.device
     with no_tf32():
         if N > d:
             G = xs.T @ xs
-            G = (0.5 * (G + G.T)).float()
-            return torch.linalg.eigvalsh(G)[-1].clamp_min(0.0) / float(N)
-        if gram is not None:
-            return torch.linalg.eigvalsh(gram)[-1].clamp_min(0.0) / float(N)
-        K = xs @ xs.T
-        K = (0.5 * (K + K.T)).float()
-        return torch.linalg.eigvalsh(K)[-1].clamp_min(0.0) / float(N)
+            M = (0.5 * (G + G.T)).float()
+        elif gram is not None:
+            M = gram
+        else:
+            K = xs @ xs.T
+            M = (0.5 * (K + K.T)).float()
+        if dev.type == "mps" and int(M.shape[-1]) > 64:
+            return _eigvalsh_fast(M.cpu())[-1].to(dev).clamp_min(0.0) / float(N)
+        return _eigvalsh_fast(M)[-1].clamp_min(0.0) / float(N)
 
 
 def doc_kernel(x: torch.Tensor) -> torch.Tensor | None:
@@ -433,6 +467,14 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
                 eig_dim = None if eg is None else int(eg.shape[0])
                 groups.setdefault((valid_full_ns[idx], eig_dim, K.device), []).append(idx)
             for (N, eig_dim, _dev), idxs in groups.items():
+                if N < 2:
+                    for i in idxs:
+                        K_i = valid_grams[i]
+                        assert K_i is not None
+                        valid_grams[i] = None
+                        valid_eigs[i] = None
+                        resolved[valid_keys[i]] = K_i.zero_() if valid_owned[i] else torch.zeros_like(K_i)
+                    continue
                 denom = float(N * (N - 1))
                 if eig_dim is not None:
                     # Exact lam1 from small [eig_dim, eig_dim] eig_gram; scale K (full or sub-kernel) in-place.
@@ -447,7 +489,10 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
                             valid_eigs[i] = None
                         e_stack = torch.stack(e_list, dim=0)
                         del e_list
-                        lam1s = torch.linalg.eigvalsh(e_stack)[:, -1].clamp_min(0.0) / float(N)
+                        if _dev.type == "mps" and eig_dim > 64:
+                            lam1s = _eigvalsh_fast(e_stack.cpu())[:, -1].to(_dev).clamp_min(0.0) / float(N)
+                        else:
+                            lam1s = _eigvalsh_fast(e_stack)[:, -1].clamp_min(0.0) / float(N)
                         del e_stack
                         inv_scale = torch.where(lam1s > 1e-30, 1.0 / (lam1s * denom), torch.zeros_like(lam1s))
                         for pos, i in enumerate(sub):
@@ -475,7 +520,10 @@ class KernelBank(Mapping[tuple[str, int], torch.Tensor | None]):
                             valid_grams[i] = None
                         stack = torch.stack(k_list, dim=0)
                         del k_list
-                        lam1s = torch.linalg.eigvalsh(stack)[:, -1].clamp_min(0.0) / float(N)
+                        if _dev.type == "mps" and N > 64:
+                            lam1s = _eigvalsh_fast(stack.cpu())[:, -1].to(_dev).clamp_min(0.0) / float(N)
+                        else:
+                            lam1s = _eigvalsh_fast(stack)[:, -1].clamp_min(0.0) / float(N)
                         inv_scale = torch.where(lam1s > 1e-30, 1.0 / (lam1s * denom), torch.zeros_like(lam1s))
                         stack.mul_(inv_scale[:, None, None])
                         stack.diagonal(dim1=-2, dim2=-1).zero_()
@@ -507,51 +555,52 @@ def _upper_tri_products(
     n_blocks: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute symmetric ``So = dG @ B^T`` and ``Si = dG^T @ B`` via upper-triangular blocks (~1.8x fewer FLOPs)."""
-    d, _N, d_in = int(dG.shape[0]), int(dG.shape[1]), int(dG.shape[2])
-    dev = dG.device
-    if dev.type != "cuda" and dG.dtype != work:
-        dG = dG.to(work)
-        B = B.to(work)
+    with no_tf32():
+        d, _N, d_in = int(dG.shape[0]), int(dG.shape[1]), int(dG.shape[2])
+        dev = dG.device
+        if dev.type != "cuda" and dG.dtype != work:
+            dG = dG.to(work)
+            B = B.to(work)
 
-    dG_o = dG.reshape(d, -1)
-    B_o = B.reshape(d, -1)
-    i_step = max(512, (d + n_blocks - 1) // n_blocks)
-    if i_step >= d:
-        So = _mm_out(dG_o, B_o.T, work)
-        So = 0.5 * (So + So.T)
-    else:
-        So = torch.empty(d, d, device=dev, dtype=work)
-        for i0 in range(0, d, i_step):
-            i1 = min(i0 + i_step, d)
-            h = i1 - i0
-            blk = _mm_out(dG_o[i0:i1], B_o[i0:].T, work)
-            diag = blk[:, :h]
-            So[i0:i1, i0:i1] = 0.5 * (diag + diag.T)
-            if i1 < d:
-                off = blk[:, h:]
-                So[i0:i1, i1:] = off
-                So[i1:, i0:i1] = off.T
+        dG_o = dG.reshape(d, -1)
+        B_o = B.reshape(d, -1)
+        i_step = max(512, (d + n_blocks - 1) // n_blocks)
+        if i_step >= d:
+            So = _mm_out(dG_o, B_o.T, work)
+            So = 0.5 * (So + So.T)
+        else:
+            So = torch.empty(d, d, device=dev, dtype=work)
+            for i0 in range(0, d, i_step):
+                i1 = min(i0 + i_step, d)
+                h = i1 - i0
+                blk = _mm_out(dG_o[i0:i1], B_o[i0:].T, work)
+                diag = blk[:, :h]
+                So[i0:i1, i0:i1] = 0.5 * (diag + diag.T)
+                if i1 < d:
+                    off = blk[:, h:]
+                    So[i0:i1, i1:] = off
+                    So[i1:, i0:i1] = off.T
 
-    dG_i = dG.reshape(-1, d_in)
-    B_i = B.reshape(-1, d_in)
-    j_step = max(512, (d_in + n_blocks - 1) // n_blocks)
-    if j_step >= d_in:
-        Si = _mm_out(dG_i.T, B_i, work)
-        Si = 0.5 * (Si + Si.T)
-    else:
-        Si = torch.empty(d_in, d_in, device=dev, dtype=work)
-        for j0 in range(0, d_in, j_step):
-            j1 = min(j0 + j_step, d_in)
-            h = j1 - j0
-            blk = _mm_out(dG_i[:, j0:j1].T, B_i[:, j0:], work)
-            diag = blk[:, :h]
-            Si[j0:j1, j0:j1] = 0.5 * (diag + diag.T)
-            if j1 < d_in:
-                off = blk[:, h:]
-                Si[j0:j1, j1:] = off
-                Si[j1:, j0:j1] = off.T
+        dG_i = dG.reshape(-1, d_in)
+        B_i = B.reshape(-1, d_in)
+        j_step = max(512, (d_in + n_blocks - 1) // n_blocks)
+        if j_step >= d_in:
+            Si = _mm_out(dG_i.T, B_i, work)
+            Si = 0.5 * (Si + Si.T)
+        else:
+            Si = torch.empty(d_in, d_in, device=dev, dtype=work)
+            for j0 in range(0, d_in, j_step):
+                j1 = min(j0 + j_step, d_in)
+                h = j1 - j0
+                blk = _mm_out(dG_i[:, j0:j1].T, B_i[:, j0:], work)
+                diag = blk[:, :h]
+                Si[j0:j1, j0:j1] = 0.5 * (diag + diag.T)
+                if j1 < d_in:
+                    off = blk[:, h:]
+                    Si[j0:j1, j1:] = off
+                    Si[j1:, j0:j1] = off.T
 
-    return So, Si
+        return So, Si
 
 
 @torch.no_grad()
@@ -579,6 +628,30 @@ def doc_hessian(
       bf16 output truncation, falling back automatically to a low-VRAM chunked loop (indexing
       ``idx`` per chunk without materializing a full ``[d, M, d_in]`` copy) when VRAM is tight.
     """
+    with no_tf32():
+        return _doc_hessian_impl(
+            G,
+            Jd,
+            W,
+            idx=idx,
+            w_positions=w_positions,
+            avail_bytes=avail_bytes,
+            chunk=chunk,
+            inplace=inplace,
+        )
+
+
+def _doc_hessian_impl(
+    G: torch.Tensor,
+    Jd: torch.Tensor,
+    W: torch.Tensor,
+    *,
+    idx: torch.Tensor | None = None,
+    w_positions: torch.Tensor | None = None,
+    avail_bytes: int | None = None,
+    chunk: int = 512,
+    inplace: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
     d, N, d_in = int(G.shape[0]), int(G.shape[1]), int(G.shape[2])
     if w_positions is None and int(W.shape[0]) != N:
         raise ValueError(
@@ -1104,7 +1177,7 @@ class HessianAccumulator:
 
 def _psd_eigh_f64(S: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     sym = 0.5 * (S + S.transpose(-1, -2))
-    ev, V = torch.linalg.eigh(sym)
+    ev, V = _eigh_fast(sym)
     return ev.clamp_min(0.0), V
 
 
@@ -1119,7 +1192,7 @@ def psd_trace_mean(S: torch.Tensor, *, device: torch.device | str | None = None)
     sd = S.detach().to(work_dev).double()
     sym = 0.5 * (sd + sd.T)
     del sd
-    ev = torch.linalg.eigvalsh(sym).clamp_min(0.0)
+    ev = _eigvalsh_fast(sym).clamp_min(0.0)
     return float(ev.mean().item())
 
 
@@ -1202,7 +1275,13 @@ def condition_trace_floor(
 
     # Process in memory-bounded layer chunks using batched eigh and 1 sync per chunk.
     max_d = max(d_out, d_in)
-    chunk_l = max(1, min(L, (64 << 20) // max(1, max_d * max_d * 8 * 4)))
+    if work_dev.type == "cpu":
+        chunk_budget = max(256 << 20, min(2 << 30, _avail_cpu_bytes() // 2))
+        max_workers = min(8, os.cpu_count() or 4)
+        chunk_l = max(1, min(L, max_workers, chunk_budget // max(1, max_d * max_d * 8 * 4)))
+    else:
+        chunk_budget = 64 << 20
+        chunk_l = max(1, min(L, chunk_budget // max(1, max_d * max_d * 8 * 4)))
     p_eff = 0.5 * power if sides == "both" else power
     for l0 in range(0, L, chunk_l):
         l1 = min(L, l0 + chunk_l)

@@ -24,7 +24,7 @@ from typing import Any, Literal, cast
 
 import torch
 import torch.nn as nn
-from relp._device import promote_work_dtype
+from relp._device import no_tf32, promote_work_dtype
 from relp.adapters import (
     from_module,
     get_layers,
@@ -328,9 +328,10 @@ def target_layers(lens: str, target: str, n: int, *, bar: bool = False) -> int:
 
 
 def _is_bar_maps(maps: Sequence[Layer | None]) -> bool:
-    """Detect BAR stacks even when ``mlp=None`` (``r_mlp is None`` on all layers)."""
+    """Detect BAR stacks (routers or passthrough cell boundaries), matching ``relp.layers.compose``."""
     return any(
-        m is not None and (m.r_attn is not None or m.r_mlp is not None or m.r_readout is not None)
+        m is not None
+        and (m.opens or m.closes or m.r_attn is not None or m.r_mlp is not None or m.r_readout is not None)
         for m in maps
     )
 
@@ -370,12 +371,13 @@ class _AsyncCpuRing:
         self.stream = torch.cuda.Stream(device=dev)
         self.slots: list[tuple[tuple[torch.Tensor, ...], torch.cuda.Event, torch.cuda.Event]] = []
         self.pending: list[tuple[Callable[[tuple[torch.Tensor, ...]], Any], tuple[torch.Tensor, ...], tuple[int, ...]] | None] = []
-        for _ in range(2):
-            pins = tuple(
-                torch.empty(self.cap_numel, dtype=dtype, device="cpu", pin_memory=True) for _ in range(n_tensors)
-            )
-            self.slots.append((pins, torch.cuda.Event(), torch.cuda.Event()))
-            self.pending.append(None)
+        with torch.inference_mode(False):
+            for _ in range(2):
+                pins = tuple(
+                    torch.empty(self.cap_numel, dtype=dtype, device="cpu", pin_memory=True) for _ in range(n_tensors)
+                )
+                self.slots.append((pins, torch.cuda.Event(), torch.cuda.Event()))
+                self.pending.append(None)
         self.next_slot: int = 0
 
     def ensure_capacity(self, numel: int) -> None:
@@ -383,13 +385,14 @@ class _AsyncCpuRing:
             return
         self.flush(accumulate=True)
         self.cap_numel = int(numel)
-        for slot in range(len(self.slots)):
-            _, ready_ev, done_ev = self.slots[slot]
-            pins = tuple(
-                torch.empty(self.cap_numel, dtype=self.dtype, device="cpu", pin_memory=True)
-                for _ in range(self.n_tensors)
-            )
-            self.slots[slot] = (pins, ready_ev, done_ev)
+        with torch.inference_mode(False):
+            for slot in range(len(self.slots)):
+                _, ready_ev, done_ev = self.slots[slot]
+                pins = tuple(
+                    torch.empty(self.cap_numel, dtype=self.dtype, device="cpu", pin_memory=True)
+                    for _ in range(self.n_tensors)
+                )
+                self.slots[slot] = (pins, ready_ev, done_ev)
 
     def drain_slot(self, slot: int, *, accumulate: bool = True) -> None:
         pend = self.pending[slot]
@@ -490,10 +493,22 @@ class _DocOut:
         self.staged: bool = dev.type == "mps"
         self._dirty = dirty
         if self.staged:
-            self.bufs: dict[str, torch.Tensor] = {
-                t: torch.zeros(acc.sums[(t, half)].shape, device="cpu", dtype=acc.sums[(t, half)].dtype)
-                for t in kinds
-            }
+            stage_cache: dict[str, torch.Tensor] | None = getattr(acc, "_mps_stage_bufs", None)
+            if stage_cache is None:
+                stage_cache = {}
+                setattr(acc, "_mps_stage_bufs", stage_cache)
+            self.bufs: dict[str, torch.Tensor] = {}
+            for t in kinds:
+                ref = acc.sums[(t, half)]
+                cached = stage_cache.get(t)
+                if cached is not None and cached.shape == ref.shape and cached.dtype == ref.dtype:
+                    cached.zero_()
+                    self.bufs[t] = cached
+                else:
+                    with torch.inference_mode(False):
+                        buf = torch.zeros(ref.shape, device="cpu", dtype=ref.dtype)
+                    stage_cache[t] = buf
+                    self.bufs[t] = buf
         else:
             self.bufs = {t: acc.sums[(t, half)] for t in kinds}
         first_buf = next(iter(self.bufs.values())) if self.bufs else None
@@ -684,15 +699,23 @@ class _DocHess:
         self.targets: set[str] = set(acc.targets)
         sides: tuple[HessianSide, ...] = ("out", "in")
         if self.staged:
-            self.bufs: dict[tuple[str, HessianSide], torch.Tensor] = {
-                (t, side): torch.zeros(
-                    acc.sums[(t, side, half)].shape,
-                    device="cpu",
-                    dtype=acc.sums[(t, side, half)].dtype,
-                )
-                for t in self.targets
-                for side in sides
-            }
+            stage_cache: dict[tuple[str, HessianSide], torch.Tensor] | None = getattr(acc, "_mps_stage_bufs", None)
+            if stage_cache is None:
+                stage_cache = {}
+                setattr(acc, "_mps_stage_bufs", stage_cache)
+            self.bufs: dict[tuple[str, HessianSide], torch.Tensor] = {}
+            for t in self.targets:
+                for side in sides:
+                    ref = acc.sums[(t, side, half)]
+                    cached = stage_cache.get((t, side))
+                    if cached is not None and cached.shape == ref.shape and cached.dtype == ref.dtype:
+                        cached.zero_()
+                        self.bufs[(t, side)] = cached
+                    else:
+                        with torch.inference_mode(False):
+                            buf = torch.zeros(ref.shape, device="cpu", dtype=ref.dtype)
+                        stage_cache[(t, side)] = buf
+                        self.bufs[(t, side)] = buf
         else:
             self.bufs = {
                 (t, side): acc.sums[(t, side, half)]
@@ -813,21 +836,21 @@ def _check_doc_mps_zeros(
             continue
         skip_set = None if skip_zero_layers is None else skip_zero_layers.get(t)
         if sweep_dim is not None:
-            dir_max = val.abs().amax(dim=sweep_dim)
-            for l_idx in range(int(dir_max.shape[0])):
+            dir_zero = (val.amax(dim=sweep_dim) == 0.0) & (val.amin(dim=sweep_dim) == 0.0)
+            for l_idx in range(int(dir_zero.shape[0])):
                 if skip_set is not None and l_idx in skip_set:
                     continue
-                if bool((dir_max[l_idx] == 0.0).any().item()):
+                if bool(dir_zero[l_idx].any().item()):
                     raise AsyncZeroRowsError(
                         f"MPS transport pass returned zero direction(s) for target {t!r} "
                         f"layer {l_idx} at dim_batch={dim_batch}"
                     )
         else:
-            layer_max = val.abs().amax(dim=(-2, -1))
-            for l_idx in range(int(layer_max.shape[0])):
+            layer_zero = (val.amax(dim=(-2, -1)) == 0.0) & (val.amin(dim=(-2, -1)) == 0.0)
+            for l_idx in range(int(layer_zero.shape[0])):
                 if skip_set is not None and l_idx in skip_set:
                     continue
-                if float(layer_max[l_idx].item()) == 0.0:
+                if bool(layer_zero[l_idx].item()):
                     raise AsyncZeroRowsError(
                         f"MPS transport pass returned an all-zero layer Jacobian for target {t!r} "
                         f"layer {l_idx} at dim_batch={dim_batch}"
@@ -910,10 +933,13 @@ def _avail_mps_bytes() -> int | None:
 
 def _fp8_rmax(w: torch.Tensor) -> torch.Tensor:
     """Cached per-neuron row maxima ``[F]`` fp32 keyed on ``(w.device, w._version)``."""
+    if w.is_inference():
+        return w.abs().amax(dim=1).float()
     key = (w.device, int(w._version))
     cached: tuple[tuple[torch.device, int], torch.Tensor] | None = getattr(w, "_fp8_rmax_cache", None)
     if cached is None or cached[0] != key:
-        r = w.abs().amax(dim=1).float()
+        with torch.inference_mode(False), torch.no_grad():
+            r = w.abs().amax(dim=1).float()
         setattr(w, "_fp8_rmax_cache", (key, r))
         return r
     return cached[1]
@@ -1064,12 +1090,14 @@ def _fp8_seed(holder: Any, device: torch.device) -> torch.Tensor:
     if holder is not None and not isinstance(holder, StackSpec):
         s: torch.Tensor | None = getattr(holder, "_fp8_seed", None)
         if s is None or s.device != device:
-            s = torch.tensor(1, dtype=torch.int32, device=device)
+            with torch.inference_mode(False):
+                s = torch.tensor(1, dtype=torch.int32, device=device)
             setattr(holder, "_fp8_seed", s)
     else:
         s = _FP8_SEEDS.get(device)
         if s is None:
-            s = torch.tensor(1, dtype=torch.int32, device=device)
+            with torch.inference_mode(False):
+                s = torch.tensor(1, dtype=torch.int32, device=device)
             _FP8_SEEDS[device] = s
     s.add_(1000003)
     return s
@@ -1734,19 +1762,28 @@ def _bar_reduce_rows(x: torch.Tensor, rw: torch.Tensor) -> torch.Tensor:
     return (x.to(work) * rw[None, :, None]).sum(dim=1)
 
 
+def _bar_router_vjp_coeffs_pre(
+    w: torch.Tensor,
+    vals_t: torch.Tensor,
+    g: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute vectorized router VJP coefficients from pre-cast ``w`` and ``vals.mT``."""
+    gf = g.to(w.dtype)
+    gws = torch.bmm(gf.transpose(0, 1), vals_t).transpose(0, 1)
+    wgw = (gws * w[None]).sum(dim=-1, keepdim=True)
+    return gf, w[None] * (gws - wgw)
+
+
 def _bar_router_vjp_coeffs(
     rmap: RouterMap,
     g: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute fixed-arity vectorized router VJP coefficients via a single ``torch.bmm``."""
     work = promote_work_dtype(g.dtype)
-    gf = g.to(work)
     w = rmap.w.to(work)
     vals = rmap.vals.to(work)
     u = rmap.u.to(work)
-    gws = torch.bmm(gf.transpose(0, 1), vals.mT).transpose(0, 1)
-    wgw = (gws * w[None]).sum(dim=-1, keepdim=True)
-    coeff = w[None] * (gws - wgw)
+    gf, coeff = _bar_router_vjp_coeffs_pre(w, vals.mT, g)
     return gf, w, coeff, u
 
 
@@ -1757,9 +1794,10 @@ def _bar_router_vjp_accum(
     coeff_s: torch.Tensor,
     u_s: torch.Tensor,
 ) -> torch.Tensor:
-    work = gf.dtype
-    delta = w_s[None, :, None] * gf + coeff_s.unsqueeze(-1) * u_s[None]
-    return (d_s.to(work) + delta).to(d_s.dtype)
+    acc = d_s.to(gf.dtype)
+    acc.addcmul_(w_s[None, :, None], gf)
+    acc.addcmul_(coeff_s.unsqueeze(-1), u_s[None])
+    return acc if acc.dtype == d_s.dtype else acc.to(d_s.dtype)
 
 
 def _bar_router_vjp_step(rmap: RouterMap, g: torch.Tensor, *dsts: torch.Tensor) -> None:
@@ -1952,6 +1990,8 @@ def _s_lens_bar(
     active_maps = [m for m in maps if m is not None]
     N, d, dev = rows(active_maps)
     L = len(maps)
+    if not (0 <= source < L):
+        raise ValueError(f"source layer {source} out of range [0, {L})")
     kinds = {t for t, _ in acc.sums}
     k = d if basis is None else int(basis.shape[0])
     tdt = _tangent_dtype(active_maps)
@@ -2007,8 +2047,11 @@ def _s_lens_bar(
     moe_add = _maybe_compile(_s_bar_moe_add, dev, compile_steps)
     dequant = _maybe_compile(_dequant_fp8, dev, compile_steps) if fp8 else None
 
+    def _prep_jvp_router(rmap: RouterMap) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return rmap.w.to(work), rmap.u.to(work), rmap.vals.to(work)
+
     def _run_bar_jvp(
-        rmap: RouterMap,
+        pre: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         src_list: list[torch.Tensor],
         sl: slice,
         rw_t: torch.Tensor | None = None,
@@ -2018,19 +2061,18 @@ def _s_lens_bar(
             if rw_t is None:
                 return t0
             return t0, r_red(t0, rw_t)
-        w_r = rmap.w.to(work)
-        u_r = rmap.u.to(work)
-        v_r = rmap.vals.to(work)
-        t0 = src_list[0][sl]
-        out_t = w_r[:, 0][None, :, None] * t0.to(work)
-        dls = [(t0.to(work) * u_r[:, 0][None]).sum(dim=-1)]
+        w_r, u_r, v_r = pre
+        t0_raw = src_list[0][sl]
+        t0_w = t0_raw.to(work)
+        out_t = w_r[:, 0][None, :, None] * t0_w
+        dls = [(t0_w * u_r[:, 0][None]).sum(dim=-1)]
         for s_i in range(1, len(src_list)):
             out_t, dl_i = r_jvp_acc(out_t, src_list[s_i][sl], w_r[:, s_i], u_r[:, s_i])
             dls.append(dl_i)
         dls_t = torch.stack(dls, dim=-1)
         if rw_t is None:
-            return r_jvp_fin(out_t, dls_t, w_r, v_r, t0.dtype)
-        return r_jvp_sum_fin(out_t, dls_t, w_r, v_r, rw_t, t0.dtype)
+            return r_jvp_fin(out_t, dls_t, w_r, v_r, t0_raw.dtype)
+        return r_jvp_sum_fin(out_t, dls_t, w_r, v_r, rw_t, t0_raw.dtype)
     doc_out = _DocOut(acc, kinds, half, dev, dirty=dirty)
     doc_hess = _DocHess(acc_hess, half, dev, dirty=dirty) if (hess_active and acc_hess is not None) else None
     bar_idx_map, bar_idx_cpu = (
@@ -2092,16 +2134,17 @@ def _s_lens_bar(
                                 est[sl] = r_red(x_attn[sl], rw)
                     else:
                         b_t = _ensure_buf()
+                        pre_a = _prep_jvp_router(m.r_attn)
                         for start, b in blocks:
                             if cancel_check is not None:
                                 cancel_check()
                             sl = slice(start, start + b)
                             if est is not None:
-                                res_jvp = _run_bar_jvp(m.r_attn, attn_srcs, sl, rw)
+                                res_jvp = _run_bar_jvp(pre_a, attn_srcs, sl, rw)
                                 assert isinstance(res_jvp, tuple)
                                 b_t[sl], est[sl] = res_jvp
                             else:
-                                res_jvp = _run_bar_jvp(m.r_attn, attn_srcs, sl)
+                                res_jvp = _run_bar_jvp(pre_a, attn_srcs, sl)
                                 assert isinstance(res_jvp, torch.Tensor)
                                 b_t[sl] = res_jvp
                         x_attn = b_t
@@ -2164,16 +2207,17 @@ def _s_lens_bar(
                             est_mid[sl] = r_red(x_mlp[sl], rw)
                 else:
                     b_t = _ensure_buf()
+                    pre_m = _prep_jvp_router(m.r_mlp)
                     for start, b in blocks:
                         if cancel_check is not None:
                             cancel_check()
                         sl = slice(start, start + b)
                         if est_mid is not None:
-                            res_jvp = _run_bar_jvp(m.r_mlp, mlp_srcs, sl, rw)
+                            res_jvp = _run_bar_jvp(pre_m, mlp_srcs, sl, rw)
                             assert isinstance(res_jvp, tuple)
                             b_t[sl], est_mid[sl] = res_jvp
                         else:
-                            res_jvp = _run_bar_jvp(m.r_mlp, mlp_srcs, sl)
+                            res_jvp = _run_bar_jvp(pre_m, mlp_srcs, sl)
                             assert isinstance(res_jvp, torch.Tensor)
                             b_t[sl] = res_jvp
                     x_mlp = b_t
@@ -2296,25 +2340,25 @@ def _s_lens_bar(
                         sl = slice(start, start + b)
                         est_f[sl] = r_red(final_buf[sl], rw)
                 else:
-                    b_t = _ensure_buf()
+                    want_final_h = doc_hess is not None and "out" in hess_targets
+                    b_t: torch.Tensor | None = _ensure_buf() if want_final_h else None
+                    pre_ro = _prep_jvp_router(last_m.r_readout)
                     for start, b in blocks:
                         if cancel_check is not None:
                             cancel_check()
                         sl = slice(start, start + b)
-                        if doc_hess is not None and "out" in hess_targets:
-                            res_f = _run_bar_jvp(last_m.r_readout, final_srcs, sl, rw)
-                            assert isinstance(res_f, tuple)
+                        res_f = _run_bar_jvp(pre_ro, final_srcs, sl, rw)
+                        assert isinstance(res_f, tuple)
+                        if b_t is not None:
                             b_t[sl], est_f[sl] = res_f
                         else:
-                            res_f = _run_bar_jvp(last_m.r_readout, final_srcs, sl, rw)
-                            assert isinstance(res_f, tuple)
                             _, est_f[sl] = res_f
                     final_buf = b_t
                 # Release bank/partial before final doc_hessian (frees up to n_closed * [o_b, N, d])
                 del final_srcs, bank, partial, X0
                 if "out" in kinds:
                     doc_out.add_cols("out", L - 1, o_start, o_end, est_f.mT)
-                if doc_hess is not None and "out" in hess_targets:
+                if doc_hess is not None and "out" in hess_targets and final_buf is not None:
                     assert kernels is not None
                     W_f, w_pos = _kernel_and_pos(kernels, ("in", L))
                     if W_f is not None:
@@ -2428,7 +2472,6 @@ def _r_lens_bar(
         outer_used[0] = k_outer
 
     local_m_cache: _MCache | None = m_cache if m_cache is not None else ({} if k_outer < k else None)
-    r_vjp_coeffs = _maybe_compile(_bar_router_vjp_coeffs, dev, compile_steps)
     r_vjp_acc = _maybe_compile(_bar_router_vjp_accum, dev, compile_steps)
     r_red = _maybe_compile(_bar_reduce_rows, dev, compile_steps)
     seed = _fp8_seed(model_or_spec, dev) if fp8 else None
@@ -2439,13 +2482,30 @@ def _r_lens_bar(
     mix_dn = _maybe_compile(_r_bar_dn_step, dev, compile_steps)
     dequant = _maybe_compile(_dequant_fp8, dev, compile_steps) if fp8 else None
 
-    def _run_bar_vjp(rmap: RouterMap, g_blk: torch.Tensor, dst_list: list[torch.Tensor], sl: slice) -> None:
+    r_vjp_coeffs_pre = _maybe_compile(_bar_router_vjp_coeffs_pre, dev, compile_steps)
+
+    def _prep_vjp_router(rmap: RouterMap) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return rmap.w.to(work), rmap.vals.to(work).mT, rmap.u.to(work)
+
+    def _run_bar_vjp(
+        pre: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        g_blk: torch.Tensor,
+        dst_list: list[torch.Tensor],
+        sl: slice,
+    ) -> None:
         if not dst_list:
             return
-        gf, w_r, coeff, u_r = r_vjp_coeffs(rmap, g_blk)
+        w_r, vals_t, u_r = pre
+        gf, coeff = r_vjp_coeffs_pre(w_r, vals_t, g_blk)
         for s_i in range(1, len(dst_list) + 1):
             d_s = dst_list[s_i - 1][sl]
-            d_s.copy_(r_vjp_acc(d_s, gf, w_r[:, s_i], coeff[:, :, s_i], u_r[:, s_i]))
+            if compile_steps:
+                d_s.copy_(r_vjp_acc(d_s, gf, w_r[:, s_i], coeff[:, :, s_i], u_r[:, s_i]))
+            else:
+                acc = d_s.to(work)
+                acc.addcmul_(w_r[:, s_i][None, :, None], gf)
+                acc.addcmul_(coeff[:, :, s_i].unsqueeze(-1), u_r[:, s_i][None])
+                d_s.copy_(acc)
     doc_out = _DocOut(acc, kinds, half, dev, dirty=dirty)
     skip_zero_mid: set[int] = set()
     skip_zero_in: set[int] = set()
@@ -2487,11 +2547,12 @@ def _r_lens_bar(
                 if d_final:
                     d_final[-1].copy_(G_top)
             else:
+                pre_ro_v = _prep_vjp_router(r_ro)
                 for start, b in blocks:
                     if cancel_check is not None:
                         cancel_check()
                     sl = slice(start, start + b)
-                    _run_bar_vjp(r_ro, G_top[sl], d_final, sl)
+                    _run_bar_vjp(pre_ro_v, G_top[sl], d_final, sl)
             del G_top
 
             if last_m.closes:
@@ -2635,14 +2696,15 @@ def _r_lens_bar(
 
                 if m.mlp is not None:
                     mlp_dst = [*d_bank, d_partial]
+                    pre_m_v = None if m.r_mlp is None else _prep_vjp_router(m.r_mlp)
                     for start, b in blocks:
                         if cancel_check is not None:
                             cancel_check()
                         sl = slice(start, start + b)
-                        if m.r_mlp is None:
+                        if pre_m_v is None:
                             _bar_passthru_vjp(buf[sl], mlp_dst, sl)
                         else:
-                            _run_bar_vjp(m.r_mlp, buf[sl], mlp_dst, sl)
+                            _run_bar_vjp(pre_m_v, buf[sl], mlp_dst, sl)
 
                 est_a: torch.Tensor | None = None
                 if "attn" in kinds or "attn" in hess_targets:
@@ -2679,6 +2741,11 @@ def _r_lens_bar(
                     in_acc = torch.empty(o_b, d, device=dev, dtype=work) if ("in" in kinds or "in" in hess_targets) else None
                     want_in_h = doc_hess is not None and "in" in hess_targets
                     attn_dst = d_bank if eff_opens[layer] else [*d_bank, d_partial]
+                    pre_a_v = (
+                        None
+                        if (layer == 0 or not attn_dst or m.r_attn is None)
+                        else _prep_vjp_router(m.r_attn)
+                    )
                     for start, b in blocks:
                         if cancel_check is not None:
                             cancel_check()
@@ -2693,10 +2760,10 @@ def _r_lens_bar(
                         if in_acc is not None:
                             in_acc[sl] = est_in
                         if layer > 0 and attn_dst:
-                            if m.r_attn is None:
+                            if pre_a_v is None:
                                 _bar_passthru_vjp(ga, attn_dst, sl)
                             else:
-                                _run_bar_vjp(m.r_attn, ga, attn_dst, sl)
+                                _run_bar_vjp(pre_a_v, ga, attn_dst, sl)
                     if want_in_h and in_acc is not None:
                         assert kernels is not None
                         W_in, w_pos = _kernel_and_pos(kernels, ("in", layer))
@@ -2802,28 +2869,29 @@ def _s_lens_sweep(
     bidir_skip: tuple[int, int, int] | None = None,
 ) -> None:
     try:
-        _s_lens_sweep_body(
-            model_or_spec,
-            maps,
-            acc,
-            half,
-            dim_batch=dim_batch,
-            basis=basis,
-            source_rows=source_rows,
-            target_rows=target_rows,
-            source=source,
-            consume=consume,
-            m_cache=m_cache,
-            fp8=fp8,
-            compile_steps=compile_steps,
-            cancel_check=cancel_check,
-            dirty=dirty,
-            max_outer_dirs=max_outer_dirs,
-            outer_used=outer_used,
-            acc_hess=acc_hess,
-            kernels=kernels,
-            bidir_skip=bidir_skip,
-        )
+        with no_tf32():
+            _s_lens_sweep_body(
+                model_or_spec,
+                maps,
+                acc,
+                half,
+                dim_batch=dim_batch,
+                basis=basis,
+                source_rows=source_rows,
+                target_rows=target_rows,
+                source=source,
+                consume=consume,
+                m_cache=m_cache,
+                fp8=fp8,
+                compile_steps=compile_steps,
+                cancel_check=cancel_check,
+                dirty=dirty,
+                max_outer_dirs=max_outer_dirs,
+                outer_used=outer_used,
+                acc_hess=acc_hess,
+                kernels=kernels,
+                bidir_skip=bidir_skip,
+            )
     except BaseException:
         _discard_async_ring(acc)
         _discard_async_ring(acc_hess)
@@ -2850,6 +2918,8 @@ def _slice_staged_kernel(
     if idx_dev is not None and M_eff < N:
         idx_cpu = idx_dev if (idx_dev.device.type == "cpu" and idx_dev.dtype == torch.long) else idx_dev.detach().to("cpu", dtype=torch.long)
         scale = float(N * (N - 1)) / float(M_eff * (M_eff - 1))
+        w_dt = torch.float64 if W_full.dtype == torch.float64 else torch.float32
+        w_cpu = _safe_to(W_full.detach(), "cpu", w_dt)
         if w_pos is not None:
             w_pos_cpu = w_pos if (w_pos.device.type == "cpu" and w_pos.dtype == torch.long) else w_pos.detach().to("cpu", dtype=torch.long)
             n_w = int(w_pos_cpu.numel())
@@ -2860,8 +2930,8 @@ def _slice_staged_kernel(
             safe_loc = w_loc.clamp_max(n_w - 1)
             if not bool((in_bounds & (w_pos_cpu.index_select(0, safe_loc) == idx_cpu)).all()):
                 raise ValueError("Subsampled kernel positions do not cover requested idx")
-            return W_full.detach().cpu().float().index_select(0, w_loc).index_select(1, w_loc) * scale
-        return W_full.detach().cpu().float().index_select(0, idx_cpu).index_select(1, idx_cpu) * scale
+            return w_cpu.index_select(0, w_loc).index_select(1, w_loc) * scale
+        return w_cpu.index_select(0, idx_cpu).index_select(1, idx_cpu) * scale
     if w_pos is not None and int(w_pos.numel()) < N:
         raise ValueError(f"Subsampled kernel (len={int(w_pos.numel())} < N={N}) requires explicit idx")
     return W_full
@@ -3092,6 +3162,8 @@ def _s_lens_sweep_body(
     active_maps = [m for m in maps if m is not None]
     N, d, dev = rows(active_maps)
     L = len(maps)
+    if not (0 <= source < L):
+        raise ValueError(f"source layer {source} out of range [0, {L})")
     kinds = {t for t, _ in acc.sums}
     k = d if basis is None else int(basis.shape[0])
     tdt = _tangent_dtype(active_maps)
@@ -3729,27 +3801,28 @@ def _r_lens_sweep(
     bidir_skip: tuple[int, int, int] | None = None,
 ) -> None:
     try:
-        _r_lens_sweep_body(
-            model_or_spec,
-            maps,
-            acc,
-            half,
-            dim_batch=dim_batch,
-            basis=basis,
-            seed_rows=seed_rows,
-            read_rows=read_rows,
-            consume=consume,
-            m_cache=m_cache,
-            fp8=fp8,
-            compile_steps=compile_steps,
-            cancel_check=cancel_check,
-            dirty=dirty,
-            max_outer_dirs=max_outer_dirs,
-            outer_used=outer_used,
-            acc_hess=acc_hess,
-            kernels=kernels,
-            bidir_skip=bidir_skip,
-        )
+        with no_tf32():
+            _r_lens_sweep_body(
+                model_or_spec,
+                maps,
+                acc,
+                half,
+                dim_batch=dim_batch,
+                basis=basis,
+                seed_rows=seed_rows,
+                read_rows=read_rows,
+                consume=consume,
+                m_cache=m_cache,
+                fp8=fp8,
+                compile_steps=compile_steps,
+                cancel_check=cancel_check,
+                dirty=dirty,
+                max_outer_dirs=max_outer_dirs,
+                outer_used=outer_used,
+                acc_hess=acc_hess,
+                kernels=kernels,
+                bidir_skip=bidir_skip,
+            )
     except BaseException:
         _discard_async_ring(acc)
         _discard_async_ring(acc_hess)
@@ -4917,52 +4990,50 @@ def input_reads_doc(
     mix_dn_vjp_fn = _maybe_compile(_input_read_dn_step, dev, use_compile)
     par_at_vjp_fn = _maybe_compile(_input_read_par_step, dev, use_compile)
     par_dn_vjp_fn = _maybe_compile(_input_read_par_dn_step, dev, use_compile)
-    step_b = max(1, int(dim_batch))
-
-    for c0 in range(0, n_cov, step_b):
-        chunk_orig = order_idx[c0 : c0 + step_b]
-        chunk_layers = [layer_list[i] for i in chunk_orig]
-        b_chunk = len(chunk_orig)
-        chunk_idx_t = torch.tensor(chunk_orig, device=dev, dtype=torch.long)
-        c_chunk = c.index_select(0, chunk_idx_t)
-        G_buf = torch.zeros(b_chunk, N, d, device=dev, dtype=work)
-        active_end = 0
-        chunk_max = chunk_layers[0]
-        for layer in range(chunk_max, -1, -1):
-            if cancel_check is not None:
-                cancel_check()
-            new_end = active_end
-            while new_end < b_chunk and chunk_layers[new_end] == layer:
-                new_end += 1
-            if new_end == 0:
-                continue
-            _res_resident(target, layer)
-            if layer > 0:
-                _res_prefetch(target, layer - 1)
-            m = maps[layer]
-            is_dn = isinstance(m.mix, DeltaNet)
-            if m.parallel:
-                if active_end > 0:
-                    par_fn = par_dn_vjp_fn if is_dn else par_at_vjp_fn
-                    G_buf[:active_end] = par_fn(m, G_buf[:active_end])
-                if new_end > active_end:
-                    G_buf[active_end:new_end] = c_chunk[active_end:new_end, None] * row_norm[None, :, None]
-                    active_end = new_end
-            else:
-                if active_end > 0 and (m.s is not None or m.mlp is not None):
-                    G_buf[:active_end] = mlp_vjp_fn(m, G_buf[:active_end])
-                if new_end > active_end:
-                    G_buf[active_end:new_end] = c_chunk[active_end:new_end, None] * row_norm[None, :, None]
-                    active_end = new_end
-                if m.mix is not None:
-                    mix_fn = mix_dn_vjp_fn if is_dn else mix_at_vjp_fn
-                    G_buf[:active_end] = mix_fn(m, G_buf[:active_end])
-        reduced = (
-            G_buf.sum(dim=1)
-            if src_w is None
-            else (G_buf * src_w[None, :, None]).sum(dim=1)
-        )
-        out.index_copy_(0, chunk_idx_t, reduced)
+    with no_tf32():
+        for c0, b_chunk in _blocks(n_cov, dim_batch, N):
+            chunk_orig = order_idx[c0 : c0 + b_chunk]
+            chunk_layers = [layer_list[i] for i in chunk_orig]
+            chunk_idx_t = torch.tensor(chunk_orig, device=dev, dtype=torch.long)
+            c_chunk = c.index_select(0, chunk_idx_t)
+            G_buf = torch.zeros(b_chunk, N, d, device=dev, dtype=work)
+            active_end = 0
+            chunk_max = chunk_layers[0]
+            for layer in range(chunk_max, -1, -1):
+                if cancel_check is not None:
+                    cancel_check()
+                new_end = active_end
+                while new_end < b_chunk and chunk_layers[new_end] == layer:
+                    new_end += 1
+                if new_end == 0:
+                    continue
+                _res_resident(target, layer)
+                if layer > 0:
+                    _res_prefetch(target, layer - 1)
+                m = maps[layer]
+                is_dn = isinstance(m.mix, DeltaNet)
+                if m.parallel:
+                    if active_end > 0:
+                        par_fn = par_dn_vjp_fn if is_dn else par_at_vjp_fn
+                        G_buf[:active_end] = par_fn(m, G_buf[:active_end])
+                    if new_end > active_end:
+                        G_buf[active_end:new_end] = c_chunk[active_end:new_end, None] * row_norm[None, :, None]
+                        active_end = new_end
+                else:
+                    if active_end > 0 and (m.s is not None or m.mlp is not None):
+                        G_buf[:active_end] = mlp_vjp_fn(m, G_buf[:active_end])
+                    if new_end > active_end:
+                        G_buf[active_end:new_end] = c_chunk[active_end:new_end, None] * row_norm[None, :, None]
+                        active_end = new_end
+                    if m.mix is not None:
+                        mix_fn = mix_dn_vjp_fn if is_dn else mix_at_vjp_fn
+                        G_buf[:active_end] = mix_fn(m, G_buf[:active_end])
+            reduced = (
+                G_buf.sum(dim=1)
+                if src_w is None
+                else (G_buf * src_w[None, :, None]).sum(dim=1)
+            )
+            out.index_copy_(0, chunk_idx_t, reduced)
     return out
 
 

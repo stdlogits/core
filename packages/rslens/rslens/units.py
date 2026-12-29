@@ -105,7 +105,11 @@ class EmbeddingStats:
                     else embeddings.index_select(0, kept_idx[s:e]).detach().to(calc_dt)
                 )
                 mu_c = rows.mean(dim=0)
-                rc = rows - mu_c
+                if rows.untyped_storage().data_ptr() != embeddings.untyped_storage().data_ptr():
+                    rows.sub_(mu_c)
+                    rc = rows
+                else:
+                    rc = rows - mu_c
                 m2_c = rc.T @ rc
                 mu_c64 = _safe_to(mu_c, acc_dev, torch.float64)
                 m2_c64 = _safe_to(m2_c, acc_dev, torch.float64)
@@ -185,7 +189,7 @@ def _attn_q(attn: AttentionSpec, dtype: torch.dtype) -> torch.Tensor:
     if attn.wqkv is not None:
         wqkv = attn.wqkv.detach()
         if attn.wqkv_layout == "chunked":
-            return wqkv.chunk(3, dim=0)[0].to(dtype)
+            return wqkv.split([Hq * hd, Hk * hd, Hk * hd], dim=0)[0].to(dtype)
         d = int(wqkv.shape[1])
         return wqkv.view(Hk, 3, hd, d)[:, 0].reshape(Hk * hd, d).to(dtype)
     if attn.wq is None:
@@ -199,11 +203,11 @@ def _attn_q(attn: AttentionSpec, dtype: torch.dtype) -> torch.Tensor:
 
 def _attn_k(attn: AttentionSpec, dtype: torch.dtype) -> torch.Tensor:
     """Extract only the key projection rows ``[Hk * hd, d]`` in ``dtype`` without casting Q/V/gate."""
-    Hk, hd = attn.n_kv_heads, attn.head_dim
+    Hq, Hk, hd = attn.n_heads, attn.n_kv_heads, attn.head_dim
     if attn.wqkv is not None:
         wqkv = attn.wqkv.detach()
         if attn.wqkv_layout == "chunked":
-            return wqkv.chunk(3, dim=0)[1].to(dtype)
+            return wqkv.split([Hq * hd, Hk * hd, Hk * hd], dim=0)[1].to(dtype)
         d = int(wqkv.shape[1])
         return wqkv.view(Hk, 3, hd, d)[:, 1].reshape(Hk * hd, d).to(dtype)
     if attn.wk is None:
@@ -213,11 +217,11 @@ def _attn_k(attn: AttentionSpec, dtype: torch.dtype) -> torch.Tensor:
 
 def _attn_v(attn: AttentionSpec, dtype: torch.dtype) -> torch.Tensor:
     """Extract only the value projection rows ``[Hk * hd, d]`` in ``dtype`` without casting Q/K/gate."""
-    Hk, hd = attn.n_kv_heads, attn.head_dim
+    Hq, Hk, hd = attn.n_heads, attn.n_kv_heads, attn.head_dim
     if attn.wqkv is not None:
         wqkv = attn.wqkv.detach()
         if attn.wqkv_layout == "chunked":
-            return wqkv.chunk(3, dim=0)[2].to(dtype)
+            return wqkv.split([Hq * hd, Hk * hd, Hk * hd], dim=0)[2].to(dtype)
         d = int(wqkv.shape[1])
         return wqkv.view(Hk, 3, hd, d)[:, 2].reshape(Hk * hd, d).to(dtype)
     if attn.wv is not None:
@@ -317,8 +321,8 @@ def mlp_read_directions(
     neg = a - b
     poles = torch.cat((pos, neg), dim=0)
     if lobe is not None:
-        lobe_t = lobe.detach().to(device=a.device)
-        poles = torch.where(lobe_t[:, None] < 0, torch.cat((-b, b), dim=0), poles)
+        neg_lobe = (lobe.detach() < 0).to(device=a.device)
+        poles = torch.where(neg_lobe[:, None], torch.cat((-b, b), dim=0), poles)
     return MLPReadDirections(gate=gate, up=up, pos=pos, neg=neg, poles=poles)
 
 
@@ -483,6 +487,78 @@ def _transport_cols(vectors: torch.Tensor, jacobian: torch.Tensor | None) -> tor
 
 
 @torch.no_grad()
+def _fast_topk(
+    x: torch.Tensor,
+    k: int,
+    *,
+    largest: bool = True,
+    tile: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact 2-stage tiled ``topk`` over the last dimension of 2D ``[B, V]`` (bit-exact vs ``x.topk``).
+
+    Avoids MPSGraph / CPU full-vocab sorts when ``V`` is large (20-29x faster on MPS, 4x on CPU).
+    """
+    B, V = int(x.shape[0]), int(x.shape[1])
+    if k <= 0 or B == 0 or V <= tile * max(k, 2):
+        r = x.topk(k, dim=1, largest=largest)
+        return r.values, r.indices
+    n_full = V // tile
+    v_main = n_full * tile
+    tiles = x[:, :v_main].view(B, n_full, tile)
+    if largest:
+        t_ext = tiles.amax(dim=-1)
+    else:
+        t_ext = torch.where(torch.isnan(tiles), float("inf"), tiles).amin(dim=-1)
+    k_tiles = min(n_full, k)
+    top_t = t_ext.topk(k_tiles, dim=1, largest=largest).indices  # [B, k_tiles]
+    tile_base = top_t * tile  # [B, k_tiles]
+    offsets = torch.arange(tile, device=x.device, dtype=torch.long)
+    cand_idx = (tile_base.unsqueeze(-1) + offsets).reshape(B, k_tiles * tile)
+    cand_vals = x.gather(1, cand_idx)
+    if v_main < V:
+        tail_idx = torch.arange(v_main, V, device=x.device, dtype=torch.long).unsqueeze(0).expand(B, -1)
+        cand_idx = torch.cat((cand_idx, tail_idx), dim=1)
+        cand_vals = torch.cat((cand_vals, x[:, v_main:]), dim=1)
+    sub = cand_vals.topk(k, dim=1, largest=largest)
+    return sub.values, cand_idx.gather(1, sub.indices)
+
+
+@torch.no_grad()
+def _matmul_vocab_f32(lhs: torch.Tensor, W: torch.Tensor, *, vchunk: int = 16384) -> torch.Tensor:
+    """Compute ``lhs [m, d] @ W.T [d, V]`` as FP32 on ``W.device`` avoiding slow CPU BF16/FP16 GEMM."""
+    if W.device.type == "cpu" and W.dtype in (torch.bfloat16, torch.float16):
+        lf = _safe_to(lhs, W.device, torch.float32).contiguous()
+        V = int(W.shape[0])
+        out = torch.empty((int(lf.shape[0]), V), device=W.device, dtype=torch.float32)
+        step = max(1, int(vchunk))
+        for s in range(0, V, step):
+            e = min(V, s + step)
+            out[:, s:e] = lf @ W[s:e].detach().float().T
+        return out
+    return (_safe_to(lhs, W.device, W.dtype).contiguous() @ W.T).float()
+
+
+@torch.no_grad()
+def _linear_stats_from_logits(
+    logits: torch.Tensor,
+    live: torch.Tensor,
+    *,
+    floor: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token mean and std directly from an already-computed ``[n, V]`` FP32 logit matrix."""
+    n = int(logits.shape[0])
+    V = int(logits.shape[1])
+    dev = logits.device
+    n_live = int(live.sum().item())
+    if n_live == 0:
+        return torch.zeros(V, device=dev, dtype=torch.float32), torch.ones(V, device=dev, dtype=torch.float32)
+    lg_live = logits if n_live == n else logits[live]
+    mean = lg_live.mean(dim=0)
+    var = (lg_live - mean).square_().mean(dim=0)
+    return mean, var.clamp_min(floor).sqrt()
+
+
+@torch.no_grad()
 def _linear_stats(
     t: torch.Tensor,
     mat: torch.Tensor,
@@ -490,30 +566,40 @@ def _linear_stats(
     vchunk: int = 16384,
     floor: float = 1e-8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-row mean and std of ``mat @ t`` (``[V, d] @ [d, n]``) via the ``[d, d]`` centred Gram of ``t``."""
     dev = mat.device
     calc_dt = torch.float64 if (mat.dtype == torch.float64 and t.dtype == torch.float64 and dev.type != "mps") else torch.float32
     tf = _safe_to(t, dev, calc_dt)
     live = torch.isfinite(tf).all(dim=0) & (tf.norm(dim=0) > 0)
     V, d = int(mat.shape[0]), int(mat.shape[1])
-    if not bool(live.any().item()):
+    n_orig = int(tf.shape[1])
+    n_live = int(live.sum().item())
+    if n_live == 0:
         return torch.zeros(V, device=dev, dtype=calc_dt), torch.ones(V, device=dev, dtype=calc_dt)
-    if not bool(live.all().item()):
+    if n_live < n_orig:
         tf = tf[:, live]
     n = int(tf.shape[1])
     t_mean = tf.mean(dim=1)
-    G = torch.zeros(d, d, device=dev, dtype=calc_dt)
-    for s in range(0, n, 16384):
-        tc = tf[:, s : s + 16384] - t_mean[:, None]
-        G.addmm_(tc, tc.T)
-    G.div_(float(n))
     mean = torch.empty(V, device=dev, dtype=calc_dt)
     var = torch.empty(V, device=dev, dtype=calc_dt)
     step = max(1, int(vchunk))
-    for s in range(0, V, step):
-        u = mat[s : s + step].detach().to(calc_dt)
-        mean[s : s + step] = u @ t_mean
-        var[s : s + step] = ((u @ G) * u).sum(dim=-1)
+    with no_tf32():
+        if n < d:
+            tc = tf - t_mean[:, None]
+            inv_n = 1.0 / float(n)
+            for s in range(0, V, step):
+                u = mat[s : s + step].detach().to(calc_dt)
+                mean[s : s + step] = u @ t_mean
+                var[s : s + step] = (u @ tc).square_().sum(dim=-1).mul_(inv_n)
+            return mean, var.clamp_min(floor).sqrt()
+        G = torch.zeros(d, d, device=dev, dtype=calc_dt)
+        for s in range(0, n, 16384):
+            tc = tf[:, s : s + 16384] - t_mean[:, None]
+            G.addmm_(tc, tc.T)
+        G.div_(float(n))
+        for s in range(0, V, step):
+            u = mat[s : s + step].detach().to(calc_dt)
+            mean[s : s + step] = u @ t_mean
+            var[s : s + step] = ((u @ G) * u).sum(dim=-1)
     return mean, var.clamp_min(floor).sqrt()
 
 
@@ -578,61 +664,83 @@ def layer_reads(
         return out_empty
 
     step = _default_read_chunk(V, chunk, factor_bytes=8, cap=2048)
-    mm_dt = unembed.dtype
     if softcap is None:
-        mean, std = _linear_stats(t, unembed)
+        if n <= step:
+            lg_single = _matmul_vocab_f32(t.T, unembed)
+            live = torch.isfinite(t).all(dim=0) & (t.norm(dim=0) > 0)
+            mean, std = _linear_stats_from_logits(lg_single, live, floor=1e-8)
 
-        def _block(s: int, e: int) -> torch.Tensor:
-            return (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
+            def _block(s: int, e: int) -> torch.Tensor:
+                return lg_single if (s == 0 and e == n) else lg_single[s:e]
+        else:
+            mean, std = _linear_stats(t, unembed)
+
+            def _block(s: int, e: int) -> torch.Tensor:
+                return _matmul_vocab_f32(t[:, s:e].T, unembed)
     else:
         f64 = f64_device(dev)
         live = torch.isfinite(t).all(dim=0) & (t.norm(dim=0) > 0)
         n_live = int(live.sum().item())
         all_live = n_live == n
-        cap_entries = min(_SOFTCAP_LOGITS_CAP, _READ_CHUNK_BYTES // max(1, int(unembed.element_size())))
+        cap_entries = min(_SOFTCAP_LOGITS_CAP, _READ_CHUNK_BYTES // 4)
         logits: torch.Tensor | None = (
-            torch.empty((n, V), device=dev, dtype=mm_dt) if V * n <= cap_entries else None
+            torch.empty((n, V), device=dev, dtype=torch.float32) if V * n <= cap_entries else None
         )
-        total = torch.zeros(V, device=f64, dtype=torch.float64)
-        sq = torch.zeros(V, device=f64, dtype=torch.float64)
+        # Chan's parallel chunk-mean variance merge avoids catastrophic FP32 cancellation on MPS.
+        mean_acc = torch.zeros(V, device=f64, dtype=torch.float64)
+        m2_acc = torch.zeros(V, device=f64, dtype=torch.float64)
+        n_acc = 0
         if n_live > 0 or logits is not None:
             for s in range(0, n, step):
                 e = min(s + step, n)
-                lg = (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
+                lg = _matmul_vocab_f32(t[:, s:e].T, unembed)
                 lg = torch.tanh(lg / softcap) * softcap
                 if logits is not None:
-                    logits[s:e] = lg.to(mm_dt)
+                    logits[s:e] = lg
                 if n_live == 0:
                     continue
                 if all_live:
                     lg_live: torch.Tensor | None = lg
                 else:
                     ls = live[s:e]
-                    if bool(ls.any().item()):
-                        lg_live = lg if bool(ls.all().item()) else lg[ls]
+                    n_ls = int(ls.sum().item())
+                    if n_ls > 0:
+                        lg_live = lg if n_ls == (e - s) else lg[ls]
                     else:
                         lg_live = None
                 if lg_live is not None:
+                    n_c = int(lg_live.shape[0])
                     if f64 != dev:
-                        # On MPS, reduce [step, V] -> [V] on-device before transferring to CPU FP64.
-                        total.add_(_safe_to(lg_live.sum(dim=0), f64, torch.float64))
-                        sq.add_(_safe_to(lg_live.square().sum(dim=0), f64, torch.float64))
+                        mu_c = lg_live.mean(dim=0)
+                        m2_c = (lg_live - mu_c).square_().sum(dim=0)
+                        mu_c64 = _safe_to(mu_c, f64, torch.float64)
+                        m2_c64 = _safe_to(m2_c, f64, torch.float64)
                     else:
                         lgl = lg_live.double()
-                        total.add_(lgl.sum(dim=0))
-                        sq.add_(lgl.square().sum(dim=0))
-        if n_live > 0:
-            mean64 = total / float(n_live)
-            mean = _safe_to(mean64, dev, torch.float32)
-            std = _safe_to((sq / float(n_live) - mean64.pow(2)).clamp_min(1e-8).sqrt(), dev, torch.float32)
+                        mu_c64 = lgl.mean(dim=0)
+                        m2_c64 = (lgl - mu_c64).square_().sum(dim=0)
+                    if n_acc == 0:
+                        mean_acc.copy_(mu_c64)
+                        m2_acc.copy_(m2_c64)
+                        n_acc = n_c
+                    else:
+                        n_new = n_acc + n_c
+                        delta = mu_c64 - mean_acc
+                        m2_acc.add_(m2_c64)
+                        m2_acc.add_(delta.square(), alpha=float(n_acc * n_c) / float(n_new))
+                        mean_acc.add_(delta, alpha=float(n_c) / float(n_new))
+                        n_acc = n_new
+        if n_acc > 0:
+            mean = _safe_to(mean_acc, dev, torch.float32)
+            std = _safe_to((m2_acc / float(n_acc)).clamp_min(1e-8).sqrt(), dev, torch.float32)
         else:
             mean = torch.zeros(V, device=dev, dtype=torch.float32)
             std = torch.ones(V, device=dev, dtype=torch.float32)
 
         def _block(s: int, e: int) -> torch.Tensor:
             if logits is not None:
-                return logits[s:e].float()
-            lg = (t[:, s:e].T.to(mm_dt) @ unembed.T).float()
+                return logits[s:e]
+            lg = _matmul_vocab_f32(t[:, s:e].T, unembed)
             return torch.tanh(lg / softcap) * softcap
 
     ids_out: dict[int, list[torch.Tensor]] = {s: [] for s in signs}
@@ -649,9 +757,9 @@ def layer_reads(
         lg = _block(s, e)
         z = (lg - mean_f).div_(std_f)
         for sign in signs:
-            zt = z.topk(kz_eff, dim=1, largest=(sign == 1))
-            zids_out[sign].append(zt.indices)
-            z_out[sign].append(zt.values if sign == 1 else -zt.values)
+            zv, zi = _fast_topk(z, kz_eff, largest=(sign == 1))
+            zids_out[sign].append(zi)
+            z_out[sign].append(zv if sign == 1 else -zv)
         del z
         if moments:
             c = lg - lg.mean(dim=1, keepdim=True)
@@ -663,7 +771,7 @@ def layer_reads(
             del c, sd, u2
         for si, sign in enumerate(signs):
             slg = (lg.neg_() if si == len(signs) - 1 else -lg) if sign == -1 else lg
-            top, idx = slg.topk(k_eff, dim=1)
+            top, idx = _fast_topk(slg, k_eff, largest=True)
             probs_out[sign].append((top - slg.logsumexp(dim=1, keepdim=True)).exp())
             ids_out[sign].append(idx)
 
@@ -698,21 +806,34 @@ def s_tops(
             for kind in ("raw", "z")
             for sign in signs
         }
-    mean, std = _linear_stats(cov.T, emb, floor=1e-12)
-    mean_f, std_f = mean.float(), std.float()
     out: dict[tuple[str, int], list[tuple[torch.Tensor, torch.Tensor]]] = {
         (kind, sign): [] for kind in ("raw", "z") for sign in signs
     }
     step = _default_read_chunk(V, chunk, factor_bytes=4, cap=2048)
-    for s in range(0, n, step):
-        sc = (_safe_to(cov[s : s + step], emb.device, emb.dtype) @ emb.T).float()
+    if n <= step:
+        sc = _matmul_vocab_f32(cov, emb)
+        cov_dev = _safe_to(cov.detach(), emb.device, torch.float32)
+        live = torch.isfinite(cov_dev).all(dim=1) & (cov_dev.norm(dim=1) > 0)
+        mean_f, std_f = _linear_stats_from_logits(sc, live, floor=1e-12)
         for sign in signs:
-            r = sc.topk(k_eff, dim=1, largest=(sign == 1))
-            out[("raw", sign)].append((r.indices, r.values if sign == 1 else -r.values))
+            rv, ri = _fast_topk(sc, k_eff, largest=(sign == 1))
+            out[("raw", sign)].append((ri, rv if sign == 1 else -rv))
         sc.sub_(mean_f).div_(std_f)
         for sign in signs:
-            r = sc.topk(k_eff, dim=1, largest=(sign == 1))
-            out[("z", sign)].append((r.indices, r.values if sign == 1 else -r.values))
+            rv, ri = _fast_topk(sc, k_eff, largest=(sign == 1))
+            out[("z", sign)].append((ri, rv if sign == 1 else -rv))
+    else:
+        mean, std = _linear_stats(cov.T, emb, floor=1e-12)
+        mean_f, std_f = mean.float(), std.float()
+        for s in range(0, n, step):
+            sc = _matmul_vocab_f32(cov[s : s + step], emb)
+            for sign in signs:
+                rv, ri = _fast_topk(sc, k_eff, largest=(sign == 1))
+                out[("raw", sign)].append((ri, rv if sign == 1 else -rv))
+            sc.sub_(mean_f).div_(std_f)
+            for sign in signs:
+                rv, ri = _fast_topk(sc, k_eff, largest=(sign == 1))
+                out[("z", sign)].append((ri, rv if sign == 1 else -rv))
     return {
         key: (torch.cat([x[0] for x in vals], dim=0).cpu(), torch.cat([x[1] for x in vals], dim=0).cpu())
         for key, vals in out.items()
@@ -822,7 +943,6 @@ def footprint_z(
         return z.squeeze(0) if is_1d else z
 
     V = int(stats.weight.shape[0])
-    offset = u @ stats.mean
     if n_cov == 0:
         return torch.empty((0, V), dtype=calc_dt, device=dev)
     out = torch.empty((n_cov, V), dtype=calc_dt, device=dev)
@@ -830,13 +950,19 @@ def footprint_z(
     c_step = n_cov if cov_chunk is None else max(1, int(cov_chunk))
     for s in range(0, V, v_step):
         e = min(V, s + v_step)
-        rows_T = stats.weight[s:e].detach().to(calc_dt).T
+        rows = stats.weight[s:e].detach().to(calc_dt)
+        if rows.untyped_storage().data_ptr() == stats.weight.untyped_storage().data_ptr():
+            rows = rows * stats.scale - stats.mean
+        else:
+            if stats.scale != 1.0:
+                rows.mul_(stats.scale)
+            rows.sub_(stats.mean)
+        rows_T = rows.T
         for cs in range(0, n_cov, c_step):
             ce = min(n_cov, cs + c_step)
-            out[cs:ce, s:e] = (u[cs:ce] @ rows_T) * stats.scale
-    out.sub_(offset[:, None])
+            out[cs:ce, s:e] = u[cs:ce] @ rows_T
     out.div_(std[:, None])
-    out[:, ~stats.keep] = float("-inf")
+    out.masked_fill_(~stats.keep.unsqueeze(0), float("-inf"))
     return out.squeeze(0) if is_1d else out
 
 
@@ -872,42 +998,60 @@ def _own_token_z_impl(
         if chunk is not None
         else max(1, min(V, _READ_CHUNK_BYTES // max(1, H * k * elem_b * 2)))
     )
-    # Pass 1: shifted mean & covariance of A3 in a single pass
-    a0: torch.Tensor | None = None
-    delta_sum = torch.zeros((H, k), dtype=calc_dt, device=dev)
-    xx = torch.zeros((H, k, k), dtype=calc_dt, device=dev)
-    for s in range(0, V, step):
-        e = min(V, s + step)
-        Af = _safe_to(A3[s:e].detach(), dev, calc_dt)
-        if a0 is None:
-            a0 = Af.mean(dim=0)
-        shifted = Af - a0
-        delta_sum.add_(shifted.sum(dim=0))
-        sh_h = shifted.transpose(0, 1)  # [H, step, k]
-        xx.add_(torch.bmm(sh_h.mT, sh_h))
-    assert a0 is not None
-    delta_mean = delta_sum / float(V)
-    abar = a0 + delta_mean
-    cov = xx / float(V) - delta_mean.unsqueeze(-1) * delta_mean.unsqueeze(-2)
+    # Pass 1: Chan's parallel chunk-mean covariance merge in FP64 (immune to outlier chunks / cancellation)
+    acc_dev = f64_device(dev)
+    mean_acc = torch.zeros((H, k), dtype=torch.float64, device=acc_dev)
+    m2_acc = torch.zeros((H, k, k), dtype=torch.float64, device=acc_dev)
+    n_acc = 0
+    with no_tf32():
+        for s in range(0, V, step):
+            e = min(V, s + step)
+            n_c = e - s
+            Af = _safe_to(A3[s:e].detach(), dev, calc_dt)
+            mu_c = Af.mean(dim=0)
+            rc = (Af - mu_c).transpose(0, 1)  # [H, n_c, k]
+            m2_c = torch.bmm(rc.mT, rc)  # [H, k, k]
+            mu_c64 = _safe_to(mu_c, acc_dev, torch.float64)
+            m2_c64 = _safe_to(m2_c, acc_dev, torch.float64)
+            if n_acc == 0:
+                mean_acc.copy_(mu_c64)
+                m2_acc.copy_(m2_c64)
+                n_acc = n_c
+            else:
+                n_new = n_acc + n_c
+                delta = mu_c64 - mean_acc
+                m2_acc.add_(m2_c64)
+                m2_acc.add_(
+                    delta.unsqueeze(-1) * delta.unsqueeze(-2),
+                    alpha=float(n_acc * n_c) / float(n_new),
+                )
+                mean_acc.add_(delta, alpha=float(n_c) / float(n_new))
+                n_acc = n_new
+    abar = _safe_to(mean_acc, dev, calc_dt)
+    cov64 = m2_acc / float(V)
+    cov = _safe_to(0.5 * (cov64 + cov64.mT), dev, calc_dt)
 
-    work_f64 = f64_device(dev) if compute_copy else dev
+    work_f64 = acc_dev if compute_copy else dev
     bta: torch.Tensor | None = (
         torch.zeros((H, k, k), dtype=torch.float64, device=work_f64) if compute_copy else None
     )
 
     # Pass 2: z-scores (via batched bmm) + optional fused B^T @ A for copy_score
     z = torch.empty((V, H), dtype=calc_dt, device=dev)
-    for s in range(0, V, step):
-        e = min(V, s + step)
-        Af = _safe_to(A3[s:e].detach(), dev, calc_dt)
-        Bf = _safe_to(B3[s:e].detach(), dev, calc_dt)
-        Bf_h = Bf.transpose(0, 1)  # [H, step, k]
-        var = (torch.bmm(Bf_h, cov) * Bf_h).sum(dim=-1).transpose(0, 1)
-        z[s:e] = ((Af * Bf).sum(dim=-1) - (Bf * abar).sum(dim=-1)) / var.clamp_min(_MIN_VARIANCE).sqrt()
-        if bta is not None:
-            b_blk = _safe_to(Bf, work_f64, torch.float64).transpose(0, 1)
-            a_blk = _safe_to(Af, work_f64, torch.float64).transpose(0, 1)
-            bta.add_(torch.bmm(b_blk.mT, a_blk))
+    with no_tf32():
+        for s in range(0, V, step):
+            e = min(V, s + step)
+            Af = _safe_to(A3[s:e].detach(), dev, calc_dt)
+            Bf = _safe_to(B3[s:e].detach(), dev, calc_dt)
+            Bf_h = Bf.transpose(0, 1)  # [H, step, k]
+            var = (torch.bmm(Bf_h, cov) * Bf_h).sum(dim=-1).transpose(0, 1)
+            z[s:e] = ((Af - abar) * Bf).sum(dim=-1) / var.clamp_min(_MIN_VARIANCE).sqrt()
+            if bta is not None:
+                if calc_dt == torch.float64:
+                    bta.add_(torch.bmm(Bf_h.mT, Af.transpose(0, 1)))
+                else:
+                    bta_blk = torch.bmm(Bf_h.mT, Af.transpose(0, 1))
+                    bta.add_(_safe_to(bta_blk, work_f64, torch.float64))
 
     z_res = z.squeeze(1) if is_2d else z
     if bta is None:
@@ -950,18 +1094,24 @@ def copy_score(
     A3 = A.unsqueeze(1) if is_2d else A
     B3 = B.unsqueeze(1) if is_2d else B
     V, H, k = int(A3.shape[0]), int(A3.shape[1]), int(A3.shape[2])
-    work = f64_device(A3.device)
+    dev = A3.device
+    work = f64_device(dev)
+    use_f64_mm = A3.dtype == torch.float64 and B3.dtype == torch.float64 and dev.type != "mps"
+    mm_dt = torch.float64 if use_f64_mm else torch.float32
+    elem_b = 8 if use_f64_mm else 4
     step = (
         max(1, int(chunk))
         if chunk is not None
-        else max(1, min(max(V, 1), _READ_CHUNK_BYTES // max(1, H * k * 16)))
+        else max(1, min(max(V, 1), _READ_CHUNK_BYTES // max(1, H * k * elem_b * 2)))
     )
     bta = torch.zeros((H, k, k), dtype=torch.float64, device=work)
-    for s in range(0, V, step):
-        e = min(V, s + step)
-        b_blk = _safe_to(B3[s:e].detach(), work, torch.float64).transpose(0, 1)
-        a_blk = _safe_to(A3[s:e].detach(), work, torch.float64).transpose(0, 1)
-        bta.add_(torch.bmm(b_blk.mT, a_blk))
+    with no_tf32():
+        for s in range(0, V, step):
+            e = min(V, s + step)
+            b_blk = _safe_to(B3[s:e].detach(), dev, mm_dt).transpose(0, 1)
+            a_blk = _safe_to(A3[s:e].detach(), dev, mm_dt).transpose(0, 1)
+            bta_blk = torch.bmm(b_blk.mT, a_blk)
+            bta.add_(_safe_to(bta_blk, work, torch.float64))
     lam = torch.linalg.eigvals(bta)
     denom = lam.abs().sum(dim=-1).clamp_min(1e-30)
     score = _safe_to(lam.real.sum(dim=-1) / denom, A3.device, torch.float32)

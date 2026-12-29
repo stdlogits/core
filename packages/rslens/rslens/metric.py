@@ -34,7 +34,7 @@ import torch
 from relp._device import f64_device, no_tf32, promote_work_dtype
 from relp.layers import CovCallback
 
-from rslens.hessian import _safe_to, condition_trace_floor
+from rslens.hessian import _eigvalsh_fast, _safe_to, condition_trace_floor
 
 TINY: float = 1e-12
 COV_FLOOR: float = 1e-4
@@ -66,11 +66,12 @@ class _SumsAsyncRing:
         self.pending: list[
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool, bool] | None
         ] = []
-        for _ in range(2):
-            pv = torch.empty(d, dtype=dtype, device="cpu", pin_memory=True)
-            pxx = torch.empty(d, d, dtype=dtype, device="cpu", pin_memory=True)
-            self.slots.append((pv, pxx, torch.cuda.Event(), torch.cuda.Event()))
-            self.pending.append(None)
+        with torch.inference_mode(False):
+            for _ in range(2):
+                pv = torch.empty(d, dtype=dtype, device="cpu", pin_memory=True)
+                pxx = torch.empty(d, d, dtype=dtype, device="cpu", pin_memory=True)
+                self.slots.append((pv, pxx, torch.cuda.Event(), torch.cuda.Event()))
+                self.pending.append(None)
         self.next_slot = 0
 
     def drain_slot(self, slot: int, *, accumulate: bool = True) -> None:
@@ -127,10 +128,11 @@ class _DocStageSlab:
     def __init__(self, n_layers: int, d: int, device: torch.device, dtype: torch.dtype) -> None:
         self.device = device
         self.dtype = dtype
-        self.v_in = torch.empty(n_layers + 1, d, device=device, dtype=dtype)
-        self.xx_in = torch.empty(n_layers + 1, d, d, device=device, dtype=dtype)
-        self.v_mid = torch.empty(n_layers, d, device=device, dtype=dtype)
-        self.xx_mid = torch.empty(n_layers, d, d, device=device, dtype=dtype)
+        with torch.inference_mode(False):
+            self.v_in = torch.empty(n_layers + 1, d, device=device, dtype=dtype)
+            self.xx_in = torch.empty(n_layers + 1, d, d, device=device, dtype=dtype)
+            self.v_mid = torch.empty(n_layers, d, device=device, dtype=dtype)
+            self.xx_mid = torch.empty(n_layers, d, d, device=device, dtype=dtype)
         self.active_half: int | None = None
         self.touched: set[tuple[str, int]] = set()
 
@@ -224,7 +226,8 @@ class Sums:
         key = (point, half, layer)
         prev = overflow.get(key)
         if prev is None:
-            overflow[key] = (v_t.clone(), xx_t.clone())
+            with torch.inference_mode(False), torch.no_grad():
+                overflow[key] = (v_t.clone(), xx_t.clone())
         else:
             prev[0].add_(v_t)
             prev[1].add_(xx_t)
@@ -381,7 +384,8 @@ class Sums:
             v = v - v.mean(dim=-1, keepdim=True)
         v = v * torch.rsqrt(v.pow(2).mean(dim=-1, keepdim=True).clamp_min(TINY))
         v_sum = v.sum(dim=0)
-        xx = v.T @ v
+        with no_tf32():
+            xx = v.T @ v
         key = (point, int(half), int(layer))
         if x.device.type == "mps" and dev.type == "cpu":
             attr = "_mps_staged_doc" if staged else "_mps_unstaged"
@@ -391,7 +395,11 @@ class Sums:
                 setattr(self, attr, bucket)
             prev = bucket.get(key)
             if prev is None:
-                bucket[key] = (v_sum, xx)
+                if v_sum.is_inference() or xx.is_inference():
+                    with torch.inference_mode(False), torch.no_grad():
+                        bucket[key] = (v_sum.clone(), xx.clone())
+                else:
+                    bucket[key] = (v_sum, xx)
             else:
                 prev[0].add_(v_sum)
                 prev[1].add_(xx)
@@ -425,10 +433,11 @@ class Sums:
                     self._doc_staged_overflow = overflow
                 pair = overflow.get(key)
                 if pair is None:
-                    pair = (
-                        torch.empty(self.d, device=slab.device, dtype=dt),
-                        torch.empty(self.d, self.d, device=slab.device, dtype=dt),
-                    )
+                    with torch.inference_mode(False):
+                        pair = (
+                            torch.empty(self.d, device=slab.device, dtype=dt),
+                            torch.empty(self.d, self.d, device=slab.device, dtype=dt),
+                        )
                     overflow[key] = pair
                     overwrite = True
                 else:
@@ -607,8 +616,23 @@ def from_cov(
     del U, lam, lam_f
     L_inv_out = _safe_to(L_inv, ref_dev, out_dt)
     del L_inv
-    setattr(S_out, "_metric_pack", (L_out, L_inv_out))
+    _set_metric_pack(S_out, L_out, L_inv_out)
     return S_out, L_out, L_inv_out
+
+
+def _get_metric_pack(s2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if s2.is_inference():
+        return None
+    pack: tuple[int, torch.Tensor, torch.Tensor] | None = getattr(s2, "_metric_pack", None)
+    if pack is not None and pack[0] == int(s2._version):
+        return pack[1], pack[2]
+    return None
+
+
+def _set_metric_pack(s2: torch.Tensor, L: torch.Tensor, L_inv: torch.Tensor) -> None:
+    if s2.is_inference() or L.is_inference() or L_inv.is_inference():
+        return
+    setattr(s2, "_metric_pack", (int(s2._version), L, L_inv))
 
 
 @torch.no_grad()
@@ -620,19 +644,20 @@ def unpack_metric(
     """Return ``(L, L_inv)`` satisfying ``L @ L.T == s2`` and ``L_inv @ L == I``."""
     dev = s2.device
     out_dt = _out_dtype(s2.dtype, dev)
-    pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(s2, "_metric_pack", None)
+    pack = _get_metric_pack(s2)
     if pack is not None and pack[0].device == dev and pack[0].dtype == out_dt:
         return pack
     work = _eigh_device(dev, device)
-    sd = s2.detach().to(work).double()
-    sd = 0.5 * (sd + sd.T)
-    diag = sd.diagonal().clamp_min(TINY).sqrt()
-    corr = sd / (diag[:, None] * diag[None, :])
-    lam, U = torch.linalg.eigh(0.5 * (corr + corr.T))
-    lam_f = lam.clamp_min(TINY)
-    L = (diag[:, None] * (U * lam_f.sqrt())).to(device=dev, dtype=out_dt)
-    L_inv = ((lam_f.rsqrt()[:, None] * U.T) / diag[None, :]).to(device=dev, dtype=out_dt)
-    setattr(s2, "_metric_pack", (L, L_inv))
+    with torch.inference_mode(False), torch.no_grad():
+        sd = _safe_to(s2.detach(), work, torch.float64)
+        sd = 0.5 * (sd + sd.T)
+        diag = sd.diagonal().clamp_min(TINY).sqrt()
+        corr = sd / (diag[:, None] * diag[None, :])
+        lam, U = torch.linalg.eigh(0.5 * (corr + corr.T))
+        lam_f = lam.clamp_min(TINY)
+        L = _safe_to(diag[:, None] * (U * lam_f.sqrt()), dev, out_dt)
+        L_inv = _safe_to((lam_f.rsqrt()[:, None] * U.T) / diag[None, :], dev, out_dt)
+    _set_metric_pack(s2, L, L_inv)
     return L, L_inv
 
 
@@ -640,9 +665,12 @@ def move_metric(s2: torch.Tensor, device: torch.device | str) -> torch.Tensor:
     """Move a metric tensor ``s2`` and any cached ``(L, L_inv)`` factors to ``device``."""
     dev = torch.device(device)
     out = _safe_to(s2, dev)
-    pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(s2, "_metric_pack", None)
-    if pack is not None:
-        setattr(out, "_metric_pack", (_safe_to(pack[0], dev), _safe_to(pack[1], dev)))
+    pack = _get_metric_pack(s2)
+    if pack is not None and not out.is_inference():
+        with torch.inference_mode(False), torch.no_grad():
+            L_mv = _safe_to(pack[0], dev)
+            L_inv_mv = _safe_to(pack[1], dev)
+        _set_metric_pack(out, L_mv, L_inv_mv)
     return out
 
 
@@ -728,7 +756,7 @@ def polar_matrix(
         has_sig = float(has_sig_t.item())
     if tr_kk > 0.0 and tr_p > 0.0 and has_sig > 0.0:
         alpha_e = tr_p / tr_kk
-        nu_bar_t = torch.linalg.eigvalsh(0.5 * (sig_d + sig_d.T)).clamp_min(0.0).mean() * alpha_e
+        nu_bar_t = _eigvalsh_fast(0.5 * (sig_d + sig_d.T)).clamp_min(0.0).mean() * alpha_e
     else:
         nu_bar_t = torch.zeros((), device=work, dtype=torch.float64)
     del sig_d
@@ -815,7 +843,11 @@ def readout_gram(
             if centred:
                 u = u - u.mean(dim=-1, keepdim=True)
             mu_c = u.mean(dim=0)
-            uc = u - mu_c
+            if u.untyped_storage().data_ptr() != W_U.untyped_storage().data_ptr():
+                u.sub_(mu_c)
+                uc = u
+            else:
+                uc = u - mu_c
             g_c = uc.T @ uc
             g_c64 = _safe_to(g_c, acc_dev, torch.float64)
             mu_c64 = _safe_to(mu_c, acc_dev, torch.float64)
@@ -873,7 +905,7 @@ def read_metric_matrix(
     out_dt = _out_dtype(J.dtype, ref_dev)
     work = _eigh_device(J.device, device)
 
-    pack: tuple[torch.Tensor, torch.Tensor] | None = getattr(S_metric, "_metric_pack", None)
+    pack = _get_metric_pack(S_metric)
     if pack is not None:
         L = _safe_to(pack[0].detach(), work, torch.float64)
     else:
@@ -897,7 +929,7 @@ def read_metric_matrix(
     if tr_jj_wh > 0.0 and tr_qs > 0.0 and has_sig > 0.0:
         alpha_u = tr_qs / tr_jj_wh
         N_wh = (L.T @ sig_d) @ L
-        nu_bar_t = torch.linalg.eigvalsh(0.5 * (N_wh + N_wh.T)).clamp_min(0.0).mean() * alpha_u
+        nu_bar_t = _eigvalsh_fast(0.5 * (N_wh + N_wh.T)).clamp_min(0.0).mean() * alpha_u
         del N_wh
     else:
         nu_bar_t = torch.zeros((), device=work, dtype=torch.float64)
@@ -1084,7 +1116,9 @@ class RSLenses:
         kept: torch.Tensor | None,
         fnw: torch.Tensor | None,
         centred: bool,
-    ) -> tuple[Any, ...]:
+    ) -> tuple[Any, ...] | None:
+        if W.is_inference() or (kept is not None and kept.is_inference()) or (fnw is not None and fnw.is_inference()):
+            return None
         k_key = None if kept is None else (id(kept), int(kept.data_ptr()), int(kept._version), tuple(kept.shape))
         g_key = None if fnw is None else (id(fnw), int(fnw.data_ptr()), int(fnw._version), tuple(fnw.shape))
         return (
@@ -1248,14 +1282,17 @@ class RSLenses:
         R = self._r_at(key[0], key[1])
         so, si = self._hr_at(key[0], key[1])
         r_dev = R.device if run_dev is None else run_dev
-        if r_dev != R.device and device is not None and torch.device(device) == r_dev:
-            Rc_run = condition_trace_floor(R, so, si, sides="both", power=0.5, device=device, out_device=r_dev)
-            Rc_self = _safe_to(Rc_run, R.device, R.dtype)
-            self._r_cond_cache[key] = Rc_self
-            return Rc_self, Rc_run
-        Rc = condition_trace_floor(R, so, si, sides="both", power=0.5, device=device)
-        self._r_cond_cache[key] = Rc
-        return Rc, self._to_run(Rc, r_dev, Rc.dtype)
+        with torch.inference_mode(False), torch.no_grad():
+            if r_dev != R.device and device is not None and torch.device(device) == r_dev:
+                Rc_run = condition_trace_floor(R, so, si, sides="both", power=0.5, device=device, out_device=r_dev)
+                Rc_self = _safe_to(Rc_run, R.device, R.dtype)
+                if not Rc_self.is_inference():
+                    self._r_cond_cache[key] = Rc_self
+                return Rc_self, Rc_run
+            Rc = condition_trace_floor(R, so, si, sides="both", power=0.5, device=device)
+            if not Rc.is_inference():
+                self._r_cond_cache[key] = Rc
+            return Rc, self._to_run(Rc, r_dev, Rc.dtype)
 
     def r_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
         """Cached two-sided ``trace_floor`` conditioned R-lens ``[d, d]`` at canonical ``(point, l)``."""
@@ -1278,14 +1315,17 @@ class RSLenses:
         S = self._s_at(key[0], key[1])
         so, si = self._hs_at(key[0], key[1])
         r_dev = S.device if run_dev is None else run_dev
-        if r_dev != S.device and device is not None and torch.device(device) == r_dev:
-            Sc_run = condition_trace_floor(S, so, si, sides="both", power=0.5, device=device, out_device=r_dev)
-            Sc_self = _safe_to(Sc_run, S.device, S.dtype)
-            self._s_cond_cache[key] = Sc_self
-            return Sc_self, Sc_run
-        Sc = condition_trace_floor(S, so, si, sides="both", power=0.5, device=device)
-        self._s_cond_cache[key] = Sc
-        return Sc, self._to_run(Sc, r_dev, Sc.dtype)
+        with torch.inference_mode(False), torch.no_grad():
+            if r_dev != S.device and device is not None and torch.device(device) == r_dev:
+                Sc_run = condition_trace_floor(S, so, si, sides="both", power=0.5, device=device, out_device=r_dev)
+                Sc_self = _safe_to(Sc_run, S.device, S.dtype)
+                if not Sc_self.is_inference():
+                    self._s_cond_cache[key] = Sc_self
+                return Sc_self, Sc_run
+            Sc = condition_trace_floor(S, so, si, sides="both", power=0.5, device=device)
+            if not Sc.is_inference():
+                self._s_cond_cache[key] = Sc
+            return Sc, self._to_run(Sc, r_dev, Sc.dtype)
 
     def s_conditioned(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
         """Cached two-sided ``trace_floor`` conditioned S-lens ``[d, d_in]`` at canonical ``(point, l)``."""
@@ -1305,13 +1345,17 @@ class RSLenses:
         if cached is not None:
             return cached
         cov, gamma = self._cov_gamma_at(key[0], key[1])
-        if device is not None and torch.device(device).type == "cuda" and cov.device != torch.device(device):
-            S_dev, _, _ = from_cov(cov, gamma, device=device, out_device=device)
-            self._metric_cache[key] = move_metric(S_dev, cov.device)
-            return S_dev
-        S, _, _ = from_cov(cov, gamma, device=device)
-        self._metric_cache[key] = S
-        return S
+        with torch.inference_mode(False), torch.no_grad():
+            if device is not None and torch.device(device).type == "cuda" and cov.device != torch.device(device):
+                S_dev, _, _ = from_cov(cov, gamma, device=device, out_device=device)
+                S_host = move_metric(S_dev, cov.device)
+                if not S_host.is_inference():
+                    self._metric_cache[key] = S_host
+                return S_dev
+            S, _, _ = from_cov(cov, gamma, device=device)
+            if not S.is_inference():
+                self._metric_cache[key] = S
+            return S
 
     def s_metric(self, point: str, l: int, *, device: torch.device | str | None = None) -> torch.Tensor:
         """Cached SPD residual metric ``S`` at canonical point ``('in', 'mid', 'out')`` and layer ``l``."""
@@ -1321,9 +1365,11 @@ class RSLenses:
         if cached is not None:
             return cached
         cov, gamma = self._cov_gamma_at(key[0], key[1])
-        S, _, _ = from_cov(cov, gamma, device=device)
-        self._metric_cache[key] = S
-        return S
+        with torch.inference_mode(False), torch.no_grad():
+            S, _, _ = from_cov(cov, gamma, device=device)
+            if not S.is_inference():
+                self._metric_cache[key] = S
+            return S
 
     def _make_w_refs(
         self,
@@ -1375,9 +1421,11 @@ class RSLenses:
         centred: bool,
         *,
         use_default_fnw: bool = True,
-    ) -> tuple[tuple[Any, ...], torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[tuple[Any, ...] | None, torch.Tensor, torch.Tensor | None]:
         fnw = (self.final_norm_weight if final_norm_weight is None else final_norm_weight) if use_default_fnw else None
         w_key = self._w_cache_key(W, kept, fnw, centred)
+        if w_key is None:
+            return None, readout_gram(W, kept=kept, final_norm_weight=fnw, centred=centred), fnw
         entry = self._gram_cache.get(w_key)
         if entry is not None:
             refs, gram = entry
@@ -1392,9 +1440,10 @@ class RSLenses:
                 self._last_sw = None
             if self._last_rr is not None and self._last_rr[0] == w_key:
                 self._last_rr = None
-        gram = readout_gram(W, kept=kept, final_norm_weight=fnw, centred=centred)
+        with torch.inference_mode(False), torch.no_grad():
+            gram = readout_gram(W, kept=kept, final_norm_weight=fnw, centred=centred)
         refs_new = self._make_w_refs(w_key, W, kept, fnw)
-        if refs_new is not None:
+        if refs_new is not None and not gram.is_inference():
             self._gram_cache[w_key] = (refs_new, gram)
             self._gram_cache.move_to_end(w_key)
             while len(self._gram_cache) > _W_CACHE_MAX:
@@ -1414,11 +1463,13 @@ class RSLenses:
             tuple[Any, ...],
             tuple[tuple[weakref.ref[torch.Tensor], ...], dict[tuple[str, int], torch.Tensor]],
         ],
-        w_key: tuple[Any, ...],
+        w_key: tuple[Any, ...] | None,
         W: torch.Tensor,
         kept: torch.Tensor | None,
         fnw: torch.Tensor | None,
     ) -> dict[tuple[str, int], torch.Tensor] | None:
+        if w_key is None:
+            return None
         entry = cache.get(w_key)
         if entry is not None:
             refs, bucket = entry
@@ -1464,25 +1515,28 @@ class RSLenses:
         hs_out, _ = self._hs_at(site_key[0], site_key[1])
         gram_use = gram
         if self.basis is not None and int(gram_use.shape[0]) == self.d_model:
-            cached_bg = self._basis_gram_cache.get(w_key)
+            cached_bg = None if w_key is None else self._basis_gram_cache.get(w_key)
             if cached_bg is None:
-                B = _safe_to(self.basis.detach(), gram_use.device, gram_use.dtype)
-                cached_bg = (B @ gram_use) @ B.T
-                cached_bg = 0.5 * (cached_bg + cached_bg.T)
-                self._basis_gram_cache[w_key] = cached_bg
+                with torch.inference_mode(False), torch.no_grad():
+                    B = _safe_to(self.basis.detach(), gram_use.device, gram_use.dtype)
+                    cached_bg = (B @ gram_use) @ B.T
+                    cached_bg = 0.5 * (cached_bg + cached_bg.T)
+                if w_key is not None and not cached_bg.is_inference():
+                    self._basis_gram_cache[w_key] = cached_bg
             gram_use = cached_bg
         eigh_dev = W_E.device if W_E.device.type == "cuda" else None
         r_dev = S.device if run_dev is None else run_dev
-        if r_dev != S.device and eigh_dev is not None and r_dev == eigh_dev:
-            P_run = polar_matrix(S, gram_use, hs_out, device=eigh_dev, out_device=r_dev)
-            P = _safe_to(P_run, S.device, _out_dtype(S.dtype, S.device))
-            if bucket is not None:
+        with torch.inference_mode(False), torch.no_grad():
+            if r_dev != S.device and eigh_dev is not None and r_dev == eigh_dev:
+                P_run = polar_matrix(S, gram_use, hs_out, device=eigh_dev, out_device=r_dev)
+                P = _safe_to(P_run, S.device, _out_dtype(S.dtype, S.device))
+                if bucket is not None and not P.is_inference():
+                    bucket[site_key] = P
+                return P, P_run
+            P = polar_matrix(S, gram_use, hs_out, device=eigh_dev)
+            if bucket is not None and not P.is_inference():
                 bucket[site_key] = P
-            return P, P_run
-        P = polar_matrix(S, gram_use, hs_out, device=eigh_dev)
-        if bucket is not None:
-            bucket[site_key] = P
-        return P, self._to_run(P, r_dev, P.dtype)
+            return P, self._to_run(P, r_dev, P.dtype)
 
     def polar(
         self,
@@ -1521,16 +1575,17 @@ class RSLenses:
         metric_pt = "mid" if site_key[0] == "attn" else site_key[0]
         S_m = self._s_metric_for_work(metric_pt, site_key[1], device=eigh_dev)
         r_dev = R.device if run_dev is None else run_dev
-        if r_dev != R.device and eigh_dev is not None and r_dev == eigh_dev:
-            G_run = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev, out_device=r_dev)
-            G = _safe_to(G_run, R.device, _out_dtype(R.dtype, R.device))
-            if bucket is not None:
+        with torch.inference_mode(False), torch.no_grad():
+            if r_dev != R.device and eigh_dev is not None and r_dev == eigh_dev:
+                G_run = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev, out_device=r_dev)
+                G = _safe_to(G_run, R.device, _out_dtype(R.dtype, R.device))
+                if bucket is not None and not G.is_inference():
+                    bucket[site_key] = G
+                return G, G_run
+            G = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev)
+            if bucket is not None and not G.is_inference():
                 bucket[site_key] = G
-            return G, G_run
-        G = read_metric_matrix(R, S_m, gram, hr_in, device=eigh_dev)
-        if bucket is not None:
-            bucket[site_key] = G
-        return G, self._to_run(G, r_dev, G.dtype)
+            return G, self._to_run(G, r_dev, G.dtype)
 
     def read_metric(
         self,
@@ -1566,12 +1621,25 @@ class RSLenses:
             return t.to(eff_dt).to(run_dev)
         return t.to(device=run_dev, dtype=eff_dt)
 
+    def _vocab_mm(self, v: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+        """Compute ``v @ W.T`` avoiding PyTorch's slow CPU BF16/FP16 GEMM path."""
+        if W.device.type == "cpu" and W.dtype in (torch.bfloat16, torch.float16):
+            vf = self._to_run(v, W.device, torch.float32)
+            V = int(W.shape[0])
+            out = torch.empty((*vf.shape[:-1], V), device=W.device, dtype=W.dtype)
+            step = 16384
+            for s in range(0, V, step):
+                e = min(V, s + step)
+                out[..., s:e] = (vf @ W[s:e].float().T).to(W.dtype)
+            return out
+        return self._to_run(v, W.device, W.dtype).contiguous() @ W.T
+
     def _apply_embed(self, W_E: torch.Tensor, pull: torch.Tensor) -> torch.Tensor:
         """Project pulled-back S-covector(s) ``[..., d_in]`` against ``W_E`` ``[V, d_in or d_model]``."""
         v = pull
         if self.basis is not None and int(W_E.shape[1]) == self.d_model:
             v = v @ self._to_run(self.basis, v.device, v.dtype)
-        return self._to_run(v, W_E.device, W_E.dtype) @ W_E.T
+        return self._vocab_mm(v, W_E)
 
     def _apply_unembed(
         self,
@@ -1589,7 +1657,7 @@ class RSLenses:
             v = v - v.mean(dim=-1, keepdim=True)
         if fnw is not None:
             v = v * self._to_run(fnw, v.device, v.dtype)
-        return self._to_run(v, W_U.device, W_U.dtype) @ W_U.T
+        return self._vocab_mm(v, W_U)
 
     def s_read_batch(self, l: int, site: str, W_read: torch.Tensor, W_E: torch.Tensor) -> torch.Tensor:
         """Batched S-lens read projection (``S-in``): ``W_read`` ``[K, d]`` -> ``[K, V]`` via conditioned ``S``."""
@@ -1605,8 +1673,9 @@ class RSLenses:
             S_r = last_sr[2]
         else:
             S, S_r = self._s_conditioned_pair(site_key[0], site_key[1], device=eigh_dev, run_dev=run_dev)
-            S_r = self._to_run(S_r, run_dev, promote_work_dtype(S.dtype))
-            if run_dev != S.device:
+            with torch.inference_mode(False), torch.no_grad():
+                S_r = self._to_run(S_r, run_dev, promote_work_dtype(S.dtype))
+            if run_dev != S.device and not S_r.is_inference():
                 self._last_sr = (site_key, run_dev, S_r)
         pull = self._to_run(W_read, run_dev, S_r.dtype) @ S_r
         return self._apply_embed(W_E, pull)
@@ -1637,41 +1706,68 @@ class RSLenses:
         run_dev = self._batch_run_dev(W_E, S.device, K)
         work_dt = promote_work_dtype(S.dtype)
         last = self._last_sw
-        same_entry = last is not None and last[0] == w_key and last[1] == site_key
+        same_entry = w_key is not None and last is not None and last[0] == w_key and last[1] == site_key
         if same_entry and last is not None and last[3] is not None:
-            M_r = self._to_run(last[3], run_dev, work_dt)
-            if M_r.device != last[3].device or M_r.dtype != last[3].dtype:
+            if self.is_probed:
+                warnings.warn(
+                    "polar() called on a rank-deficient probed RSLenses (is_probed=True); "
+                    "polar whitening is approximate in the unprobed complement.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            with torch.inference_mode(False), torch.no_grad():
+                M_r = self._to_run(last[3], run_dev, work_dt)
+            if (
+                w_key is not None
+                and not M_r.is_inference()
+                and (M_r.device != last[3].device or M_r.dtype != last[3].dtype)
+            ):
                 self._last_sw = (w_key, site_key, run_dev, M_r, None, last[5] + K)
             pull = self._to_run(W_write, run_dev, M_r.dtype) @ M_r
             return self._apply_embed(W_E, pull)
         if same_entry and last is not None and last[2] == run_dev and last[4] is not None:
+            if self.is_probed:
+                warnings.warn(
+                    "polar() called on a rank-deficient probed RSLenses (is_probed=True); "
+                    "polar whitening is approximate in the unprobed complement.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             P_r, S_r = last[4]
             cum_rows = last[5] + K
             W_r = self._to_run(W_write, run_dev, S_r.dtype)
             if K > int(S_r.shape[0]) or cum_rows > int(S_r.shape[0]) or K >= 256:
-                M_r = P_r.T @ S_r
+                with torch.inference_mode(False), torch.no_grad():
+                    M_r = P_r.T @ S_r
                 pull = W_r @ M_r
-                if w_key in self._gram_cache:
+                if w_key is not None and w_key in self._gram_cache and not M_r.is_inference():
                     self._last_sw = (w_key, site_key, run_dev, M_r, None, cum_rows)
             else:
                 pull = (W_r @ P_r.T) @ S_r
-                if w_key in self._gram_cache:
+                if (
+                    w_key is not None
+                    and w_key in self._gram_cache
+                    and not P_r.is_inference()
+                    and not S_r.is_inference()
+                ):
                     self._last_sw = (w_key, site_key, run_dev, None, (P_r, S_r), cum_rows)
             return self._apply_embed(W_E, pull)
         _, P_r = self._polar_for_run(site_key[0], site_key[1], W_E, kept=kept, run_dev=run_dev)
-        S_r = self._to_run(S, run_dev, work_dt)
-        P_r = self._to_run(P_r, run_dev, S_r.dtype)
+        with torch.inference_mode(False), torch.no_grad():
+            S_r = self._to_run(S, run_dev, work_dt)
+            P_r = self._to_run(P_r, run_dev, S_r.dtype)
         W_r = self._to_run(W_write, run_dev, S_r.dtype)
         cum_rows = (last[5] + K) if (same_entry and last is not None) else K
         repeat_hit = same_entry and (K >= 256 or cum_rows > int(S_r.shape[0]))
         if K > int(S_r.shape[0]) or repeat_hit:
-            M_r = P_r.T @ S_r
+            with torch.inference_mode(False), torch.no_grad():
+                M_r = P_r.T @ S_r
             pull = W_r @ M_r
-            if w_key in self._gram_cache:
+            if w_key is not None and w_key in self._gram_cache and not M_r.is_inference():
                 self._last_sw = (w_key, site_key, run_dev, M_r, None, cum_rows)
         else:
             pull = (W_r @ P_r.T) @ S_r
-            if w_key in self._gram_cache:
+            if w_key is not None and w_key in self._gram_cache and not P_r.is_inference() and not S_r.is_inference():
                 pair = (P_r, S_r) if run_dev != S.device else None
                 self._last_sw = (w_key, site_key, run_dev, None, pair, cum_rows)
         return self._apply_embed(W_E, pull)
@@ -1714,10 +1810,15 @@ class RSLenses:
         run_dev = self._batch_run_dev(W_U, R.device, K)
         work_dt = promote_work_dtype(R.dtype)
         last = self._last_rr
-        same_entry = last is not None and last[0] == w_key and last[1] == site_key
+        same_entry = w_key is not None and last is not None and last[0] == w_key and last[1] == site_key
         if same_entry and last is not None and last[3] is not None:
-            M_r = self._to_run(last[3], run_dev, work_dt)
-            if M_r.device != last[3].device or M_r.dtype != last[3].dtype:
+            with torch.inference_mode(False), torch.no_grad():
+                M_r = self._to_run(last[3], run_dev, work_dt)
+            if (
+                w_key is not None
+                and not M_r.is_inference()
+                and (M_r.device != last[3].device or M_r.dtype != last[3].dtype)
+            ):
                 self._last_rr = (w_key, site_key, run_dev, M_r, None, last[5] + K)
             vec = self._to_run(W_read, run_dev, M_r.dtype) @ M_r
             return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
@@ -1726,13 +1827,19 @@ class RSLenses:
             cum_rows = last[5] + K
             W_r = self._to_run(W_read, run_dev, R_r.dtype)
             if K > int(R_r.shape[1]) or cum_rows > int(R_r.shape[1]) or K >= 256:
-                M_r = G_r.T @ R_r.T
+                with torch.inference_mode(False), torch.no_grad():
+                    M_r = G_r.T @ R_r.T
                 vec = W_r @ M_r
-                if w_key in self._gram_cache:
+                if w_key is not None and w_key in self._gram_cache and not M_r.is_inference():
                     self._last_rr = (w_key, site_key, run_dev, M_r, None, cum_rows)
             else:
                 vec = (W_r @ G_r.T) @ R_r.T
-                if w_key in self._gram_cache:
+                if (
+                    w_key is not None
+                    and w_key in self._gram_cache
+                    and not G_r.is_inference()
+                    and not R_r.is_inference()
+                ):
                     self._last_rr = (w_key, site_key, run_dev, None, (G_r, R_r), cum_rows)
             return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
         _, G_r = self._read_metric_for_run(
@@ -1744,19 +1851,21 @@ class RSLenses:
             centred=centred,
             run_dev=run_dev,
         )
-        R_r = self._to_run(R, run_dev, work_dt)
-        G_r = self._to_run(G_r, run_dev, R_r.dtype)
+        with torch.inference_mode(False), torch.no_grad():
+            R_r = self._to_run(R, run_dev, work_dt)
+            G_r = self._to_run(G_r, run_dev, R_r.dtype)
         W_r = self._to_run(W_read, run_dev, R_r.dtype)
         cum_rows = (last[5] + K) if (same_entry and last is not None) else K
         repeat_hit = same_entry and (K >= 256 or cum_rows > int(R_r.shape[1]))
         if K > int(R_r.shape[1]) or repeat_hit:
-            M_r = G_r.T @ R_r.T
+            with torch.inference_mode(False), torch.no_grad():
+                M_r = G_r.T @ R_r.T
             vec = W_r @ M_r
-            if w_key in self._gram_cache:
+            if w_key is not None and w_key in self._gram_cache and not M_r.is_inference():
                 self._last_rr = (w_key, site_key, run_dev, M_r, None, cum_rows)
         else:
             vec = (W_r @ G_r.T) @ R_r.T
-            if w_key in self._gram_cache:
+            if w_key is not None and w_key in self._gram_cache and not G_r.is_inference() and not R_r.is_inference():
                 pair = (G_r, R_r) if run_dev != R.device else None
                 self._last_rr = (w_key, site_key, run_dev, None, pair, cum_rows)
         return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
@@ -1804,8 +1913,9 @@ class RSLenses:
             R_r = last_rw[2]
         else:
             R, R_r = self._r_conditioned_pair(site_key[0], site_key[1], device=eigh_dev, run_dev=run_dev)
-            R_r = self._to_run(R_r, run_dev, promote_work_dtype(R.dtype))
-            if run_dev != R.device:
+            with torch.inference_mode(False), torch.no_grad():
+                R_r = self._to_run(R_r, run_dev, promote_work_dtype(R.dtype))
+            if run_dev != R.device and not R_r.is_inference():
                 self._last_rw = (site_key, run_dev, R_r)
         vec = self._to_run(W_write, run_dev, R_r.dtype) @ R_r.T
         return self._apply_unembed(W_U, vec, final_norm_weight=final_norm_weight, centred=centred)
@@ -1865,11 +1975,12 @@ class RSLenses:
             G = None if bucket is None else bucket.get(site_key)
             if G is None:
                 eigh_dev = W_U.device if W_U.device.type == "cuda" else None
-                S_m = self.s_metric("in", self.n_layers, device=eigh_dev)
-                eye = torch.eye(self.d_model, device=self.device, dtype=self.dtype)
-                zero_h = torch.zeros(self.d_model, self.d_model, device=self.device, dtype=self.dtype)
-                G = read_metric_matrix(eye, S_m, gram, zero_h, device=eigh_dev)
-                if bucket is not None:
+                with torch.inference_mode(False), torch.no_grad():
+                    S_m = self.s_metric("in", self.n_layers, device=eigh_dev)
+                    eye = torch.eye(self.d_model, device=self.device, dtype=self.dtype)
+                    zero_h = torch.zeros(self.d_model, self.d_model, device=self.device, dtype=self.dtype)
+                    G = read_metric_matrix(eye, S_m, gram, zero_h, device=eigh_dev)
+                if bucket is not None and not G.is_inference():
                     bucket[site_key] = G
             is_1d = router_q.ndim == 1
             q2 = router_q.unsqueeze(0) if is_1d else router_q
