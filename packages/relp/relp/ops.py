@@ -15,7 +15,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from relp._device import _cuda_sm_major, promote_work_dtype
-from relp.layers.deltanet import _decays, _unit_tril_inv
+from relp.layers.deltanet import (
+    _decays,
+    _decays_vec,
+    _delta_decay,
+    _unit_tril_inv,
+    _vec_apply,
+    _vec_apply_t,
+    _vec_gram,
+    _vec_span_is_safe,
+)
 from relp.layers.norms import CHUNK
 from relp.rules import HALF_RULE_BETA, RULES, Rules, _is_forward_ad_active, act_factor, apply_act, infer_act_name
 from relp.spec import (
@@ -692,14 +701,16 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
         g: torch.Tensor,
         beta: torch.Tensor,
     ) -> torch.Tensor:
-        # q, k: [B, Hv, T, dk]; v: [B, Hv, T, dv]; g, beta: [B, Hv, T]
+        # q, k: [B, Hv, T, dk]; v: [B, Hv, T, dv]; g: [B, Hv, T] or [B, Hv, T, dk]; beta: [B, Hv, T]
         B, hv, T, dk = q.shape
         dv = int(v.shape[-1])
+        vec = g.ndim == 4
         ctx.T = T
         ctx.B = B
         ctx.hv = hv
         ctx.dk = dk
         ctx.dv = dv
+        ctx.vec = vec
         if T == 0:
             ctx.save_for_backward()
             return v.new_zeros((B, hv, 0, dv))
@@ -712,23 +723,37 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
         qf = F.pad(q.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
         kf = F.pad(k.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
         vf = F.pad(v.detach().reshape(BH, T, dv), (0, 0, 0, pad_t))
-        gf = F.pad(g.detach().reshape(BH, T), (0, pad_t))
         bf = F.pad(beta.detach().reshape(BH, T), (0, pad_t))
-        gc = gf.cumsum(dim=-1)
-
-        dec, qd, kd, cd = _decays(gc)
         qc = qf.unflatten(1, (n, CHUNK))
         kc = kf.unflatten(1, (n, CHUNK))
         vc = vf.unflatten(1, (n, CHUNK))
         bc = bf.unflatten(1, (n, CHUNK))
         eye = torch.eye(CHUNK, device=q.device, dtype=q.dtype)
-        kkd = ((kc @ kc.mT) * dec).tril(-1)
-        tinv = _unit_tril_inv(eye + bc[..., None] * kkd)
-        qkd = (qc @ kc.mT) * dec
 
-        k_qd = kc * qd[..., None]
-        q_qd = qc * qd[..., None]
-        k_kd_t = (kc * kd[..., None]).mT
+        if vec:
+            gf = F.pad(g.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
+            gc = gf.cumsum(dim=1)
+            gc_c = gc.unflatten(1, (n, CHUNK))
+            safe = _vec_span_is_safe(gc_c)
+            ctx.vec_safe = safe
+            qd, kd, cd = _decays_vec(gc)
+            kkd = _vec_gram(kc, kc, gc_c, strict=True, safe_span=safe)
+            qkd = _vec_gram(qc, kc, gc_c, strict=False, safe_span=safe)
+            k_qd = kc * qd
+            q_qd = qc * qd
+            k_kd_t = (kc * kd).mT
+        else:
+            gf = F.pad(g.detach().reshape(BH, T), (0, pad_t))
+            gc = gf.cumsum(dim=-1)
+            ctx.vec_safe = True
+            dec, qd, kd, cd = _decays(gc)
+            kkd = ((kc @ kc.mT) * dec).tril(-1)
+            qkd = (qc @ kc.mT) * dec
+            k_qd = kc * qd[..., None]
+            q_qd = qc * qd[..., None]
+            k_kd_t = (kc * kd[..., None]).mT
+
+        tinv = _unit_tril_inv(eye + bc[..., None] * kkd)
 
         S = qf.new_zeros((BH, dk, dv))
         u_chunks: list[torch.Tensor] = []
@@ -739,7 +764,8 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
             kh_c = k_qd[:, c] @ S
             qh_c = q_qd[:, c] @ S
             u_c = tinv[:, c] @ (b_c[..., None] * (v_c - kh_c))
-            S = cd[:, c, None, None] * S + k_kd_t[:, c] @ u_c
+            cd_scale = cd[:, c, :, None] if vec else cd[:, c, None, None]
+            S = cd_scale * S + k_kd_t[:, c] @ u_c
             u_chunks.append(u_c)
             kh_chunks.append(kh_c)
             qh_chunks.append(qh_c)
@@ -762,14 +788,16 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
         T: int = ctx.T
         B: int = ctx.B
         hv: int = ctx.hv
+        vec: bool = ctx.vec
         if T == 0:
             dk: int = ctx.dk
             dv: int = ctx.dv
+            g_shape = (B, hv, 0, dk) if vec else (B, hv, 0)
             return (
                 grad_out.new_zeros((B, hv, 0, dk)) if ctx.needs_input_grad[0] else None,
                 grad_out.new_zeros((B, hv, 0, dk)) if ctx.needs_input_grad[1] else None,
                 grad_out.new_zeros((B, hv, 0, dv)) if ctx.needs_input_grad[2] else None,
-                grad_out.new_zeros((B, hv, 0)) if ctx.needs_input_grad[3] else None,
+                grad_out.new_zeros(g_shape) if ctx.needs_input_grad[3] else None,
                 grad_out.new_zeros((B, hv, 0)) if ctx.needs_input_grad[4] else None,
             )
         qf, kf, u_pad, vmc_pad, bf, gc, tinv, qkd = ctx.saved_tensors
@@ -780,31 +808,12 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
 
         with torch.no_grad():
             go_pad = F.pad(grad_out.reshape(BH, T, dv), (0, 0, 0, pad_t))
-            dec, qd, kd, cd = _decays(gc)
             qc = qf.unflatten(1, (n, CHUNK))
             kc = kf.unflatten(1, (n, CHUNK))
             uc = u_pad.unflatten(1, (n, CHUNK))
             vmc_c = vmc_pad.unflatten(1, (n, CHUNK))
             bc = bf.unflatten(1, (n, CHUNK))
             goc = go_pad.unflatten(1, (n, CHUNK))
-
-            # Recompute chunk-start states hku transiently without allocating full [BH, n, dk, dv] D_chunk.
-            k_qd = kc * qd[..., None]
-            k_kd = kc * kd[..., None]
-            q_qd = qc * qd[..., None]
-            k_kd_t_u = k_kd.mT @ uc
-            hku_list = [qf.new_zeros((BH, dk, dv))]
-            for c in range(n - 1):
-                hku_list.append(cd[:, c, None, None] * hku_list[-1] + k_kd_t_u[:, c])
-
-            p_all = (goc @ uc.mT) * dec
-            p_k = p_all @ kc
-            p_t_q = p_all.mT @ qc
-            qkd_t_go = qkd.mT @ goc
-            q_qd_t_go = q_qd.mT @ goc
-            go_qd = goc * qd[..., None]
-            u_kd = uc * kd[..., None]
-            dec_tril = dec.tril(-1)
 
             A = qf.new_zeros((BH, dk, dv))
             gq_list: list[torch.Tensor | None] = [None] * n
@@ -813,37 +822,109 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
             gb_list: list[torch.Tensor | None] = [None] * n
             gdgc_list: list[torch.Tensor | None] = [None] * n
 
-            for c in reversed(range(n)):
-                q_c, k_c, u_c, b_c = qc[:, c], kc[:, c], uc[:, c], bc[:, c]
-                qd_c = qd[:, c, :, None]
-                hku_c = hku_list[c]
+            if vec:
+                safe: bool = ctx.vec_safe
+                gc_c = gc.unflatten(1, (n, CHUNK))
+                qd, kd, cd = _decays_vec(gc)
+                k_qd = kc * qd
+                k_kd = kc * kd
+                q_qd = qc * qd
+                k_kd_t_u = k_kd.mT @ uc
+                hku_list = [qf.new_zeros((BH, dk, dv))]
+                for c in range(n - 1):
+                    hku_list.append(cd[:, c, :, None] * hku_list[-1] + k_kd_t_u[:, c])
 
-                rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
-                gr = tinv[:, c].mT @ rhs
-                gbl = -b_c[..., None] * gr
-                pb = (gbl @ u_c.mT) * dec_tril[:, c]
-                gq_c = p_k[:, c] + go_qd[:, c] @ hku_c.mT
-                gkh_c = pb @ k_c + (gbl * qd_c) @ hku_c.mT
-                gkt_c = p_t_q[:, c] + pb.mT @ k_c + u_kd[:, c] @ A.mT
-                gk_c = gkh_c + gkt_c
-                gdgc_c = (gq_c * q_c).sum(dim=-1) + ((gkh_c - gkt_c) * k_c).sum(dim=-1)
-                gv_c = b_c[..., None] * gr
-                gb_c = (gr * vmc_c[:, c]).sum(dim=-1)
+                qkd_t_go = qkd.mT @ goc
+                q_qd_t_go = q_qd.mT @ goc
+                for c in reversed(range(n)):
+                    q_c, k_c, u_c, b_c = qc[:, c], kc[:, c], uc[:, c], bc[:, c]
+                    qd_c, kd_c = qd[:, c], kd[:, c]
+                    gc_cc = gc_c[:, c]
+                    hku_c = hku_list[c]
 
-                gq_list[c] = gq_c
-                gk_list[c] = gk_c
-                gv_list[c] = gv_c
-                gb_list[c] = gb_c
-                gdgc_list[c] = gdgc_c
+                    rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
+                    gr = tinv[:, c].mT @ rhs
+                    gbl = -b_c[..., None] * gr
+                    p_c = goc[:, c] @ u_c.mT
+                    pb_c = gbl @ u_c.mT
+                    gq_c = _vec_apply(p_c, k_c, gc_cc, strict=False, safe_span=safe) + (
+                        goc[:, c] @ hku_c.mT
+                    ) * qd_c
+                    gkh_c = _vec_apply(pb_c, k_c, gc_cc, strict=True, safe_span=safe) + (
+                        gbl @ hku_c.mT
+                    ) * qd_c
+                    gkt_c = (
+                        _vec_apply_t(p_c, q_c, gc_cc, strict=False, safe_span=safe)
+                        + _vec_apply_t(pb_c, k_c, gc_cc, strict=True, safe_span=safe)
+                        + (u_c @ A.mT) * kd_c
+                    )
+                    gk_c = gkh_c + gkt_c
+                    gdgc_c = gq_c * q_c + (gkh_c - gkt_c) * k_c
+                    gv_c = b_c[..., None] * gr
+                    gb_c = (gr * vmc_c[:, c]).sum(dim=-1)
 
-                A = cd[:, c, None, None] * A + q_qd_t_go[:, c] + k_qd[:, c].mT @ gbl
+                    gq_list[c] = gq_c
+                    gk_list[c] = gk_c
+                    gv_list[c] = gv_c
+                    gb_list[c] = gb_c
+                    gdgc_list[c] = gdgc_c
+
+                    A = cd[:, c, :, None] * A + q_qd_t_go[:, c] + k_qd[:, c].mT @ gbl
+
+                gdgc = torch.stack(cast(list[torch.Tensor], gdgc_list), dim=1).flatten(1, 2)[:, :T]
+                gg = gdgc.flip(1).cumsum(dim=1).flip(1).view(B, hv, T, dk)
+            else:
+                dec, qd, kd, cd = _decays(gc)
+                # Recompute chunk-start states hku transiently without allocating full [BH, n, dk, dv] D_chunk.
+                k_qd = kc * qd[..., None]
+                k_kd = kc * kd[..., None]
+                q_qd = qc * qd[..., None]
+                k_kd_t_u = k_kd.mT @ uc
+                hku_list = [qf.new_zeros((BH, dk, dv))]
+                for c in range(n - 1):
+                    hku_list.append(cd[:, c, None, None] * hku_list[-1] + k_kd_t_u[:, c])
+
+                p_all = (goc @ uc.mT) * dec
+                p_k = p_all @ kc
+                p_t_q = p_all.mT @ qc
+                qkd_t_go = qkd.mT @ goc
+                q_qd_t_go = q_qd.mT @ goc
+                go_qd = goc * qd[..., None]
+                u_kd = uc * kd[..., None]
+                dec_tril = dec.tril(-1)
+
+                for c in reversed(range(n)):
+                    q_c, k_c, u_c, b_c = qc[:, c], kc[:, c], uc[:, c], bc[:, c]
+                    qd_c = qd[:, c, :, None]
+                    hku_c = hku_list[c]
+
+                    rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
+                    gr = tinv[:, c].mT @ rhs
+                    gbl = -b_c[..., None] * gr
+                    pb = (gbl @ u_c.mT) * dec_tril[:, c]
+                    gq_c = p_k[:, c] + go_qd[:, c] @ hku_c.mT
+                    gkh_c = pb @ k_c + (gbl * qd_c) @ hku_c.mT
+                    gkt_c = p_t_q[:, c] + pb.mT @ k_c + u_kd[:, c] @ A.mT
+                    gk_c = gkh_c + gkt_c
+                    gdgc_c = (gq_c * q_c).sum(dim=-1) + ((gkh_c - gkt_c) * k_c).sum(dim=-1)
+                    gv_c = b_c[..., None] * gr
+                    gb_c = (gr * vmc_c[:, c]).sum(dim=-1)
+
+                    gq_list[c] = gq_c
+                    gk_list[c] = gk_c
+                    gv_list[c] = gv_c
+                    gb_list[c] = gb_c
+                    gdgc_list[c] = gdgc_c
+
+                    A = cd[:, c, None, None] * A + q_qd_t_go[:, c] + k_qd[:, c].mT @ gbl
+
+                gdgc = torch.stack(cast(list[torch.Tensor], gdgc_list), dim=1).flatten(1, 2)[:, :T]
+                gg = gdgc.flip(-1).cumsum(dim=-1).flip(-1).view(B, hv, T)
 
             gq = torch.stack(cast(list[torch.Tensor], gq_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dk)
             gk = torch.stack(cast(list[torch.Tensor], gk_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dk)
             gv = torch.stack(cast(list[torch.Tensor], gv_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dv)
             gb = torch.stack(cast(list[torch.Tensor], gb_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T)
-            gdgc = torch.stack(cast(list[torch.Tensor], gdgc_list), dim=1).flatten(1, 2)[:, :T]
-            gg = gdgc.flip(-1).cumsum(dim=-1).flip(-1).view(B, hv, T)
 
         return (
             gq if ctx.needs_input_grad[0] else None,
@@ -883,7 +964,16 @@ def relp_deltanet(
     z_in = ctrl_in if spec.gate_act == "sigmoid" else xb
     z = _linear_work(z_in, spec.w_z, None, work).view(B, T, hv, dv)
     beta = spec.beta_scale * torch.sigmoid(_linear_work(ctrl_in, spec.w_b, None, work))
-    g = -spec.A_log.to(work).exp() * F.softplus(_linear_work(ctrl_in, spec.w_a, None, work) + spec.dt_bias.to(work))
+    g, _ = _delta_decay(
+        _linear_work(ctrl_in, spec.w_a, None, work),
+        spec.A_log,
+        spec.dt_bias,
+        hv=hv,
+        dk=dk,
+        vector_decay=spec.vector_decay,
+        lower_bound=spec.decay_lower_bound,
+        work=work,
+    )
 
     qn = q0 * torch.rsqrt(q0.pow(2).sum(dim=-1, keepdim=True) + spec.eps)
     kn = k0 * torch.rsqrt(k0.pow(2).sum(dim=-1, keepdim=True) + spec.eps)
@@ -910,7 +1000,8 @@ def relp_deltanet(
         state = q_rep.new_zeros(B, hv, dk, dv)
         outs: list[torch.Tensor] = []
         for t in range(T):
-            state = state * g[:, t].exp()[:, :, None, None]
+            decay_t = g[:, t].exp()[..., None] if spec.vector_decay else g[:, t].exp()[:, :, None, None]
+            state = state * decay_t
             k_t, v_t, q_t = k_rep[:, t], v[:, t], q_rep[:, t]
             res = v_t - torch.einsum("bhkv,bhk->bhv", state, k_t)
             state = state + torch.einsum("bhk,bhv->bhkv", beta[:, t, :, None] * k_t, res)

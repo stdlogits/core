@@ -707,7 +707,8 @@ def _probe_embed_scale(emb: nn.Module | None, stack: nn.Module) -> float:
 
 
 def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
-    """Convert a Gated DeltaNet / bGDN ``nn.Module`` into a pure-tensor :class:`DeltaNetSpec`."""
+    """Convert a Gated DeltaNet / bGDN / bKDA ``nn.Module`` into a pure-tensor :class:`DeltaNetSpec`."""
+    has_f_proj = hasattr(la, "f_proj") and not hasattr(la, "a_proj")
     if hasattr(la, "in_proj_qkv"):
         for pname in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
             if proj_bias(cast(nn.Module, getattr(la, pname))) is not None:
@@ -720,7 +721,8 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
         out_norm_mod = getattr(la, "norm", None)
         beta_scale = 2.0 if getattr(la, "allow_neg_eigval", False) else 1.0
     elif hasattr(la, "q_proj"):
-        for pname in ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "a_proj", "o_proj"):
+        decay_proj_name = "f_proj" if has_f_proj else "a_proj"
+        for pname in ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", decay_proj_name, "o_proj"):
             if proj_bias(cast(nn.Module, getattr(la, pname))) is not None:
                 raise ValueError(f"{type(la).__name__}: DeltaNet {pname} bias is not supported")
         qw = proj_weight(cast(nn.Module, la.q_proj))
@@ -729,7 +731,7 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
         w_qkv = _cat_qkv_cached(la, qw, kw, vw)
         w_z = proj_weight(cast(nn.Module, la.g_proj))
         w_b = proj_weight(cast(nn.Module, la.b_proj))
-        w_a = proj_weight(cast(nn.Module, la.a_proj))
+        w_a = proj_weight(cast(nn.Module, getattr(la, decay_proj_name)))
         w_out = proj_weight(cast(nn.Module, la.o_proj))
         out_norm_mod = getattr(la, "o_norm", getattr(la, "output_norm", None))
         beta_scale = 2.0 if getattr(la, "allow_neg_eigval", hasattr(la, "output_norm")) else 1.0
@@ -759,9 +761,21 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
     num_v_heads = int(_first_attr(la, "num_v_heads", "n_v_heads", "n_heads"))
     head_k_dim = int(_first_attr(la, "head_k_dim", "head_dim"))
     head_v_dim = int(_first_attr(la, "head_v_dim", "v_head_dim", "head_dim"))
-    eps = float(getattr(la, "eps", 1e-6))
+    eps = float(getattr(la, "eps", getattr(getattr(la, "config", None), "rms_norm_eps", 1e-6)))
     raw_gate_act = getattr(la, "gate_act", "sigmoid" if hasattr(la, "output_norm") else "silu")
     gate_act: DeltaGateAct = "sigmoid" if raw_gate_act == "sigmoid" else "silu"
+    raw_lb = getattr(la, "decay_lower_bound", None)
+    decay_lower_bound = None if raw_lb is None else float(raw_lb)
+    if decay_lower_bound is not None and not (float("-inf") < decay_lower_bound < 0.0):
+        raise ValueError(
+            f"{type(la).__name__}: decay_lower_bound must be a finite negative float, got {decay_lower_bound}"
+        )
+    dt_bias = cast(torch.Tensor, getattr(la, "dt_bias"))
+    vector_decay = has_f_proj or (
+        int(w_a.shape[0]) == num_v_heads * head_k_dim
+        and dt_bias.numel() == num_v_heads * head_k_dim
+        and (head_k_dim > 1 or decay_lower_bound is not None)
+    )
 
     return DeltaNetSpec(
         w_qkv=w_qkv,
@@ -771,7 +785,7 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
         w_out=w_out,
         conv_w=conv_w,
         A_log=cast(torch.Tensor, getattr(la, "A_log")),
-        dt_bias=cast(torch.Tensor, getattr(la, "dt_bias")),
+        dt_bias=dt_bias,
         num_k_heads=num_k_heads,
         num_v_heads=num_v_heads,
         head_k_dim=head_k_dim,
@@ -781,6 +795,8 @@ def deltanet_to_spec(la: nn.Module) -> DeltaNetSpec:
         gate_act=gate_act,
         beta_scale=float(beta_scale),
         eps=eps,
+        vector_decay=vector_decay,
+        decay_lower_bound=decay_lower_bound,
     )
 
 

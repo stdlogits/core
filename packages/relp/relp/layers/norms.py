@@ -84,7 +84,7 @@ class Attention(NamedTuple):
 
 
 class DeltaNet(NamedTuple):
-    """Gated DeltaNet / bGDN linear map (supports ``B >= 1``, SiLU/sigmoid gate, ``B_h``, neg-eig)."""
+    """Gated DeltaNet / bGDN / bKDA linear map (supports ``B >= 1``, SiLU/sigmoid gate, ``B_h``, neg-eig, vector decay)."""
 
     w_qkv: torch.Tensor | None
     w_z: torch.Tensor
@@ -123,7 +123,9 @@ class DeltaNet(NamedTuple):
     gate_sigmoid: bool = False
     batch_size: int = 1
     w_qkv_parts: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    decays: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    decays: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    vector_decay: bool = False
+    vec_midpoint_safe: bool = True
 
 
 class MoE(NamedTuple):

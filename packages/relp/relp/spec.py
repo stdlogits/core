@@ -107,12 +107,15 @@ class AttentionSpec:
 
 @dataclass(frozen=True, eq=False)
 class DeltaNetSpec:
-    """Pure-tensor Gated DeltaNet / bGDN specification.
+    """Pure-tensor Gated DeltaNet / bGDN / bKDA specification.
 
     ``conv_w`` has shape ``[C, K]`` (depthwise causal 1D convolution over ``q, k, v`` channels).
     ``out_norm=None`` (or ``out_norm.weight=None``) applies a weightless per-head RMSNorm using
     ``eps``. ``B`` ``[Hk, dk, dk]`` is the optional per-head bilinear routing matrix on L2-normed
-    queries (bGDN). ``beta_scale=2.0`` enables negative eigenvalues (Olmo Hybrid / Sprout).
+    queries (bGDN / bKDA). ``beta_scale=2.0`` enables negative eigenvalues (Olmo Hybrid / Sprout).
+    When ``vector_decay=True`` (bKDA), ``w_a`` has shape ``[Hv * dk, d]`` and ``dt_bias`` has
+    shape ``[Hv * dk]`` (or ``[Hv, dk]``) for per-(head, key_dim) diagonal decay, optionally
+    lower-bounded by ``decay_lower_bound < 0``.
     """
 
     w_qkv: Tensor
@@ -132,6 +135,8 @@ class DeltaNetSpec:
     gate_act: DeltaGateAct = "silu"
     beta_scale: float = 1.0
     eps: float = 1e-6
+    vector_decay: bool = False
+    decay_lower_bound: float | None = None
 
     @property
     def key_dim(self) -> int:

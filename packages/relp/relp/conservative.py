@@ -32,7 +32,16 @@ from relp._device import no_tf32, promote_work_dtype
 from relp.adapters import from_module
 from relp.kernels import cuda as cuda_kernels
 from relp.kernels import mps as mps_kernels
-from relp.layers.deltanet import _decays, _unit_tril_inv
+from relp.layers.deltanet import (
+    _decays,
+    _decays_vec,
+    _delta_decay,
+    _unit_tril_inv,
+    _vec_apply,
+    _vec_apply_t,
+    _vec_gram,
+    _vec_span_is_safe,
+)
 from relp.layers.norms import CHUNK
 from relp.ops import (
     _DELTA_CHUNK_THRESHOLD,
@@ -922,15 +931,17 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
         g: torch.Tensor,
         slots: bool,
     ) -> torch.Tensor:
-        # Q, K: [B, Hv, T, dk]; V: [B, Hv, T, dv]; beta, g: [B, Hv, T] (beta and g are detached).
+        # Q, K: [B, Hv, T, dk]; V: [B, Hv, T, dv]; beta: [B, Hv, T]; g: [B, Hv, T] or [B, Hv, T, dk].
         B, hv, T, dk = Q.shape
         dv = int(V.shape[-1])
+        vec = g.ndim == 4
         ctx.T = T
         ctx.B = B
         ctx.hv = hv
         ctx.dk = dk
         ctx.dv = dv
         ctx.slots = bool(slots)
+        ctx.vec = vec
         if T == 0:
             ctx.save_for_backward()
             return V.new_zeros((B, hv, 0, dv))
@@ -944,29 +955,43 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
         K0 = F.pad(K.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
         V0 = F.pad(V.detach().reshape(BH, T, dv), (0, 0, 0, pad_t))
         bf = F.pad(beta.detach().reshape(BH, T), (0, pad_t))
-        gf = F.pad(g.detach().reshape(BH, T), (0, pad_t))
-        gc = gf.cumsum(dim=-1)
-
-        dec, qd, kd, cd = _decays(gc)
         qc = Q0.unflatten(1, (n, CHUNK))
         kc = K0.unflatten(1, (n, CHUNK))
         vc = V0.unflatten(1, (n, CHUNK))
         bc = bf.unflatten(1, (n, CHUNK))
         eye = torch.eye(CHUNK, device=Q.device, dtype=Q.dtype)
-        kkd = ((kc @ kc.mT) * dec).tril(-1)
+
+        if vec:
+            gf = F.pad(g.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
+            gc = gf.cumsum(dim=1)
+            gc_c = gc.unflatten(1, (n, CHUNK))
+            safe = _vec_span_is_safe(gc_c)
+            ctx.vec_safe = safe
+            qd, kd, cd = _decays_vec(gc)
+            kkd = _vec_gram(kc, kc, gc_c, strict=True, safe_span=safe)
+            qkd = _vec_gram(qc, kc, gc_c, strict=False, safe_span=safe)
+        else:
+            gf = F.pad(g.detach().reshape(BH, T), (0, pad_t))
+            gc = gf.cumsum(dim=-1)
+            ctx.vec_safe = True
+            dec, qd, kd, cd = _decays(gc)
+            kkd = ((kc @ kc.mT) * dec).tril(-1)
+            qkd = (qc @ kc.mT) * dec
+
         tinv = _unit_tril_inv(eye + bc[..., None] * kkd)
-        qkd = (qc @ kc.mT) * dec
 
         S = Q0.new_zeros((BH, dk, dv))
         u_chunks: list[torch.Tensor] = []
         o_chunks: list[torch.Tensor] = []
         for c in range(n):
             q_c, k_c, v_c, b_c = qc[:, c], kc[:, c], vc[:, c], bc[:, c]
-            qd_c, kd_c = qd[:, c, :, None], kd[:, c, :, None]
+            qd_c = qd[:, c] if vec else qd[:, c, :, None]
+            kd_c = kd[:, c] if vec else kd[:, c, :, None]
+            cd_scale = cd[:, c, :, None] if vec else cd[:, c, None, None]
             kh_c = (k_c * qd_c) @ S
             u_c = tinv[:, c] @ (b_c[..., None] * (v_c - kh_c))
             o_c = (q_c * qd_c) @ S + qkd[:, c] @ u_c
-            S = cd[:, c, None, None] * S + (k_c * kd_c).mT @ u_c
+            S = cd_scale * S + (k_c * kd_c).mT @ u_c
             if slots:
                 u_chunks.append(u_c)
             o_chunks.append(o_c)
@@ -989,6 +1014,7 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
         B: int = ctx.B
         hv: int = ctx.hv
         slots: bool = ctx.slots
+        vec: bool = ctx.vec
         need_q = slots and bool(ctx.needs_input_grad[0])
         need_k = slots and bool(ctx.needs_input_grad[1])
         need_v = bool(ctx.needs_input_grad[2])
@@ -1017,7 +1043,6 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
         with torch.no_grad():
             go = grad_out if grad_out.dtype == Q0.dtype else grad_out.to(Q0.dtype)
             go_pad = F.pad(go.reshape(BH, T, dv), (0, 0, 0, pad_t))
-            dec, qd, kd, cd = _decays(gc)
             qc = Q0.unflatten(1, (n, CHUNK))
             kc = K0.unflatten(1, (n, CHUNK))
             bc = bf.unflatten(1, (n, CHUNK))
@@ -1033,38 +1058,77 @@ class _ConservativeDeltaNetFn(torch.autograd.Function):
             gv_list: list[torch.Tensor | None] = [None] * n
 
             inv3 = 1.0 / 3.0 if slots else 1.0
-            k_qd = kc * qd[..., None]
-            k_kd = kc * kd[..., None]
-            q_qd = qc * qd[..., None]
+            if vec:
+                safe: bool = ctx.vec_safe
+                gc_c = gc.unflatten(1, (n, CHUNK))
+                qd, kd, cd = _decays_vec(gc)
+                k_qd = kc * qd
+                k_kd = kc * kd
+                q_qd = qc * qd
 
-            p_all = ((goc @ uc.mT) * dec) if ((need_q or need_k) and uc is not None) else None
+                if need_q and uc is not None:
+                    k_kd_t_u = k_kd.mT @ uc
+                    hku = Q0.new_zeros((BH, dk, dv))
+                    for c in range(n):
+                        p_c = goc[:, c] @ uc[:, c].mT
+                        gq_list[c] = (
+                            _vec_apply(p_c, kc[:, c], gc_c[:, c], strict=False, safe_span=safe)
+                            + (goc[:, c] @ hku.mT) * qd[:, c]
+                        ) * inv3
+                        hku = cd[:, c, :, None] * hku + k_kd_t_u[:, c]
 
-            if need_q and uc is not None and p_all is not None:
-                p_k = p_all @ kc
-                k_kd_t_u = k_kd.mT @ uc
-                go_qd = goc * qd[..., None]
-                hku = Q0.new_zeros((BH, dk, dv))
-                for c in range(n):
-                    gq_list[c] = (p_k[:, c] + go_qd[:, c] @ hku.mT) * inv3
-                    hku = cd[:, c, None, None] * hku + k_kd_t_u[:, c]
+                if need_v or need_k:
+                    q_qd_t_go = q_qd.mT @ goc
+                    qkd_t_go = (qkd.mT @ goc) if need_v else None
+                    for c in reversed(range(n)):
+                        if need_v and A is not None and qkd_t_go is not None:
+                            rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
+                            gr = tinv[:, c].mT @ rhs
+                            rv = bc[:, c, :, None] * gr
+                            gv_list[c] = rv * inv3 if slots else rv
+                            A = cd[:, c, :, None] * A + q_qd_t_go[:, c] - k_qd[:, c].mT @ rv
 
-            if need_v or need_k:
-                q_qd_t_go = q_qd.mT @ goc
-                qkd_t_go = (qkd.mT @ goc) if need_v else None
-                p_t_q = (p_all.mT @ qc) if (need_k and p_all is not None) else None
-                u_kd = (uc * kd[..., None]) if (need_k and uc is not None) else None
+                        if need_k and uc is not None and B_adj is not None:
+                            p_c = goc[:, c] @ uc[:, c].mT
+                            gk_list[c] = (
+                                _vec_apply_t(p_c, qc[:, c], gc_c[:, c], strict=False, safe_span=safe)
+                                + (uc[:, c] @ B_adj.mT) * kd[:, c]
+                            ) * inv3
+                            B_adj = cd[:, c, :, None] * B_adj + q_qd_t_go[:, c]
+            else:
+                dec, qd, kd, cd = _decays(gc)
+                k_qd = kc * qd[..., None]
+                k_kd = kc * kd[..., None]
+                q_qd = qc * qd[..., None]
 
-                for c in reversed(range(n)):
-                    if need_v and A is not None and qkd_t_go is not None:
-                        rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
-                        gr = tinv[:, c].mT @ rhs
-                        rv = bc[:, c, :, None] * gr
-                        gv_list[c] = rv * inv3 if slots else rv
-                        A = cd[:, c, None, None] * A + q_qd_t_go[:, c] - k_qd[:, c].mT @ rv
+                p_all = ((goc @ uc.mT) * dec) if ((need_q or need_k) and uc is not None) else None
 
-                    if need_k and p_t_q is not None and u_kd is not None and B_adj is not None:
-                        gk_list[c] = (p_t_q[:, c] + u_kd[:, c] @ B_adj.mT) * inv3
-                        B_adj = cd[:, c, None, None] * B_adj + q_qd_t_go[:, c]
+                if need_q and uc is not None and p_all is not None:
+                    p_k = p_all @ kc
+                    k_kd_t_u = k_kd.mT @ uc
+                    go_qd = goc * qd[..., None]
+                    hku = Q0.new_zeros((BH, dk, dv))
+                    for c in range(n):
+                        gq_list[c] = (p_k[:, c] + go_qd[:, c] @ hku.mT) * inv3
+                        hku = cd[:, c, None, None] * hku + k_kd_t_u[:, c]
+
+                if need_v or need_k:
+                    q_qd_t_go = q_qd.mT @ goc
+                    qkd_t_go = (qkd.mT @ goc) if need_v else None
+                    p_t_q = (p_all.mT @ qc) if (need_k and p_all is not None) else None
+                    u_kd = (uc * kd[..., None]) if (need_k and uc is not None) else None
+
+                    for c in reversed(range(n)):
+                        if need_v and A is not None and qkd_t_go is not None:
+                            rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
+                            gr = tinv[:, c].mT @ rhs
+                            rv = bc[:, c, :, None] * gr
+                            gv_list[c] = rv * inv3 if slots else rv
+                            A = cd[:, c, None, None] * A + q_qd_t_go[:, c] - k_qd[:, c].mT @ rv
+
+                        if need_k and p_t_q is not None and u_kd is not None and B_adj is not None:
+                            gk_list[c] = (p_t_q[:, c] + u_kd[:, c] @ B_adj.mT) * inv3
+                            B_adj = cd[:, c, None, None] * B_adj + q_qd_t_go[:, c]
 
             gq = (
                 torch.stack(cast(list[torch.Tensor], gq_list), dim=1).flatten(1, 2)[:, :T].view(B, hv, T, dk)
@@ -1125,7 +1189,16 @@ def _conservative_deltanet(
     with torch.no_grad():
         xd = x.detach()
         beta = spec.beta_scale * torch.sigmoid(_linear_work(xd, spec.w_b, None, work))
-        g = -spec.A_log.to(work).exp() * F.softplus(_linear_work(xd, spec.w_a, None, work) + spec.dt_bias.to(work))
+        g, _ = _delta_decay(
+            _linear_work(xd, spec.w_a, None, work),
+            spec.A_log,
+            spec.dt_bias,
+            hv=hv,
+            dk=dk,
+            vector_decay=spec.vector_decay,
+            lower_bound=spec.decay_lower_bound,
+            work=work,
+        )
 
     # Exact unit-L2 keys & scaled queries (with LN-rule scale held constant in slots mode).
     q_act0 = F.silu(cq.detach()).view(B, T, hk, dk)
@@ -1170,36 +1243,61 @@ def _conservative_deltanet(
         if capture_internals:
             with torch.no_grad():
                 Q0, K0 = Q.detach(), K.detach()
-                gc = gt.cumsum(dim=-1)
-                ar = torch.arange(T, device=x.device)
-                gam = (gc[..., :, None] - gc[..., None, :]).masked_fill(ar[None, :] > ar[:, None], float("-inf")).exp()
                 eye = torch.eye(T, device=x.device, dtype=work)
-                Lm = eye + bt[..., None] * torch.matmul(K0, K0.transpose(-1, -2)) * gam * (ar[None, :] < ar[:, None])
+                if spec.vector_decay:
+                    gc = gt.cumsum(dim=2)
+                    Lm = eye + bt[..., None] * _vec_gram(K0, K0, gc, strict=True)
+                    W0 = _vec_gram(Q0, K0, gc, strict=False)
+                else:
+                    gc = gt.cumsum(dim=-1)
+                    ar = torch.arange(T, device=x.device)
+                    gam = (gc[..., :, None] - gc[..., None, :]).masked_fill(ar[None, :] > ar[:, None], float("-inf")).exp()
+                    Lm = eye + bt[..., None] * torch.matmul(K0, K0.transpose(-1, -2)) * gam * (ar[None, :] < ar[:, None])
+                    W0 = torch.matmul(Q0, K0.transpose(-1, -2)) * gam
                 M = _unit_tril_inv(Lm) * bt[..., None, :]
-                W0 = torch.matmul(Q0, K0.transpose(-1, -2)) * gam
     else:
         Q0, K0 = Q.detach(), K.detach()
-        gc = gt.cumsum(dim=-1)  # [B, Hv, T]
-        ar = torch.arange(T, device=x.device)
-        gam = (gc[..., :, None] - gc[..., None, :]).masked_fill(ar[None, :] > ar[:, None], float("-inf")).exp()
         eye = torch.eye(T, device=x.device, dtype=work)
-        Lm = eye + bt[..., None] * torch.matmul(K0, K0.transpose(-1, -2)) * gam * (ar[None, :] < ar[:, None])
-        M = _unit_tril_inv(Lm) * bt[..., None, :]
-        U = torch.matmul(M, V)  # [B, Hv, T, dv], strictly linear in v
-        W0 = torch.matmul(Q0, K0.transpose(-1, -2)) * gam
-        o_actual = torch.matmul(W0, U).transpose(1, 2)  # [B, T, Hv, dv]
+        if spec.vector_decay:
+            gc = gt.cumsum(dim=2)  # [B, Hv, T, dk]
+            Lm = eye + bt[..., None] * _vec_gram(K0, K0, gc, strict=True)
+            M = _unit_tril_inv(Lm) * bt[..., None, :]
+            U = torch.matmul(M, V)  # [B, Hv, T, dv], strictly linear in v
+            W0 = _vec_gram(Q0, K0, gc, strict=False)
+            o_actual = torch.matmul(W0, U).transpose(1, 2)  # [B, T, Hv, dv]
 
-        if mode == "slots":
-            U0 = U.detach()
-            o_lin = (
-                torch.matmul(torch.matmul(Q, K0.transpose(-1, -2)) * gam, U0)
-                + torch.matmul(torch.matmul(Q0, K.transpose(-1, -2)) * gam, U0)
-                + torch.matmul(W0, U)
-            ) / 3.0
-            o_lin = o_lin.transpose(1, 2)
-            o = o_actual.detach() + (o_lin - o_lin.detach())
+            if mode == "slots":
+                U0 = U.detach()
+                o_lin = (
+                    torch.matmul(_vec_gram(Q, K0, gc, strict=False), U0)
+                    + torch.matmul(_vec_gram(Q0, K, gc, strict=False), U0)
+                    + torch.matmul(W0, U)
+                ) / 3.0
+                o_lin = o_lin.transpose(1, 2)
+                o = o_actual.detach() + (o_lin - o_lin.detach())
+            else:
+                o = o_actual
         else:
-            o = o_actual
+            gc = gt.cumsum(dim=-1)  # [B, Hv, T]
+            ar = torch.arange(T, device=x.device)
+            gam = (gc[..., :, None] - gc[..., None, :]).masked_fill(ar[None, :] > ar[:, None], float("-inf")).exp()
+            Lm = eye + bt[..., None] * torch.matmul(K0, K0.transpose(-1, -2)) * gam * (ar[None, :] < ar[:, None])
+            M = _unit_tril_inv(Lm) * bt[..., None, :]
+            U = torch.matmul(M, V)  # [B, Hv, T, dv], strictly linear in v
+            W0 = torch.matmul(Q0, K0.transpose(-1, -2)) * gam
+            o_actual = torch.matmul(W0, U).transpose(1, 2)  # [B, T, Hv, dv]
+
+            if mode == "slots":
+                U0 = U.detach()
+                o_lin = (
+                    torch.matmul(torch.matmul(Q, K0.transpose(-1, -2)) * gam, U0)
+                    + torch.matmul(torch.matmul(Q0, K.transpose(-1, -2)) * gam, U0)
+                    + torch.matmul(W0, U)
+                ) / 3.0
+                o_lin = o_lin.transpose(1, 2)
+                o = o_actual.detach() + (o_lin - o_lin.detach())
+            else:
+                o = o_actual
 
     # LN-rule on out_norm (rsqrt held constant so `on` is degree 1 in `o`).
     o_eps = spec.eps if spec.out_norm is None else spec.out_norm.eps

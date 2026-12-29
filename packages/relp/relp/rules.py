@@ -221,7 +221,7 @@ def is_gated(at: nn.Module) -> bool:
 
 
 class DeltaParts(NamedTuple):
-    """Unpacked projections and controls of a Gated DeltaNet ``nn.Module``."""
+    """Unpacked projections and controls of a Gated DeltaNet / bGDN / bKDA ``nn.Module``."""
 
     qkv: torch.Tensor
     z: torch.Tensor
@@ -232,10 +232,12 @@ class DeltaParts(NamedTuple):
     beta: float
     gate_act: str = "silu"
     B: torch.Tensor | None = None
+    vector_decay: bool = False
+    decay_lower_bound: float | None = None
 
 
 def delta_parts(la: nn.Module) -> DeltaParts:
-    """Extract Gated DeltaNet weights from either fused (Qwen3.5) or separate (Olmo/Sprout) modules."""
+    """Extract Gated DeltaNet / bKDA weights from fused (Qwen3.5) or separate (Olmo/Sprout) modules."""
     raw_B = getattr(la, "qk_bilinear", None)
     B: torch.Tensor | None
     if isinstance(raw_B, torch.Tensor):
@@ -246,6 +248,8 @@ def delta_parts(la: nn.Module) -> DeltaParts:
         B = None
 
     ga = str(getattr(la, "gate_act", "sigmoid" if hasattr(la, "output_norm") else "silu"))
+    raw_lb = getattr(la, "decay_lower_bound", None)
+    decay_lower_bound = None if raw_lb is None else float(raw_lb)
     if hasattr(la, "in_proj_qkv"):
         return DeltaParts(
             qkv=proj_weight(cast(nn.Module, la.in_proj_qkv)),
@@ -257,6 +261,8 @@ def delta_parts(la: nn.Module) -> DeltaParts:
             beta=2.0 if getattr(la, "allow_neg_eigval", False) else 1.0,
             gate_act=ga,
             B=B,
+            vector_decay=False,
+            decay_lower_bound=decay_lower_bound,
         )
 
     qw = proj_weight(cast(nn.Module, la.q_proj))
@@ -264,18 +270,31 @@ def delta_parts(la: nn.Module) -> DeltaParts:
     vw = proj_weight(cast(nn.Module, la.v_proj))
     qkv = _cat_qkv_cached(la, qw, kw, vw)
 
+    has_f_proj = hasattr(la, "f_proj") and not hasattr(la, "a_proj")
+    a_mod = cast(nn.Module, la.f_proj if has_f_proj else la.a_proj)
+    w_a = proj_weight(a_mod)
     out_norm = getattr(la, "o_norm", getattr(la, "output_norm", None))
     beta = 2.0 if getattr(la, "allow_neg_eigval", hasattr(la, "output_norm")) else 1.0
+    hv = int(_first_attr(la, "num_v_heads", "n_v_heads", "n_heads"))
+    dk = int(_first_attr(la, "head_k_dim", "head_dim"))
+    dt_bias = cast(torch.Tensor, getattr(la, "dt_bias"))
+    vector_decay = has_f_proj or (
+        int(w_a.shape[0]) == hv * dk
+        and dt_bias.numel() == hv * dk
+        and (dk > 1 or decay_lower_bound is not None)
+    )
     return DeltaParts(
         qkv=qkv,
         z=proj_weight(cast(nn.Module, la.g_proj)),
         b=proj_weight(cast(nn.Module, la.b_proj)),
-        a=proj_weight(cast(nn.Module, la.a_proj)),
+        a=w_a,
         out=proj_weight(cast(nn.Module, la.o_proj)),
         norm=out_norm,
         beta=beta,
         gate_act=ga,
         B=B,
+        vector_decay=vector_decay,
+        decay_lower_bound=decay_lower_bound,
     )
 
 
@@ -354,7 +373,7 @@ def check_layer(layer: nn.Module) -> None:
         proj_names = (
             ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
             if hasattr(la, "in_proj_qkv")
-            else ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "a_proj", "o_proj")
+            else ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "a_proj", "f_proj", "o_proj")
         )
         for pname in proj_names:
             pm = getattr(la, pname, None)
@@ -535,8 +554,10 @@ def _delta_rule_inline(
         return o_h.transpose(1, 2)
     state = qf.new_zeros(B, Hv, dk, dv)
     outs: list[torch.Tensor] = []
+    vec = gf.ndim == 4
     for t in range(T):
-        state = state * gf[:, t].exp()[:, :, None, None]
+        decay_t = gf[:, t].exp()[..., None] if vec else gf[:, t].exp()[:, :, None, None]
+        state = state * decay_t
         k_t, v_t, q_t = kf[:, t], vf[:, t], qf[:, t]
         res = v_t - torch.einsum("bhkv,bhk->bhv", state, k_t)
         state = state + torch.einsum("bhk,bhv->bhkv", bf[:, t, :, None] * k_t, res)
@@ -710,16 +731,31 @@ def _delta_patch(
     scores_in = cast(torch.Tensor, self._scores_norm._scores_in) if hasattr(self, "_scores_norm") else hidden_states
     z = F.linear(scores_in if w.gate_act == "sigmoid" else hidden_states, w.z).reshape(B, T, hv, dv)
     beta = w.beta * torch.sigmoid(F.linear(scores_in, w.b).to(work))
-    g = -self.A_log.to(work).exp() * F.softplus(F.linear(scores_in, w.a).to(work) + self.dt_bias.to(work))
+    a_raw = F.linear(scores_in, w.a).to(work)
+    if w.vector_decay:
+        a_raw_4d = a_raw.view(B, T, hv, dk)
+        a_exp = self.A_log.to(work).reshape(hv, 1).exp()
+        dt_b = self.dt_bias.to(work).reshape(hv, dk)
+        if w.decay_lower_bound is None:
+            g = -a_exp * F.softplus(a_raw_4d + dt_b)
+        else:
+            g = w.decay_lower_bound * torch.sigmoid(a_exp * (a_raw_4d + dt_b))
+    else:
+        a_exp = self.A_log.to(work).exp()
+        dt_b = self.dt_bias.to(work)
+        if w.decay_lower_bound is None:
+            g = -a_exp * F.softplus(a_raw + dt_b)
+        else:
+            g = w.decay_lower_bound * torch.sigmoid(a_exp * (a_raw + dt_b))
     rep = hv // hk
-    eps = float(getattr(self, "eps", 1e-6))
-    if w.B is not None or chunk_fn is None or work == torch.float64:
+    eps = float(getattr(self, "eps", getattr(getattr(self, "config", None), "rms_norm_eps", 1e-6)))
+    if w.vector_decay or w.B is not None or chunk_fn is None or work == torch.float64:
         q = q.to(work) * torch.rsqrt(q.to(work).pow(2).sum(-1, keepdim=True) + eps)
         k = k.to(work) * torch.rsqrt(k.to(work).pow(2).sum(-1, keepdim=True) + eps)
         if w.B is not None:
             q = torch.einsum("bthd,hde->bthe", q, w.B.to(work))
         q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
-        if chunk_fn is not None and work == torch.float32:
+        if not w.vector_decay and chunk_fn is not None and work == torch.float32:
             o, _ = chunk_fn(q, k, v.to(work), g=g, beta=beta, use_qk_l2norm_in_kernel=False)
         else:
             o = _delta_rule_inline(q, k, v, g, beta, dk**-0.5)
