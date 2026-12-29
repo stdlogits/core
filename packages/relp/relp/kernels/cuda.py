@@ -302,10 +302,9 @@ if HAS_TRITON:  # pragma: no cover
             ok = (r >= 0) & (r < N)
             g = tl.load(gc + i_h * TP + t)
             g_end = tl.load(gc + i_h * TP + c * C + C - 1)
-            g_prev = tl.load(gc + i_h * TP + c * C - 1, mask=c > 0, other=0.0)
-            qd = tl.exp(g - g_prev)
+            qd = tl.exp(g)
             kd = tl.exp(g_end - g)
-            cd = tl.exp(g_end - g_prev)
+            cd = tl.exp(g_end)
             dec = tl.exp(tl.where(lower, g[:, None] - g[None, :], float("-inf")))
             dgv = tl.load(dg + i_b * sgb + r * sgn + i_h, mask=ok, other=0.0)
             dbv = tl.load(db + i_b * sbb + r * sbn + i_h, mask=ok, other=0.0)
@@ -432,10 +431,9 @@ if HAS_TRITON:  # pragma: no cover
             ok = (r >= 0) & (r < N)
             g = tl.load(gc + i_h * TP + t)
             g_end = tl.load(gc + i_h * TP + c * C + C - 1)
-            g_prev = tl.load(gc + i_h * TP + c * C - 1, mask=c > 0, other=0.0)
-            qd = tl.exp(g - g_prev)
+            qd = tl.exp(g)
             kd = tl.exp(g_end - g)
-            cd = tl.exp(g_end - g_prev)
+            cd = tl.exp(g_end)
             goc = tl.load(go + i_b * sgb + r[:, None] * sgn + i_h * sgh + ov[None, :], mask=ok[:, None], other=0.0)
             sq = (i_h * NT + c) * C * C + oc[:, None] * C + oc[None, :]
             rhs = tl.dot(tl.trans(tl.load(qkd + sq)), goc, input_precision="ieee")
@@ -530,8 +528,7 @@ if HAS_TRITON:  # pragma: no cover
         r = t - S
         ok = (r >= 0) & (r < N)
         g = tl.load(gc + i_h * TP + t)
-        g_prev = tl.load(gc + i_h * TP + c * C - 1, mask=c > 0, other=0.0)
-        qd = tl.exp(g - g_prev)
+        qd = tl.exp(g)
         dec = tl.exp(tl.where(oc[:, None] >= oc[None, :], g[:, None] - g[None, :], float("-inf")))
         qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :])
         kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :])
@@ -1094,9 +1091,11 @@ if HAS_TRITON:  # pragma: no cover
                 xf = xv.to(tl.float32)
                 s += tl.sum(xf, 0)
                 sq += tl.sum(xf * xf, 0)
+                valid_h = mask & (xf == xf)
                 bits = xv.to(tl.uint16, bitcast=True).to(tl.int32)
-                b = tl.load(bins_ptr + bits, mask=mask, other=0).to(tl.int64)
-                tl.atomic_add(cnt_ptr + b * N + col[None, :], 1, mask=mask)
+                b = tl.load(bins_ptr + bits, mask=valid_h, other=0).to(tl.int64)
+                valid_h = valid_h & (b >= 0)
+                tl.atomic_add(cnt_ptr + b * N + col[None, :], 1, mask=valid_h)
             tl.atomic_add(sum_ptr + col, s, mask=cm)
             tl.atomic_add(sumsq_ptr + col, sq, mask=cm)
         else:
@@ -1106,10 +1105,12 @@ if HAS_TRITON:  # pragma: no cover
                 xf = xv.to(tl.float32)
                 s += xf
                 sq += xf * xf
+                valid_h = cm & (xf == xf)
                 bits = xv.to(tl.uint16, bitcast=True).to(tl.int32)
-                b = tl.load(bins_ptr + bits, mask=cm, other=0).to(tl.int64)
+                b = tl.load(bins_ptr + bits, mask=valid_h, other=0).to(tl.int64)
+                valid_h = valid_h & (b >= 0)
                 c_off = b * N + col
-                tl.store(cnt_ptr + c_off, tl.load(cnt_ptr + c_off, mask=cm, other=0) + 1, mask=cm)
+                tl.store(cnt_ptr + c_off, tl.load(cnt_ptr + c_off, mask=valid_h, other=0) + 1, mask=valid_h)
             tl.store(sum_ptr + col, tl.load(sum_ptr + col, mask=cm) + s, mask=cm)
             tl.store(sumsq_ptr + col, tl.load(sumsq_ptr + col, mask=cm) + sq, mask=cm)
 
@@ -1637,6 +1638,7 @@ if HAS_TRITON:  # pragma: no cover
 
 # ------------------------------------------------------------------ Python launch wrappers
 
+@torch.library.custom_op("relp::cuda_unit_tril_inv", mutates_args=())
 def unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
     """Invert batched unit lower-triangular matrices ``L`` ``[..., T, T]`` on CUDA."""
     _require_triton()
@@ -1677,6 +1679,11 @@ def unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
     finally:
         torch.set_float32_matmul_precision(was)
     return out.view(shape)
+
+
+@unit_tril_inv.register_fake
+def _unit_tril_inv_fake(L: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(L)
 
 
 def causal_conv1d_ntc(
@@ -1779,6 +1786,7 @@ def _apply_conv_triton_fake(
     return x.new_empty(x.shape)
 
 
+@torch.library.custom_op("relp::cuda_delta_lw", mutates_args=())
 def delta_lw(
     qk_k: torch.Tensor,
     kk_k: torch.Tensor,
@@ -1812,6 +1820,22 @@ def delta_lw(
             num_warps=4,
         )
     return L, W
+
+
+@delta_lw.register_fake
+def _delta_lw_fake(
+    qk_k: torch.Tensor,
+    kk_k: torch.Tensor,
+    gc: torch.Tensor,
+    beta: torch.Tensor,
+    w_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, _, T, _ = qk_k.shape
+    hv = gc.shape[1]
+    return (
+        qk_k.new_empty((B, hv, T, T), dtype=torch.float32),
+        qk_k.new_empty((B, hv, T, T), dtype=qk_k.dtype if w_dtype is None else w_dtype),
+    )
 
 
 def _rows(x: torch.Tensor) -> torch.Tensor:
@@ -2357,6 +2381,11 @@ def moe_combine(inv: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> torch.Te
     _, b, D = y.shape
     y, inv, w = y.contiguous(), inv.contiguous(), w.contiguous()
     out = torch.empty(b, N, D, device=y.device, dtype=torch.float32)
+    if N == 0 or b == 0 or D == 0:
+        return out
+    if K == 0:
+        out.zero_()
+        return out
     BD = min(1024, triton.next_power_of_2(D))
     with torch.cuda.device(y.device) if y.is_cuda else contextlib.nullcontext():
         _combine[(N, b)](
@@ -2371,8 +2400,9 @@ def _moe_combine_fake(inv: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> to
 
 
 def _moe_tile_table(offs: torch.Tensor, M: int, b: int, BM: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    key = (offs._version, M, b, BM, offs.device)
-    if not torch.compiler.is_compiling():
+    can_cache = (not torch.compiler.is_compiling()) and (not offs.is_inference())
+    key = (offs._version, M, b, BM, offs.device) if can_cache else None
+    if can_cache:
         cached = getattr(offs, "_moe_tile_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -2388,9 +2418,52 @@ def _moe_tile_table(offs: torch.Tensor, M: int, b: int, BM: int) -> tuple[torch.
     tile_r0 = (rstart[ec] + (t - cum[ec] + nt[ec]) * BM).to(torch.int32)
     tile_e = torch.where(te < E, ec, -1).to(torch.int32)
     res = (tile_e, tile_r0, rend.to(torch.int32), T)
-    if not torch.compiler.is_compiling():
+    if can_cache:
         setattr(offs, "_moe_tile_cache", (key, res))
     return res
+
+
+def _moe_cfg(
+    jvp: bool,
+    I: int,
+    D: int,
+    elem_bytes: int,
+    device: torch.device,
+) -> tuple[int, int, int, int, int]:
+    """Select ``(BM, BN, BK, num_warps, num_stages)`` for ``_moe_up`` within GPU shared-memory limits."""
+    BM, BN, BK, nw, ns = MOE_CFG["jvp" if jvp else "vjp"]
+    BN = min(BN, 1 << max(0, I - 1).bit_length())
+    BK = min(BK, 1 << max(0, D - 1).bit_length())
+    if device.type != "cuda":
+        return BM, BN, BK, nw, ns
+    props = torch.cuda.get_device_properties(device)
+    max_smem = int(getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block))
+    limit = max(16384, max_smem - 8192)
+    w_tiles = 2 if jvp else 1
+
+    def _est_smem(bm: int, bn: int, bk: int, stages: int) -> int:
+        return (bm * bk + w_tiles * bk * bn) * elem_bytes * stages
+
+    while _est_smem(BM, BN, BK, ns) > limit:
+        if ns > 2:
+            ns -= 1
+        elif BN > 128:
+            BN //= 2
+        elif BK > 32:
+            BK //= 2
+        elif BM > 32:
+            BM //= 2
+        elif BN > 32:
+            BN //= 2
+        elif ns > 1:
+            ns = 1
+        elif BK > 16:
+            BK //= 2
+        elif BM > 16:
+            BM //= 2
+        else:
+            break
+    return BM, BN, BK, nw, ns
 
 
 @torch.library.custom_op("relp::moe_up", mutates_args=())
@@ -2410,9 +2483,7 @@ def moe_up(
     M, I = cg.shape
     if I % 16 != 0 or D % 16 != 0:
         raise ValueError(f"moe_up requires I and D divisible by 16, got I={I}, D={D}")
-    BM, BN, BK, nw, ns = MOE_CFG["jvp" if jvp else "vjp"]
-    BN = min(BN, triton.next_power_of_2(I))
-    BK = min(BK, triton.next_power_of_2(D))
+    BM, BN, BK, nw, ns = _moe_cfg(jvp, I, D, int(x.element_size()), x.device)
     tile_e, tile_r0, rend_i32, T = _moe_tile_table(offs, M, b, BM)
     h = torch.empty(M * b, I if jvp else 2 * I, device=x.device, dtype=x.dtype)
     with torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext():
@@ -2471,13 +2542,15 @@ def build_rows_bf16(
     cg_c = cg.contiguous()
     cu_c = cg_c if cu is None else cu.contiguous()
     n, (F, D) = cg_c.shape[0], wg_c.shape
+    out = torch.empty(F, n * D, device=wg_c.device, dtype=torch.bfloat16)
+    if F == 0 or n == 0 or D == 0:
+        return out
     if n2_a is None:
         n2_c = cg_c
     elif n2_a.shape[-1] == 1:
         n2_c = n2_a.expand(n, D).contiguous()
     else:
         n2_c = n2_a.contiguous()
-    out = torch.empty(F, n * D, device=wg_c.device, dtype=torch.bfloat16)
     BD, BF = 64, 64
     with torch.cuda.device(wg_c.device) if wg_c.is_cuda else contextlib.nullcontext():
         _build_rows_bf16[(triton.cdiv(D, BD), triton.cdiv(F, BF))](
@@ -2519,8 +2592,11 @@ def sr_fp8(
     _require_triton()
     seed.add_(1)
     xc = x.contiguous()
-    s = (xc.abs().amax().float().clamp_min(1e-12) / 448.0) if scale is None else scale
     y = torch.empty(xc.shape, device=xc.device, dtype=torch.float8_e4m3fn)
+    if xc.numel() == 0:
+        s = torch.tensor(1e-12 / 448.0, device=xc.device, dtype=torch.float32) if scale is None else scale
+        return y, s
+    s = (xc.abs().amax().float().clamp_min(1e-12) / 448.0) if scale is None else scale
     with torch.cuda.device(xc.device) if xc.is_cuda else contextlib.nullcontext():
         _sr_fp8_1d[(triton.cdiv(xc.numel(), 4096),)](xc, y, 1.0 / s, xc.numel(), seed, BLOCK=4096, num_warps=8)
     return y, s
@@ -2607,8 +2683,13 @@ def contract_fp8_sr(
         n2_c = n2_a.expand(n, D).contiguous()
     else:
         n2_c = n2_a.contiguous()
-    if D % 16 != 0 or F % 16 != 0:
-        raise ValueError(f"contract_fp8_sr requires D and F divisible by 16, got D={D}, F={F}")
+    if D % 16 != 0 or F % 16 != 0 or wd_c.shape[0] % 16 != 0:
+        raise ValueError(
+            f"contract_fp8_sr requires d_out, D, and F divisible by 16, got d_out={wd_c.shape[0]}, D={D}, F={F}"
+        )
+    if n == 0 or F == 0 or D == 0:
+        out = wd_c.new_zeros((n, wd_c.shape[0], D))
+        return out if post2_a is None else out * post2_a[:, :, None]
     wg_m = wg_c.abs().amax(1).float() if w_max is None else w_max[0]
     bound = cg_c.abs().float() * wg_m
     if wu_c is not None and cu_c is not None:
@@ -2918,6 +2999,7 @@ def looks_softmax_quad(
     return a_bar, g_s
 
 
+@torch.library.custom_op("relp::cuda_attn_softmax_jvp", mutates_args=())
 def attn_softmax_jvp(
     ds1: torch.Tensor,
     ds2: torch.Tensor,
@@ -2978,6 +3060,19 @@ def attn_softmax_jvp(
     return out
 
 
+@attn_softmax_jvp.register_fake
+def _attn_softmax_jvp_fake(
+    ds1: torch.Tensor,
+    ds2: torch.Tensor,
+    p: torch.Tensor,
+    sf: torch.Tensor | None,
+    sf_scalar: float,
+    s0: int,
+) -> torch.Tensor:
+    return torch.empty_like(ds1)
+
+
+@torch.library.custom_op("relp::cuda_attn_softmax_vjp", mutates_args=())
 def attn_softmax_vjp(
     gp_in: torch.Tensor,
     p: torch.Tensor,
@@ -3026,6 +3121,16 @@ def attn_softmax_vjp(
                 num_warps=8,
             )
     return out
+
+
+@attn_softmax_vjp.register_fake
+def _attn_softmax_vjp_fake(
+    gp_in: torch.Tensor,
+    p: torch.Tensor,
+    sf: torch.Tensor | None,
+    sf_scalar: float,
+) -> torch.Tensor:
+    return torch.empty_like(gp_in)
 
 
 __all__ = [

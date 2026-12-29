@@ -12,6 +12,7 @@ from relp.layers.norms import (
     MLPChunk,
     MoE,
     Norm,
+    _lin,
     _linear_w,
     _nj,
     _nt,
@@ -52,18 +53,38 @@ def _gmm_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
     )
 
 
+def _expert_offs(flat_idx: torch.Tensor, E: int) -> torch.Tensor:
+    """Sync-free, Dynamo-safe cumulative expert offsets ``[E]`` (int32) via ``scatter_add_``."""
+    counts = torch.zeros(E, device=flat_idx.device, dtype=torch.int32)
+    counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.int32))
+    return counts.cumsum(0, dtype=torch.int32)
+
+
 def _gmm(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """Grouped matrix multiply ``x`` ``[S, in]`` against expert weights ``w`` ``[E, out, in]``.
 
     Uses ``F.grouped_mm`` when dtype, device, SM version, and 16-byte stride alignment are
     satisfied, falling back cleanly to an exact per-expert loop otherwise.
+    On CPU with BF16/FP16 weights, promotes to FP32 to avoid PyTorch's scalar CPU fallback.
     """
+    if x.device.type == "cpu" and w.dtype in (torch.bfloat16, torch.float16):
+        xf, wf = x.float(), w.float()
+        if _gmm_supported(xf, wf):
+            return F.grouped_mm(xf, wf.transpose(1, 2), offs=offs).to(x.dtype)
+        out = xf.new_empty((xf.shape[0], wf.shape[1]))
+        ends: list[int] = offs.detach().cpu().tolist()
+        s = 0
+        for e, e_end in enumerate(ends):
+            if e_end > s:
+                out[s:e_end] = F.linear(xf[s:e_end], wf[e])
+            s = e_end
+        return out.to(x.dtype)
     if _gmm_supported(x, w):
         return F.grouped_mm(x, w.transpose(1, 2), offs=offs)
     out = x.new_empty((x.shape[0], w.shape[1]))
-    ends: list[int] = offs.detach().cpu().tolist()
+    ends_n: list[int] = offs.detach().cpu().tolist()
     s = 0
-    for e, e_end in enumerate(ends):
+    for e, e_end in enumerate(ends_n):
         if e_end > s:
             out[s:e_end] = F.linear(x[s:e_end], w[e])
         s = e_end
@@ -147,11 +168,11 @@ def _moe_primal(
     flat_idx = idx.flatten()
     order = torch.argsort(flat_idx, stable=True)
     pos_all = order // k
-    offs_all = torch.bincount(flat_idx, minlength=E).cumsum(0).to(torch.int32)
-    gu = _gmm(x_dt[pos_all], spec.gate_up_proj, offs_all)
+    offs_all = _expert_offs(flat_idx, E)
+    gu = _gmm(x_dt.index_select(0, pos_all), spec.gate_up_proj, offs_all)
     gate, up = gu[:, :I], gu[:, I:]
     eo = _gmm((apply_act(spec.act_name, gate) * up).to(dt), spec.down_proj, offs_all)
-    w_all = w_slot.flatten()[order]
+    w_all = w_slot.flatten().index_select(0, order)
     out_flat = torch.zeros(BT, d, device=x.device, dtype=work)
     out_flat.index_add_(0, pos_all, eo.to(work) * w_all[:, None])
 
@@ -178,13 +199,25 @@ def _moe_primal(
         dsg = (sg1 * (1.0 - sg1)).contiguous()
         so1 = so[:, S:].reshape(B * N, d).contiguous()
 
-    # Keep only valid rows (t >= S within each batch document b in 0..B-1).
-    t_of_pos = pos_all % T
-    b_of_pos = pos_all // T
-    keep = t_of_pos >= S
-    new_pos = b_of_pos[keep] * N + (t_of_pos[keep] - S)
+    # Keep only valid rows (t >= S within each batch document b in 0..B-1) without boolean-mask syncs.
+    if S == 0:
+        new_pos = pos_all
+        g_v, u_v = gate.to(work), up.to(work)
+        valid_pair_id = order
+        offs_valid = offs_all
+    else:
+        t_of_pos = pos_all % T
+        b_of_pos = pos_all // T
+        keep = t_of_pos >= S
+        keep_idx = torch.argsort((~keep).to(torch.int8), stable=True)[: B * N * k]
+        new_pos = b_of_pos.index_select(0, keep_idx) * N + (t_of_pos.index_select(0, keep_idx) - S)
+        g_v = gate.index_select(0, keep_idx).to(work)
+        u_v = up.index_select(0, keep_idx).to(work)
+        order_keep = order.index_select(0, keep_idx)
+        slot_of_keep = order_keep % k
+        valid_pair_id = new_pos * k + slot_of_keep
+        offs_valid = _expert_offs(flat_idx.index_select(0, order_keep), E)
 
-    g_v, u_v = gate[keep].to(work), up[keep].to(work)
     if exact:
         cg_v = act_derivative(spec.act_name, g_v) * u_v
         cu_v = apply_act(spec.act_name, g_v)
@@ -193,14 +226,12 @@ def _moe_primal(
         cu_v = HALF_RULE_BETA * apply_act(spec.act_name, g_v)
 
     eo_slot = torch.empty(BT * k, d, device=x.device, dtype=work)
-    eo_slot[order] = eo.to(work)
+    eo_slot.index_copy_(0, order, eo.to(work))
     eo_valid = eo_slot.view(B, T, k, d)[:, S:].reshape(B * N, k, d).contiguous()
 
     # Build inverse mapping from (valid_row, slot) -> sorted valid pair index.
-    slot_of_keep = order[keep] % k
-    valid_pair_id = new_pos * k + slot_of_keep
     inv = torch.empty(B * N * k, dtype=torch.long, device=x.device)
-    inv[valid_pair_id] = torch.arange(len(valid_pair_id), device=x.device)
+    inv.index_copy_(0, valid_pair_id, torch.arange(B * N * k, device=x.device))
 
     w_slot_v = w_slot.view(B, T, k)[:, S:].reshape(B * N, k).contiguous()
     idx_v = idx.view(B, T, k)[:, S:].reshape(B * N, k).contiguous()
@@ -212,7 +243,7 @@ def _moe_primal(
         w_r=spec.router_w,
         pos=new_pos.contiguous(),
         inv=inv.view(B * N, k).contiguous(),
-        offs=torch.bincount(flat_idx[order[keep]], minlength=E).cumsum(0).to(torch.int32),
+        offs=offs_valid,
         slot_w=w_slot_v,
         idx=idx_v,
         cg=cg_v.to(dt).contiguous(),
@@ -291,7 +322,7 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
         if f_step >= d_ff:
             rows = build_fn(g.wg, g.wu, g.cg, g.cu, n2_a)
             return (g.wd @ rows).unflatten(1, (n, d)).transpose(0, 1)
-        acc: torch.Tensor | None = None
+        acc = g.wd.new_zeros((int(g.wd.shape[0]), n * d), dtype=work)
         for f0 in range(0, d_ff, f_step):
             f1 = min(f0 + f_step, d_ff)
             rows = build_fn(
@@ -301,13 +332,39 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
                 None if g.cu is None else g.cu[:, f0:f1],
                 n2_a,
             )
-            prod = (g.wd[:, f0:f1] @ rows).to(work)
-            acc = prod if acc is None else acc.add_(prod)
-        assert acc is not None
+            acc.add_(g.wd[:, f0:f1] @ rows)
         return acc.to(dt).unflatten(1, (n, d)).transpose(0, 1)
 
-    f_step = max(1, min(d_ff, (64 * 1024 * 1024) // row_bytes))
-    acc_fb: torch.Tensor | None = None
+    cpu_low = g.wd.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)
+    row_bytes_fb = max(1, n * d * (4 if cpu_low else elem))
+    f_step = max(1, min(d_ff, (64 * 1024 * 1024) // row_bytes_fb))
+    if cpu_low:
+        n2_w = None if n2_a is None else n2_a.to(work)
+        if f_step >= d_ff:
+            rows_f = g.cg.to(work).T[..., None] * g.wg.to(work)[:, None]
+            if g.wu is not None and g.cu is not None:
+                rows_f.addcmul_(g.cu.to(work).T[..., None], g.wu.to(work)[:, None])
+            if n2_w is not None:
+                rows_f.mul_(n2_w[None])
+            return (g.wd.to(work) @ rows_f.flatten(1)).to(dt).unflatten(1, (n, d)).transpose(0, 1)
+        acc_fb = g.wd.new_zeros((int(g.wd.shape[0]), n * d), dtype=work)
+        for f0 in range(0, d_ff, f_step):
+            f1 = min(f0 + f_step, d_ff)
+            rows_f = g.cg[:, f0:f1].to(work).T[..., None] * g.wg[f0:f1].to(work)[:, None]
+            if g.wu is not None and g.cu is not None:
+                rows_f.addcmul_(g.cu[:, f0:f1].to(work).T[..., None], g.wu[f0:f1].to(work)[:, None])
+            if n2_w is not None:
+                rows_f.mul_(n2_w[None])
+            acc_fb.add_(g.wd[:, f0:f1].to(work) @ rows_f.flatten(1))
+        return acc_fb.to(dt).unflatten(1, (n, d)).transpose(0, 1)
+    if f_step >= d_ff:
+        rows_f = g.cg.T[..., None] * g.wg[:, None]
+        if g.wu is not None and g.cu is not None:
+            rows_f.addcmul_(g.cu.T[..., None], g.wu[:, None])
+        if n2_a is not None:
+            rows_f.mul_(n2_a[None])
+        return (g.wd @ rows_f.flatten(1)).unflatten(1, (n, d)).transpose(0, 1)
+    acc_fb = g.wd.new_zeros((int(g.wd.shape[0]), n * d), dtype=work)
     for f0 in range(0, d_ff, f_step):
         f1 = min(f0 + f_step, d_ff)
         rows_f = g.cg[:, f0:f1].T[..., None] * g.wg[f0:f1, None]
@@ -315,10 +372,8 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
             rows_f.addcmul_(g.cu[:, f0:f1].T[..., None], g.wu[f0:f1, None])
         if n2_a is not None:
             rows_f.mul_(n2_a[None])
-        prod = g.wd[:, f0:f1] @ rows_f.flatten(1)
-        acc_fb = prod if acc_fb is None else acc_fb.add_(prod)
-    assert acc_fb is not None
-    return acc_fb.unflatten(1, (n, d)).transpose(0, 1)
+        acc_fb.add_(g.wd[:, f0:f1] @ rows_f.flatten(1))
+    return acc_fb.to(dt).unflatten(1, (n, d)).transpose(0, 1)
 
 
 def contract_chunk_fp8(
@@ -346,11 +401,14 @@ def mlp_bmm_jvp(c: MLPChunk, M: torch.Tensor, Xc: torch.Tensor) -> torch.Tensor:
     """Apply pre-contracted ``M`` ``[n, d, d]`` in JVP mode."""
     dt = M.dtype
     work = promote_work_dtype(dt)
+    cpu_low = M.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)
     rescale = dt == torch.float16
     fold_in = (not c.fp8) and _pure_scale(c.n2, rescale)
     xm = Xc if fold_in else _nj(c.n2, Xc.to(work))
     xt = xm.transpose(0, 1)
-    if rescale:
+    if cpu_low:
+        z = torch.bmm(xt if xt.dtype == work else xt.to(work), M.to(work).mT)
+    elif rescale:
         xt = xt.to(work)
         sc = xt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         z = torch.bmm((xt / sc).to(dt), M.mT).to(work) * sc
@@ -363,11 +421,14 @@ def mlp_bmm_vjp(c: MLPChunk, M: torch.Tensor, Gc: torch.Tensor) -> torch.Tensor:
     """Apply pre-contracted ``M`` ``[n, d, d]`` in VJP mode."""
     dt = M.dtype
     work = promote_work_dtype(dt)
+    cpu_low = M.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)
     rescale = dt == torch.float16
     fold_in = (not c.fp8) and _pure_scale(c.n2, rescale)
     gz = Gc if c.post2 is None else _nt(c.post2, Gc.to(work))
     gt = gz.transpose(0, 1)
-    if rescale:
+    if cpu_low:
+        gm = torch.bmm(gt if gt.dtype == work else gt.to(work), M.to(work))
+    elif rescale:
         gt = gt.to(work)
         sc = gt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         gm = torch.bmm((gt / sc).to(dt), M).to(work) * sc
@@ -378,7 +439,14 @@ def mlp_bmm_vjp(c: MLPChunk, M: torch.Tensor, Gc: torch.Tensor) -> torch.Tensor:
 
 
 def _mlp_jvp(m: DenseMLP, xn: torch.Tensor) -> torch.Tensor:
-    work = promote_work_dtype(m.wd.dtype)
+    dt = m.wd.dtype
+    work = promote_work_dtype(dt)
+    if xn.device.type == "cpu" and dt in (torch.bfloat16, torch.float16):
+        xf = xn.to(work)
+        h = m.cg.to(work) * F.linear(xf, m.wg.to(work))
+        if m.wu is not None and m.cu is not None:
+            h = h + m.cu.to(work) * F.linear(xf, m.wu.to(work))
+        return F.linear(h, m.wd.to(work))
     h = m.cg * F.linear(xn, m.wg)
     if m.wu is not None and m.cu is not None:
         h = h + m.cu * F.linear(xn, m.wu)
@@ -386,8 +454,15 @@ def _mlp_jvp(m: DenseMLP, xn: torch.Tensor) -> torch.Tensor:
 
 
 def _mlp_vjp(m: DenseMLP, G: torch.Tensor) -> torch.Tensor:
-    work = promote_work_dtype(m.wd.dtype)
-    gp = G.to(m.wd.dtype) @ m.wd
+    dt = m.wd.dtype
+    work = promote_work_dtype(dt)
+    if G.device.type == "cpu" and dt in (torch.bfloat16, torch.float16):
+        gp = G.to(work) @ m.wd.to(work)
+        gx = (m.cg.to(work) * gp) @ m.wg.to(work)
+        if m.wu is not None and m.cu is not None:
+            gx = gx + (m.cu.to(work) * gp) @ m.wu.to(work)
+        return gx
+    gp = G.to(dt) @ m.wd
     gx = (m.cg * gp) @ m.wg
     if m.wu is not None and m.cu is not None:
         gx = gx + (m.cu * gp) @ m.wu
@@ -398,12 +473,15 @@ def mlp_chunk_jvp(c: MLPChunk, Xc: torch.Tensor) -> torch.Tensor:
     """Tiled contracted dense MLP JVP over ``Xc`` ``[k, n, d]``."""
     dt = c.mlp.wd.dtype
     work = promote_work_dtype(dt)
+    cpu_low = c.mlp.wd.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)
     rescale = dt == torch.float16
     fold_in = _pure_scale(c.n2, rescale)
     M = _contract_rows(c.mlp, c.n2.a.to(dt) if (fold_in and c.n2 is not None) else None)
     xm = Xc if fold_in else _nj(c.n2, Xc.to(work))
     xt = xm.transpose(0, 1)
-    if rescale:
+    if cpu_low:
+        z = torch.bmm(xt if xt.dtype == work else xt.to(work), M.to(work).mT)
+    elif rescale:
         xt = xt.to(work)
         sc = xt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         z = torch.bmm((xt / sc).to(dt), M.mT).to(work) * sc
@@ -416,12 +494,15 @@ def mlp_chunk_vjp(c: MLPChunk, Gc: torch.Tensor) -> torch.Tensor:
     """Tiled contracted dense MLP VJP over ``Gc`` ``[k, n, d]``."""
     dt = c.mlp.wd.dtype
     work = promote_work_dtype(dt)
+    cpu_low = c.mlp.wd.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)
     rescale = dt == torch.float16
     fold_in = _pure_scale(c.n2, rescale)
     M = _contract_rows(c.mlp, c.n2.a.to(dt) if (fold_in and c.n2 is not None) else None)
     gz = Gc if c.post2 is None else _nt(c.post2, Gc.to(work))
     gt = gz.transpose(0, 1)
-    if rescale:
+    if cpu_low:
+        gm = torch.bmm(gt if gt.dtype == work else gt.to(work), M.to(work))
+    elif rescale:
         gt = gt.to(work)
         sc = gt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         gm = torch.bmm((gt / sc).to(dt), M).to(work) * sc
@@ -435,7 +516,20 @@ def _combine(m: MoE, y: torch.Tensor) -> torch.Tensor:
     work = promote_work_dtype(y.dtype if m.w_gu is None else m.w_gu.dtype)
     if work == torch.float32 and cuda_kernels.available() and y.is_cuda:
         return cuda_kernels.moe_combine(m.inv, m.slot_w, y)
-    return (y[m.inv].to(work) * m.slot_w[..., None, None]).sum(dim=1).transpose(0, 1)
+    if (
+        work == torch.float32
+        and y.is_mps
+        and mps_kernels.available()
+        and y.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return mps_kernels.moe_combine(m.inv, m.slot_w, y)
+    n_tok, k_slots = int(m.inv.shape[0]), int(m.inv.shape[1])
+    b_dir, d_out = int(y.shape[1]), int(y.shape[2])
+    out = y.new_zeros((n_tok, b_dir, d_out), dtype=work)
+    sw = m.slot_w.to(work)
+    for s in range(k_slots):
+        out.addcmul_(y[m.inv[:, s]].to(work), sw[:, s, None, None])
+    return out.transpose(0, 1)
 
 
 def _experts_fwd(m: MoE, x: torch.Tensor) -> torch.Tensor:
@@ -446,7 +540,8 @@ def _experts_fwd(m: MoE, x: torch.Tensor) -> torch.Tensor:
     if work == torch.float32 and cuda_kernels.available() and x.is_cuda and I % 16 == 0 and d % 16 == 0:
         h = cuda_kernels.moe_up(m.pos, m.offs, m.cg, m.cu, x, m.w_gu, jvp=True)
     else:
-        gu = _gmm(x.transpose(0, 1)[m.pos].reshape(-1, d), m.w_gu, offs).view(-1, b, 2 * I)
+        xt = x.transpose(0, 1).contiguous().index_select(0, m.pos).reshape(-1, d)
+        gu = _gmm(xt, m.w_gu, offs).view(-1, b, 2 * I)
         h = (m.cg[:, None] * gu[..., :I] + m.cu[:, None] * gu[..., I:]).reshape(-1, I)
     return _combine(m, _gmm(h, m.w_dn, offs).view(-1, b, d))
 
@@ -459,7 +554,8 @@ def _experts_bwd(m: MoE, g: torch.Tensor) -> torch.Tensor:
     if work == torch.float32 and cuda_kernels.available() and g.is_cuda and I % 16 == 0 and d % 16 == 0:
         h = cuda_kernels.moe_up(m.pos, m.offs, m.cg, m.cu, g, m.w_dn, jvp=False)
     else:
-        gp = _gmm(g.transpose(0, 1)[m.pos].reshape(-1, d), m.w_dn.transpose(1, 2), offs).view(-1, b, I)
+        gt = g.transpose(0, 1).contiguous().index_select(0, m.pos).reshape(-1, d)
+        gp = _gmm(gt, m.w_dn.transpose(1, 2), offs).view(-1, b, I)
         h = torch.cat((m.cg[:, None] * gp, m.cu[:, None] * gp), dim=-1).reshape(-1, 2 * I)
     return _combine(m, _gmm(h, m.w_gu.transpose(1, 2), offs).view(-1, b, d))
 
@@ -470,7 +566,7 @@ def _moe_jvp(m: MoE, xn: torch.Tensor, c: torch.Tensor | None = None) -> torch.T
         xn, c = xn[..., :-1], xn[..., -1:].to(work)
     b, _, _ = xn.shape
     out = _experts_fwd(m, xn)
-    dl = F.linear(xn, m.w_r).to(work)
+    dl = _lin(xn, m.w_r).to(work)
     if c is not None and m.ru is not None:
         dl = dl - c * m.ru
     ds = dl.gather(-1, m.idx.expand(b, -1, -1))
@@ -479,12 +575,19 @@ def _moe_jvp(m: MoE, xn: torch.Tensor, c: torch.Tensor | None = None) -> torch.T
     out = out + torch.einsum("bnk,nkd->bnd", dw, m.eo)
     if m.sh is not None and m.sg is not None:
         wg, wu, wd, scg, scu = m.sh
-        h_sh = scg * F.linear(xn, wg)
-        if wu is not None and scu is not None:
-            h_sh = h_sh + scu * F.linear(xn, wu)
-        out = out + m.sg * F.linear(h_sh, wd).to(work)
+        if xn.device.type == "cpu" and wd.dtype in (torch.bfloat16, torch.float16):
+            xf = xn.to(work)
+            h_sh = scg.to(work) * F.linear(xf, wg.to(work))
+            if wu is not None and scu is not None:
+                h_sh = h_sh + scu.to(work) * F.linear(xf, wu.to(work))
+            out = out + m.sg * F.linear(h_sh, wd.to(work))
+        else:
+            h_sh = scg * F.linear(xn, wg)
+            if wu is not None and scu is not None:
+                h_sh = h_sh + scu * F.linear(xn, wu)
+            out = out + m.sg * F.linear(h_sh, wd).to(work)
         if m.ws is not None and m.dsg is not None and m.so is not None:
-            ds_g = F.linear(xn, m.ws).to(work)
+            ds_g = _lin(xn, m.ws).to(work)
             if c is not None and m.su is not None:
                 ds_g = ds_g - c * m.su
             out = out + m.dsg * ds_g * m.so
@@ -507,18 +610,26 @@ def _moe_vjp(
     )
     if m.p_all is not None:
         gl = gl - m.p_all * gw.sum(dim=-1, keepdim=True)
-    gx = (gl.to(dt) @ m.w_r).to(work)
+    cpu_low = G.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)
+    gx = (gl @ m.w_r.to(work)) if cpu_low else (gl.to(dt) @ m.w_r).to(work)
     e: torch.Tensor | None = None if (m.rx is None or m.ru is None) else -(gl * m.ru).sum(dim=-1, keepdim=True)
     if m.sh is not None and m.sg is not None:
         wg, wu, wd, scg, scu = m.sh
-        gp = (m.sg * G).to(dt) @ wd
-        gx_sh = (scg * gp) @ wg
-        if wu is not None and scu is not None:
-            gx_sh = gx_sh + (scu * gp) @ wu
-        gx = gx + gx_sh.to(work)
+        if cpu_low:
+            gp = (m.sg * G) @ wd.to(work)
+            gx_sh = (scg.to(work) * gp) @ wg.to(work)
+            if wu is not None and scu is not None:
+                gx_sh = gx_sh + (scu.to(work) * gp) @ wu.to(work)
+            gx = gx + gx_sh
+        else:
+            gp = (m.sg * G).to(dt) @ wd
+            gx_sh = (scg * gp) @ wg
+            if wu is not None and scu is not None:
+                gx_sh = gx_sh + (scu * gp) @ wu
+            gx = gx + gx_sh.to(work)
         if m.ws is not None and m.dsg is not None and m.so is not None:
             gs = m.dsg * (G * m.so).sum(dim=-1, keepdim=True)
-            gx = gx + (gs.to(dt) @ m.ws).to(work)
+            gx = gx + ((gs @ m.ws.to(work)) if cpu_low else (gs.to(dt) @ m.ws).to(work))
             if e is not None and m.su is not None:
                 e = e - gs * m.su
     gx = gx + _experts_bwd(m, G.to(dt))

@@ -250,18 +250,31 @@ def delta_parts(la: nn.Module) -> DeltaParts:
     ga = str(getattr(la, "gate_act", "sigmoid" if hasattr(la, "output_norm") else "silu"))
     raw_lb = getattr(la, "decay_lower_bound", None)
     decay_lower_bound = None if raw_lb is None else float(raw_lb)
+    if decay_lower_bound is not None and not (float("-inf") < decay_lower_bound < 0.0):
+        raise ValueError(
+            f"{type(la).__name__}: decay_lower_bound must be a finite negative float, got {decay_lower_bound}"
+        )
+    hv = int(_first_attr(la, "num_v_heads", "n_v_heads", "n_heads"))
+    dk = int(_first_attr(la, "head_k_dim", "head_dim"))
+    dt_bias = cast(torch.Tensor, getattr(la, "dt_bias"))
     if hasattr(la, "in_proj_qkv"):
+        w_a = proj_weight(cast(nn.Module, la.in_proj_a))
+        vector_decay = (
+            int(w_a.shape[0]) == hv * dk
+            and dt_bias.numel() == hv * dk
+            and (dk > 1 or decay_lower_bound is not None)
+        )
         return DeltaParts(
             qkv=proj_weight(cast(nn.Module, la.in_proj_qkv)),
             z=proj_weight(cast(nn.Module, la.in_proj_z)),
             b=proj_weight(cast(nn.Module, la.in_proj_b)),
-            a=proj_weight(cast(nn.Module, la.in_proj_a)),
+            a=w_a,
             out=proj_weight(cast(nn.Module, la.out_proj)),
             norm=getattr(la, "norm", None),
             beta=2.0 if getattr(la, "allow_neg_eigval", False) else 1.0,
             gate_act=ga,
             B=B,
-            vector_decay=False,
+            vector_decay=vector_decay,
             decay_lower_bound=decay_lower_bound,
         )
 
@@ -275,9 +288,6 @@ def delta_parts(la: nn.Module) -> DeltaParts:
     w_a = proj_weight(a_mod)
     out_norm = getattr(la, "o_norm", getattr(la, "output_norm", None))
     beta = 2.0 if getattr(la, "allow_neg_eigval", hasattr(la, "output_norm")) else 1.0
-    hv = int(_first_attr(la, "num_v_heads", "n_v_heads", "n_heads"))
-    dk = int(_first_attr(la, "head_k_dim", "head_dim"))
-    dt_bias = cast(torch.Tensor, getattr(la, "dt_bias"))
     vector_decay = has_f_proj or (
         int(w_a.shape[0]) == hv * dk
         and dt_bias.numel() == hv * dk
@@ -379,6 +389,11 @@ def check_layer(layer: nn.Module) -> None:
             pm = getattr(la, pname, None)
             if isinstance(pm, nn.Module) and proj_bias(pm) is not None:
                 raise ValueError(f"{type(la).__name__}: DeltaNet {pname} bias is not supported")
+        raw_lb = getattr(la, "decay_lower_bound", None)
+        if raw_lb is not None and not (float("-inf") < float(raw_lb) < 0.0):
+            raise ValueError(
+                f"{type(la).__name__}: decay_lower_bound must be a finite negative float, got {raw_lb}"
+            )
     elif p.mixer is not None:
         at = cast(nn.Module, module(layer, p.mixer))
         for n in ("q_norm", "k_norm", "v_norm"):
@@ -417,7 +432,11 @@ def _norm_patch_with_primal(self: Any, x: torch.Tensor, y: torch.Tensor) -> torc
         xf = xf - xf.mean(-1, keepdim=True)
     scale = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + norm_eps(self)).detach()
     w = norm_weight(self)
-    lin = (xf * scale if w is None else w.to(work) * xf * scale).to(y.dtype)
+    lin = xf * scale if w is None else w.to(work) * xf * scale
+    b = proj_bias(self)
+    if b is not None:
+        lin = lin + b.to(work)
+    lin = lin.to(y.dtype)
     return y.detach() + (lin - lin.detach())
 
 
@@ -530,6 +549,7 @@ def _delta_rule_inline(
     g: torch.Tensor,
     beta: torch.Tensor,
     scale: float,
+    lower_bound: float | None = None,
 ) -> torch.Tensor:
     work = promote_work_dtype(q.dtype)
     qf = q.to(work) * scale
@@ -549,6 +569,7 @@ def _delta_rule_inline(
                 vf.transpose(1, 2),
                 gf.transpose(1, 2),
                 bf.transpose(1, 2),
+                lower_bound,
             ),
         )
         return o_h.transpose(1, 2)
@@ -655,20 +676,27 @@ def _gated_attn_patch(
                 else:
                     q = torch.cat((q[..., :rd] * cos + _rot(q[..., :rd]) * sin, q[..., rd:]), dim=-1)
                     k = torch.cat((k[..., :rd] * cos + _rot(k[..., :rd]) * sin, k[..., rd:]), dim=-1)
-    sw_raw = getattr(self, "sliding_window", None)
+    cfg = getattr(self, "config", None)
+    if hasattr(self, "sliding_window"):
+        sw_raw = getattr(self, "sliding_window")
+    elif cfg is not None and getattr(cfg, "use_sliding_window", True) is False:
+        sw_raw = None
+    else:
+        sw_raw = getattr(cfg, "sliding_window", None) if cfg is not None else None
     sliding_window = None if sw_raw is None else int(sw_raw)
     pb_raw = getattr(self, "pos_bias", None)
     pos_bias = pb_raw if isinstance(pb_raw, torch.Tensor) else None
     sc_raw = (
         getattr(self, "attn_logit_softcapping")
         if hasattr(self, "attn_logit_softcapping")
-        else getattr(getattr(self, "config", None), "attn_logit_softcapping", None)
+        else getattr(cfg, "attn_logit_softcapping", None)
     )
     softcap = None if (sc_raw is None or float(sc_raw) == 0.0) else float(sc_raw)
     if (
         eager_fn is not None
         and work == torch.float32
         and pos_bias is None
+        and softcap is None
         and (attention_mask is not None or (not is_causal and sliding_window is None) or q.shape[2] <= 1)
     ):
         o, _ = eager_fn(self, q, k, v, attention_mask, scaling=scaling)
@@ -688,7 +716,9 @@ def _gated_attn_patch(
     y = o if gate is None else (o * torch.sigmoid(gate.to(work)).to(o.dtype))
     if y.dtype != hidden_states.dtype:
         y = y.to(hidden_states.dtype)
-    out_proj = getattr(self, "o_proj", getattr(self, "out_proj", getattr(self, "dense", None)))
+    out_proj = getattr(
+        self, "o_proj", getattr(self, "out_proj", getattr(self, "dense", getattr(self, "c_proj", None)))
+    )
     assert callable(out_proj)
     out = cast(torch.Tensor, out_proj(y))
     if kwargs.get("last_only", False):
@@ -758,7 +788,7 @@ def _delta_patch(
         if not w.vector_decay and chunk_fn is not None and work == torch.float32:
             o, _ = chunk_fn(q, k, v.to(work), g=g, beta=beta, use_qk_l2norm_in_kernel=False)
         else:
-            o = _delta_rule_inline(q, k, v, g, beta, dk**-0.5)
+            o = _delta_rule_inline(q, k, v, g, beta, dk**-0.5, lower_bound=w.decay_lower_bound)
     else:
         q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
         o, _ = chunk_fn(q, k, v, g=g, beta=beta, use_qk_l2norm_in_kernel=True)
@@ -802,27 +832,30 @@ def _moe_patch(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
         k = int(idx.shape[-1])
         flat_idx = idx.reshape(-1)
         order = torch.argsort(flat_idx, stable=True)
-        inv_order = torch.empty_like(order)
-        inv_order[order] = torch.arange(order.numel(), device=order.device)
-        x_ord = x[order // k]
-        w_ord = w.reshape(-1)[order].to(x.dtype)
+        pos_ord = order // k
+        x_ord = x.index_select(0, pos_ord)
+        w_ord = w.reshape(-1).index_select(0, order).to(x.dtype)
         if (
             not _is_forward_ad_active(x_ord, w_ord, ex.gate_up_proj, ex.down_proj)
-            and ex.gate_up_proj.dtype == work
-            and ex.down_proj.dtype == work
+            and ex.gate_up_proj.dtype == x.dtype
+            and ex.down_proj.dtype == x.dtype
             and _grouped_mm_compatible(x, ex.gate_up_proj, ex.down_proj)
         ):
-            offs = torch.bincount(flat_idx, minlength=E).cumsum(0).to(torch.int32)
+            offs = torch.zeros(E, device=flat_idx.device, dtype=torch.int32)
+            offs.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.int32))
+            offs = offs.cumsum(0, dtype=torch.int32)
             gu = cast(torch.Tensor, _GroupedLinearWorkFn.apply(x_ord, ex.gate_up_proj, offs, work))
             gate, up = gu.chunk(2, dim=-1)
             act_lin = gate * act_factor(act, gate).detach()
             a_primal = cast(torch.Tensor, act(gate)) if callable(act) else apply_act(act, gate)
             a_val = a_primal.detach() + (act_lin - act_lin.detach())
             h = _half_inline(a_val, up)
-            eo = cast(torch.Tensor, _GroupedLinearWorkFn.apply(h, ex.down_proj, offs, work))
-            out = (eo.to(x.dtype) * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
+            eo = cast(torch.Tensor, _GroupedLinearWorkFn.apply(h, ex.down_proj, offs, x.dtype))
+            out = eo.new_zeros((BT, D)).index_add(0, pos_ord, eo * w_ord[:, None])
         else:
-            counts: list[int] = torch.bincount(flat_idx, minlength=E).tolist()
+            counts_t = torch.zeros(E, device=flat_idx.device, dtype=torch.int32)
+            counts_t.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.int32))
+            counts: list[int] = counts_t.tolist()
             active: list[tuple[int, int, int]] = []
             gu_parts: list[torch.Tensor] = []
             start = 0
@@ -840,7 +873,8 @@ def _moe_patch(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
             a_val = a_primal.detach() + (act_lin - act_lin.detach())
             h = _half_inline(a_val, up)
             eo_parts = [F.linear(h[s:e_end], ex.down_proj[e]) for e, s, e_end in active]
-            out = (torch.cat(eo_parts, dim=0) * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
+            eo_all = torch.cat(eo_parts, dim=0)
+            out = eo_all.new_zeros((BT, D)).index_add(0, pos_ord, eo_all * w_ord[:, None])
     shared = getattr(self, "shared_expert", None)
     if isinstance(shared, nn.Module):
         sh_out = cast(torch.Tensor, shared(x))

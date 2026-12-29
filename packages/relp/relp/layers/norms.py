@@ -125,7 +125,7 @@ class DeltaNet(NamedTuple):
     w_qkv_parts: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     decays: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     vector_decay: bool = False
-    vec_midpoint_safe: bool = True
+    vec_leaf: int = CHUNK
 
 
 class MoE(NamedTuple):
@@ -424,7 +424,24 @@ def _lin(
     if w8 is not None:
         assert seed is not None
         return cuda_kernels.linear_fp8_sr(x, w8[0], w8[1], seed)
+    if x.device.type == "cpu" and w.dtype in (torch.bfloat16, torch.float16):
+        return F.linear(x.float(), w.float()).to(x.dtype)
     return F.linear(x, w)
+
+
+def _lin_t(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    seed: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute ``x @ w`` without materializing ``w.T`` for ``F.linear`` (using ``w8`` when FP8)."""
+    if w8 is not None:
+        assert seed is not None
+        return cuda_kernels.linear_fp8_sr(x, w8[0], w8[1], seed)
+    if x.device.type == "cpu" and w.dtype in (torch.bfloat16, torch.float16):
+        return torch.matmul(x.float(), w.float()).to(x.dtype)
+    return torch.matmul(x, w)
 
 
 def _lin8(
@@ -499,6 +516,7 @@ __all__ = [
     "_dtype",
     "_lin",
     "_lin8",
+    "_lin_t",
     "_linear_w",
     "_nj",
     "_norm_jvp",

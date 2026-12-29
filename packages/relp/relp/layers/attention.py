@@ -10,6 +10,7 @@ from relp.layers.norms import (
     Attention,
     _lin,
     _lin8,
+    _lin_t,
     _linear_w,
     _qk_jvp,
     _qk_normed_spec,
@@ -71,12 +72,12 @@ def _attention_primal(
             qkv = _linear_w(x, spec.wqkv, spec.bqkv, work)
             qkv_nb = qkv
         if spec.wqkv_layout == "chunked":
-            q_all, k_all, v_all = qkv.chunk(3, dim=-1)
+            q_all, k_all, v_all = qkv.split([Hq * hd, Hk * hd, Hk * hd], dim=-1)
             q = q_all.view(B, T, Hq, hd)
             k = k_all.view(B, T, Hk, hd)
             v = v_all.view(B, T, Hk, hd)
             if save_scores_u:
-                qn_all, kn_all, _ = qkv_nb[:, S:].chunk(3, dim=-1)
+                qn_all, kn_all, _ = qkv_nb[:, S:].split([Hq * hd, Hk * hd, Hk * hd], dim=-1)
                 if spec.q_norm is None:
                     qu_pre = qn_all.reshape(B * N, Hq, hd)
                 if spec.k_norm is None:
@@ -297,8 +298,10 @@ def _scores_norm(
     nw = norm.effective_weight(work)
     u = x * rr if nw is None else nw * x * rr
     N_tot = int(x.shape[0])
-    BHk, _, hd = m.qr.shape
+    BHk, gn, hd = m.qr.shape
     Hk = BHk // m.batch_size
+    N_doc = N_tot // m.batch_size
+    Hq = Hk * (gn // N_doc)
     qu: torch.Tensor | None = None
     ku: torch.Tensor | None = None
     gu: torch.Tensor | None = None
@@ -306,8 +309,8 @@ def _scores_norm(
     if m.wqkv is not None:
         qkv_u = F.linear(u, m.wqkv.to(work))
         if m.wqkv_layout == "chunked":
-            q_u, k_u, _ = qkv_u.chunk(3, dim=-1)
-            q_u, k_u = q_u.view(N_tot, Hk, hd), k_u.view(N_tot, Hk, hd)
+            q_u, k_u, _ = qkv_u.split([Hq * hd, Hk * hd, Hk * hd], dim=-1)
+            q_u, k_u = q_u.view(N_tot, Hq, hd), k_u.view(N_tot, Hk, hd)
         else:
             q_u, k_u, _ = qkv_u.view(N_tot, Hk, 3, hd).unbind(dim=2)
         if m.wqn is None:
@@ -366,10 +369,10 @@ def _attn_jvp(
         qkv_p = (
             _lin8(x8, sx, fp8_w["wqkv"], dt)
             if (fp8_w is not None and x8 is not None and sx is not None)
-            else F.linear(xn, m.wqkv)
+            else _lin(xn, m.wqkv)
         ).to(work)
         if m.wqkv_layout == "chunked":
-            dq_f, dk_f, dv_f = qkv_p.chunk(3, dim=-1)
+            dq_f, dk_f, dv_f = qkv_p.split([Hq * hd, Hk * hd, Hk * hd], dim=-1)
             dq, dk, dv = dq_f.view(k_dir, N_tot, Hq, hd), dk_f.view(k_dir, N_tot, Hk, hd), dv_f.view(k_dir, N_tot, Hk, hd)
         else:
             dq, dk, dv = qkv_p.view(k_dir, N_tot, Hk, 3, hd).unbind(dim=3)
@@ -378,7 +381,7 @@ def _attn_jvp(
         qp = (
             _lin8(x8, sx, fp8_w["wq"], dt)
             if (fp8_w is not None and x8 is not None and sx is not None)
-            else F.linear(xn, m.wq)
+            else _lin(xn, m.wq)
         ).to(work)
         if m.gate_in_q:
             qp = qp.view(k_dir, N_tot, Hq, 2 * hd)
@@ -389,21 +392,22 @@ def _attn_jvp(
                 dgate = (
                     _lin8(x8, sx, fp8_w["w_gate"], dt)
                     if (fp8_w is not None and "w_gate" in fp8_w and x8 is not None and sx is not None)
-                    else F.linear(xn, m.w_gate)
+                    else _lin(xn, m.w_gate)
                 ).to(work)
         dk = (
             _lin8(x8, sx, fp8_w["wk"], dt)
             if (fp8_w is not None and x8 is not None and sx is not None)
-            else F.linear(xn, m.wk)
+            else _lin(xn, m.wk)
         ).view(k_dir, N_tot, Hk, hd).to(work)
         if m.wv is None:
             dv = dk
         else:
-            dv = (
+            dv_raw = (
                 _lin8(x8, sx, fp8_w["wv"], dt)
                 if (fp8_w is not None and x8 is not None and sx is not None)
-                else F.linear(xn, m.wv)
-            ).view(k_dir, N_tot, Hk, hd).to(work)
+                else _lin(xn, m.wv)
+            ).view(k_dir, N_tot, Hk, hd)
+            dv = dv_raw.to(work) if m.rv is not None else dv_raw
 
     if c is not None:
         if m.qu is not None:
@@ -427,48 +431,49 @@ def _attn_jvp(
     if m.B is not None:
         dq = torch.einsum("bnhk,hke->bnhe", dq, m.B)
 
-    dq_r = _rope(dq.reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, m.sin).to(dt)
+    mm_dt = work if (xn.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)) else dt
+    dq_r = _rope(dq.reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, m.sin).to(mm_dt)
     dq_4d = dq_r.reshape(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir, gn, hd)
 
     if m.k_silu_d is not None:
         dk = dk * m.k_silu_d
     if m.wkn is not None and m.k is not None and m.rk is not None:
         dk = _qk_jvp(dk, m.k, m.rk, m.wkn, m.k_centred)
-    dk_r = _rope(dk.reshape(k_dir * B_doc, N_doc, Hk, hd), m.cos, m.sin).to(dt)
+    dk_r = _rope(dk.reshape(k_dir * B_doc, N_doc, Hk, hd), m.cos, m.sin).to(mm_dt)
     dk_4d = dk_r.reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 4, 0, 2).reshape(BHk, hd, k_dir, N_doc)
 
     if m.rv is not None and m.v is not None:
         vw: torch.Tensor | float = 1.0 if m.v_norm_w is None else m.v_norm_w
         dv = _qk_jvp(dv, m.v, m.rv, vw, m.v_centred)
-    dv_4d = dv.to(dt).reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 2, 0, 4).reshape(BHk, N_doc, k_dir, hd)
+    dv_4d = dv.to(mm_dt).reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 2, 0, 4).reshape(BHk, N_doc, k_dir, hd)
 
     keys = slice(m.s0, m.s0 + N_doc)
     tp = int(m.kc.shape[1])
     pv = m.p[..., keys] if m.p_valid is None else m.p_valid
     sf_is_tensor = isinstance(m.score_factor, torch.Tensor)
     sf_scalar = 1.0 if sf_is_tensor else float(m.score_factor)
-    use_cuda_sm = cuda_kernels.available() and dq_4d.is_cuda and dt in (torch.bfloat16, torch.float16, torch.float32)
+    use_cuda_sm = cuda_kernels.available() and dq_4d.is_cuda and mm_dt in (torch.bfloat16, torch.float16, torch.float32)
     use_mps_sm = (
         not use_cuda_sm
         and dq_4d.is_mps
         and mps_kernels.available()
-        and dt in (torch.bfloat16, torch.float16, torch.float32)
+        and mm_dt in (torch.bfloat16, torch.float16, torch.float32)
     )
     use_fused_sm = use_cuda_sm or use_mps_sm
     if not use_fused_sm and not sf_is_tensor and sf_scalar != 1.0:
-        dq_4d = (dq_4d.to(work) * sf_scalar).to(dt)
-        dk_4d = (dk_4d.to(work) * sf_scalar).to(dt)
+        dq_4d = (dq_4d.to(work) * sf_scalar).to(mm_dt)
+        dk_4d = (dk_4d.to(work) * sf_scalar).to(mm_dt)
     h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
     do_h = dq_r.new_empty((BHk, k_dir, gn, hd))
     for h0 in range(0, BHk, h_step):
         h1 = min(h0 + h_step, BHk)
         hc = h1 - h0
-        kc_h = m.kc[h0:h1]
-        vc_h = m.vc[h0:h1]
-        qr_h = m.qr[h0:h1]
+        kc_h = m.kc[h0:h1] if m.kc.dtype == mm_dt else m.kc[h0:h1].to(mm_dt)
+        vc_h = m.vc[h0:h1] if m.vc.dtype == mm_dt else m.vc[h0:h1].to(mm_dt)
+        qr_h = m.qr[h0:h1] if m.qr.dtype == mm_dt else m.qr[h0:h1].to(mm_dt)
         p_h3 = m.p[h0:h1]
         p_h = p_h3[:, None]
-        pv_h = pv[h0:h1]
+        pv_h = pv[h0:h1] if pv.dtype == mm_dt else pv[h0:h1].to(mm_dt)
         sf_t = m.score_factor[h0:h1] if isinstance(m.score_factor, torch.Tensor) else None
         for k0 in range(0, k_dir, k_step):
             k1 = min(k0 + k_step, k_dir)
@@ -488,7 +493,7 @@ def _attn_jvp(
                     ds.mul_(sf_t[:, None])
                 ds.mul_(p_h)
                 ds.addcmul_(p_h, ds.sum(dim=-1, keepdim=True), value=-1.0)
-                dp = ds.to(dt)
+                dp = ds.to(mm_dt)
                 del ds
             do_tile = torch.bmm(dp.reshape(hc, kc_ * gn, tp), vc_h).view(hc, kc_, gn, hd)
             do_tile.add_(torch.bmm(pv_h, dv_t).view(hc, gn, kc_, hd).transpose(1, 2))
@@ -521,25 +526,26 @@ def _attn_vjp(
     def w8(name: str) -> tuple[torch.Tensor, torch.Tensor] | None:
         return None if fp8_w is None else fp8_w.get(name)
 
-    gy = _lin(G.to(dt), m.wo.T, w8("wo_t"), seed)
+    mm_dt = work if (G.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)) else dt
+    gy = _lin_t(G.to(dt), m.wo, w8("wo_t"), seed)
     ggate: torch.Tensor | None = None
     if m.sg is not None and m.o is not None and m.dsg is not None:
         gy_w = gy.to(work)
         ggate = gy_w * m.o * m.dsg
         gy = gy_w * m.sg
-    go_4d = gy.to(dt).view(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir, gn, hd)
+    go_4d = gy.to(mm_dt).view(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir, gn, hd)
 
     keys = slice(m.s0, m.s0 + N_doc)
     tp = int(m.kc.shape[1])
     pv = m.p[..., keys] if m.p_valid is None else m.p_valid
     sf_is_tensor = isinstance(m.score_factor, torch.Tensor)
     sf_scalar = 1.0 if sf_is_tensor else float(m.score_factor)
-    use_cuda_sm = cuda_kernels.available() and go_4d.is_cuda and dt in (torch.bfloat16, torch.float16, torch.float32)
+    use_cuda_sm = cuda_kernels.available() and go_4d.is_cuda and mm_dt in (torch.bfloat16, torch.float16, torch.float32)
     use_mps_sm = (
         not use_cuda_sm
         and go_4d.is_mps
         and mps_kernels.available()
-        and dt in (torch.bfloat16, torch.float16, torch.float32)
+        and mm_dt in (torch.bfloat16, torch.float16, torch.float32)
     )
     use_fused_sm = use_cuda_sm or use_mps_sm
     h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
@@ -548,9 +554,9 @@ def _attn_vjp(
     for h0 in range(0, BHk, h_step):
         h1 = min(h0 + h_step, BHk)
         hc = h1 - h0
-        kc_h = m.kc[h0:h1]
-        vc_h = m.vc[h0:h1]
-        qr_h = m.qr[h0:h1]
+        kc_h = m.kc[h0:h1] if m.kc.dtype == mm_dt else m.kc[h0:h1].to(mm_dt)
+        vc_h = m.vc[h0:h1] if m.vc.dtype == mm_dt else m.vc[h0:h1].to(mm_dt)
+        qr_h = m.qr[h0:h1] if m.qr.dtype == mm_dt else m.qr[h0:h1].to(mm_dt)
         p_h3 = m.p[h0:h1]
         p_h = p_h3[:, None]
         sf_t = m.score_factor[h0:h1] if isinstance(m.score_factor, torch.Tensor) else None
@@ -568,24 +574,44 @@ def _attn_vjp(
                 gp.addcmul_(p_h, gp.sum(dim=-1, keepdim=True), value=-1.0)
                 if sf_t is not None:
                     gp.mul_(sf_t[:, None])
-                gs = gp.to(dt)
+                gs = gp.to(mm_dt)
                 del gp
             gq_h[h0:h1, k0:k1] = torch.bmm(gs.reshape(hc, kc_ * gn, tp), kc_h).view(hc, kc_, gn, hd)
             gk_h[h0:h1, k0:k1] = torch.matmul(gs[..., keys].mT, qr_h[:, None])
 
-    gq = gq_h.view(B_doc, Hk, k_dir, g, N_doc, hd).permute(2, 0, 4, 1, 3, 5).reshape(k_dir, N_tot, Hq, hd).to(work)
-    gk = gk_h.view(B_doc, Hk, k_dir, N_doc, hd).permute(2, 0, 3, 1, 4).reshape(k_dir, N_tot, Hk, hd).to(work)
-    if not use_fused_sm and not sf_is_tensor and sf_scalar != 1.0:
+    need_scale_post = not use_fused_sm and not sf_is_tensor and sf_scalar != 1.0
+    gq_raw = gq_h.view(B_doc, Hk, k_dir, g, N_doc, hd).permute(2, 0, 4, 1, 3, 5).reshape(k_dir, N_tot, Hq, hd)
+    gq_need_work = (
+        need_scale_post
+        or int(m.cos.shape[-1]) > 0
+        or m.B is not None
+        or m.wqn is not None
+        or m.q_silu_d is not None
+        or (m.rx is not None and m.qu is not None)
+    )
+    gq = gq_raw.to(work) if gq_need_work else gq_raw
+    gk_raw = gk_h.view(B_doc, Hk, k_dir, N_doc, hd).permute(2, 0, 3, 1, 4).reshape(k_dir, N_tot, Hk, hd)
+    gk_need_work = (
+        need_scale_post
+        or int(m.cos.shape[-1]) > 0
+        or m.wkn is not None
+        or m.k_silu_d is not None
+        or (m.rx is not None and m.ku is not None)
+        or m.wv is None
+    )
+    gk = gk_raw.to(work) if gk_need_work else gk_raw
+    if need_scale_post:
         gq.mul_(sf_scalar)
         gk.mul_(sf_scalar)
     go_t_all = go_4d.transpose(1, 2).reshape(BHk, gn, k_dir * hd)
-    gv = (
-        torch.bmm(pv.mT, go_t_all)
+    pv_mm = pv if pv.dtype == mm_dt else pv.to(mm_dt)
+    gv_raw = (
+        torch.bmm(pv_mm.mT, go_t_all)
         .view(B_doc, Hk, N_doc, k_dir, hd)
         .permute(3, 0, 2, 1, 4)
         .reshape(k_dir, N_tot, Hk, hd)
-        .to(work)
     )
+    gv = gv_raw.to(work) if (m.rv is not None or m.wv is None) else gv_raw
 
     gq = _rope(gq.reshape(k_dir * B_doc, N_doc, Hq, hd), m.cos, -m.sin).reshape(k_dir, N_tot, Hq, hd)
     if m.B is not None:
@@ -623,27 +649,33 @@ def _attn_vjp(
         e = e_acc
 
     if m.wqkv is not None:
+        gq_dt = gq if gq.dtype == dt else gq.to(dt)
+        gk_dt = gk if gk.dtype == dt else gk.to(dt)
+        gv_dt = gv if gv.dtype == dt else gv.to(dt)
         if m.wqkv_layout == "chunked":
-            g_qkv = torch.cat((gq.reshape(k_dir, N_tot, -1), gk.reshape(k_dir, N_tot, -1), gv.reshape(k_dir, N_tot, -1)), dim=-1)
+            g_qkv = torch.cat((gq_dt.reshape(k_dir, N_tot, -1), gk_dt.reshape(k_dir, N_tot, -1), gv_dt.reshape(k_dir, N_tot, -1)), dim=-1)
         else:
-            g_qkv = torch.stack((gq, gk, gv), dim=3).reshape(k_dir, N_tot, -1)
-        gx = _lin(g_qkv.to(dt), m.wqkv.T, w8("wqkv_t"), seed).to(work)
+            g_qkv = torch.stack((gq_dt, gk_dt, gv_dt), dim=3).reshape(k_dir, N_tot, -1)
+        gx = _lin_t(g_qkv, m.wqkv, w8("wqkv_t"), seed).to(work)
     else:
         assert m.wq is not None and m.wk is not None
+        gq_dt = gq if gq.dtype == dt else gq.to(dt)
         if m.gate_in_q and ggate is not None:
-            gq_full = torch.cat((gq, ggate.view(k_dir, N_tot, Hq, hd)), dim=-1)
-            gx = _lin(gq_full.to(dt).reshape(k_dir, N_tot, -1), m.wq.T, w8("wq_t"), seed).to(work)
+            gq_full = torch.cat((gq_dt, ggate.to(dt).view(k_dir, N_tot, Hq, hd)), dim=-1)
+            gx = _lin_t(gq_full.reshape(k_dir, N_tot, -1), m.wq, w8("wq_t"), seed).to(work)
         else:
-            gx = _lin(gq.to(dt).reshape(k_dir, N_tot, -1), m.wq.T, w8("wq_t"), seed).to(work)
+            gx = _lin_t(gq_dt.reshape(k_dir, N_tot, -1), m.wq, w8("wq_t"), seed).to(work)
             if m.w_gate is not None and ggate is not None:
-                gx = gx + _lin(ggate.to(dt), m.w_gate.T, w8("w_gate_t"), seed).to(work)
+                gx = gx + _lin_t(ggate.to(dt), m.w_gate, w8("w_gate_t"), seed).to(work)
         if m.wv is None:
-            gx = gx + _lin((gk + gv).to(dt).reshape(k_dir, N_tot, -1), m.wk.T, w8("wk_t"), seed).to(work)
+            gx = gx + _lin_t((gk + gv).to(dt).reshape(k_dir, N_tot, -1), m.wk, w8("wk_t"), seed).to(work)
         else:
+            gk_dt = gk if gk.dtype == dt else gk.to(dt)
+            gv_dt = gv if gv.dtype == dt else gv.to(dt)
             gx = (
                 gx
-                + _lin(gk.to(dt).reshape(k_dir, N_tot, -1), m.wk.T, w8("wk_t"), seed).to(work)
-                + _lin(gv.to(dt).reshape(k_dir, N_tot, -1), m.wv.T, w8("wv_t"), seed).to(work)
+                + _lin_t(gk_dt.reshape(k_dir, N_tot, -1), m.wk, w8("wk_t"), seed).to(work)
+                + _lin_t(gv_dt.reshape(k_dir, N_tot, -1), m.wv, w8("wv_t"), seed).to(work)
             )
 
     if split_rx:

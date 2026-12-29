@@ -173,7 +173,7 @@ def test_vec_gram_and_apply_exact_vs_dense(C: int, strict: bool, hard_reset: boo
     step = -torch.rand((2, 3, C, 4), generator=g, dtype=dtype) * (40.0 if hard_reset else 0.3)
     G = step.cumsum(dim=-2)
 
-    got_gram = _vec_gram(a, b, G, strict=strict, safe_span=(False if hard_reset else None))
+    got_gram = _vec_gram(a, b, G, strict=strict, leaf=(2 if hard_reset else None))
     ref_gram = _dense_vec_gram_ref(a, b, G, strict=strict)
     assert torch.isfinite(got_gram).all()
     atol = 1e-5 if hard_reset else 1e-12
@@ -186,12 +186,12 @@ def test_vec_gram_and_apply_exact_vs_dense(C: int, strict: bool, hard_reset: boo
     dec = diff.masked_fill(~mask.unsqueeze(-1), float("-inf")).exp()
     P_m = P.tril(-1 if strict else 0)
 
-    got_app = _vec_apply(P, b, G, strict=strict, safe_span=(False if hard_reset else None))
+    got_app = _vec_apply(P, b, G, strict=strict, leaf=(2 if hard_reset else None))
     ref_app = torch.einsum("...ts,...tsd,...sd->...td", P_m, dec, b)
     assert torch.isfinite(got_app).all()
     assert torch.allclose(got_app, ref_app, atol=atol, rtol=atol)
 
-    got_app_t = _vec_apply_t(P, a, G, strict=strict, safe_span=(False if hard_reset else None))
+    got_app_t = _vec_apply_t(P, a, G, strict=strict, leaf=(2 if hard_reset else None))
     ref_app_t = torch.einsum("...ts,...tsd,...td->...sd", P_m, dec, a)
     assert torch.isfinite(got_app_t).all()
     assert torch.allclose(got_app_t, ref_app_t, atol=atol, rtol=atol)
@@ -323,7 +323,6 @@ def test_sprout_bkda_models_from_module_and_relp_rules_parity(decay_lower_bound:
             kda_decay_lower_bound=decay_lower_bound,
             kda_safe_gate=(decay_lower_bound is not None),
             rms_norm_eps=1e-5,
-            use_bar=False,
         )
     ).double()
 
@@ -535,7 +534,7 @@ def test_bkda_layers_fp32_hard_reset_recursive_fallback_jvp_vjp() -> None:
     maps32 = linearize(st32, h32, skip_first=0, drop_last=False, rules="relp")
     maps64 = linearize(st64, h32.double(), skip_first=0, drop_last=False, rules="relp")
     assert isinstance(maps32[0].mix, DeltaNet)
-    assert maps32[0].mix.vec_midpoint_safe is False
+    assert maps32[0].mix.vec_leaf == 2
 
     v32 = _randn((2, T, d), g, torch.float32, 0.4)
     j32 = stack_jvp(maps32, v32)
@@ -752,6 +751,264 @@ def test_bkda_head_k_dim_1_and_bf16_scores_norm() -> None:
     lhs = (jb * v).sum(dim=(1, 2))
     rhs = (v * vb).sum(dim=(1, 2))
     assert torch.allclose(lhs, rhs, atol=5e-2, rtol=5e-2)
+
+
+def test_r1_fused_bkda_delta_parts_and_relp_rules() -> None:
+    """M1 regression: fused in_proj_qkv / in_proj_a bKDA matches between deltanet_to_spec and relp_rules."""
+    from relp.rules import delta_parts
+
+    class _FusedBKDA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            d, hk, hv, dk, dv, K = 8, 2, 4, 3, 4, 3
+            C = 2 * hk * dk + hv * dv
+            self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim = hk, hv, dk, dv
+            self.in_proj_qkv = nn.Linear(d, C, bias=False)
+            self.in_proj_z = nn.Linear(d, hv * dv, bias=False)
+            self.in_proj_b = nn.Linear(d, hv, bias=False)
+            self.in_proj_a = nn.Linear(d, hv * dk, bias=False)
+            self.out_proj = nn.Linear(hv * dv, d, bias=False)
+            self.conv1d = nn.Conv1d(C, C, K, groups=C, bias=False)
+            self.A_log = nn.Parameter(torch.zeros(hv))
+            self.dt_bias = nn.Parameter(torch.zeros(hv * dk))
+            self.norm = nn.RMSNorm(dv)
+            self.allow_neg_eigval = True
+            self.gate_act = "sigmoid"
+            self.decay_lower_bound = -5.0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _Blk(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(8)
+            self.linear_attn = _FusedBKDA()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return cast(torch.Tensor, self.linear_attn(self.input_layernorm(x)))
+
+    class _Stack(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_Blk()])
+
+    m = _Stack().double()
+    la = cast(nn.Module, cast(nn.Module, m.layers[0]).linear_attn)
+    spec = deltanet_to_spec(la)
+    dp = delta_parts(la)
+    assert spec.vector_decay is True
+    assert dp.vector_decay is True
+    assert dp.decay_lower_bound == -5.0
+
+    from relp.adapters import norm_to_spec
+
+    x = torch.randn(1, 6, 8, dtype=DTYPE, requires_grad=True)
+    with relp_rules(m, rules="relp"):
+        y_patch = cast(nn.Module, m.layers[0])(x)
+    x_norm = relp_norm(
+        x.detach(),
+        norm_to_spec(cast(nn.RMSNorm, cast(nn.Module, m.layers[0]).input_layernorm)),
+        rules="relp",
+    )
+    y_ops = relp_deltanet(x_norm, spec, rules="relp")
+    assert torch.allclose(y_patch, y_ops, atol=1e-11, rtol=1e-11)
+
+
+def test_r1_once_differentiable_rejects_double_backward() -> None:
+    """M2 regression: create_graph=True on chunked bKDA must raise instead of silently dropping HVP."""
+    torch.manual_seed(0)
+    spec = deltanet_to_spec(
+        BKDAMixer(6, 1, head_dim=3, n_v_heads=2, v_head_dim=3, conv_size=2, decay_lower_bound=-5.0).double()
+    )
+    x = torch.randn(1, 20, 6, dtype=DTYPE, requires_grad=True)
+    y = relp_deltanet(x, spec, rules="standard")
+    with pytest.raises(RuntimeError, match="higher-order differentiation|create_graph"):
+        torch.autograd.grad(y.sum(), x, create_graph=True)
+
+
+@pytest.mark.parametrize("C", [1, 2, 5, 16, 32])
+@pytest.mark.parametrize("leaf", [2, 4, 16, 32])
+def test_r1_vec_primitives_leading_dim_broadcasting(C: int, leaf: int) -> None:
+    """L1 regression: leading broadcast dims on G > a/b/P/x/y match dense reference across all leaf sizes."""
+    g = _gen(900 + C * 37 + leaf)
+    a = _randn((1, C, 4), g, DTYPE, 0.5)
+    b = _randn((1, C, 4), g, DTYPE, 0.5)
+    P = _randn((1, C, C), g, DTYPE, 0.5)
+    G = (-torch.rand((3, C, 4), generator=g, dtype=DTYPE) * 0.4).cumsum(dim=-2)
+
+    for strict in (False, True):
+        got_g = _vec_gram(a, b, G, strict=strict, leaf=leaf)
+        ref_g = _dense_vec_gram_ref(a, b, G, strict=strict)
+        assert got_g.shape == (3, C, C)
+        assert torch.allclose(got_g, ref_g, atol=1e-11, rtol=1e-11)
+
+        diff = G[..., :, None, :] - G[..., None, :, :]
+        t = torch.arange(C)[:, None]
+        s = torch.arange(C)[None, :]
+        mask = (s < t) if strict else (s <= t)
+        dec = diff.masked_fill(~mask.unsqueeze(-1), float("-inf")).exp()
+        P_m = P.tril(-1 if strict else 0)
+
+        got_a = _vec_apply(P, b, G, strict=strict, leaf=leaf)
+        ref_a = torch.einsum("...ts,...tsd,...sd->...td", P_m, dec, b)
+        assert got_a.shape == (3, C, 4)
+        assert torch.allclose(got_a, ref_a, atol=1e-11, rtol=1e-11)
+
+        got_at = _vec_apply_t(P, a, G, strict=strict, leaf=leaf)
+        ref_at = torch.einsum("...ts,...tsd,...td->...sd", P_m, dec, a)
+        assert got_at.shape == (3, C, 4)
+        assert torch.allclose(got_at, ref_at, atol=1e-11, rtol=1e-11)
+
+
+@pytest.mark.parametrize("bad_lb", [0.0, 2.0, float("nan"), float("-inf")])
+def test_r1_invalid_decay_lower_bound_rejected_everywhere(bad_lb: float) -> None:
+    """L2 regression: invalid decay_lower_bound rejected in check_layer, delta_parts, and _delta_decay."""
+    from relp.layers.deltanet import _delta_decay
+    from relp.rules import delta_parts
+
+    model = BKDATransformer(
+        OrganismConfig(
+            arch="bkda", vocab_size=16, d_model=8, n_layers=1, n_heads=2, mlp_dim=16, seq_len=16, use_bar=False
+        )
+    )
+    blk0 = model.blocks[0]
+    attn0 = cast(BKDAMixer, blk0.attn)
+    attn0.decay_lower_bound = bad_lb
+    with pytest.raises(ValueError, match="decay_lower_bound"):
+        check_layer(blk0)
+    with pytest.raises(ValueError, match="decay_lower_bound"):
+        delta_parts(attn0)
+    with pytest.raises(ValueError, match="decay_lower_bound"):
+        _delta_decay(
+            torch.zeros(1, 2, 8),
+            torch.zeros(2),
+            torch.zeros(8),
+            hv=2,
+            dk=4,
+            vector_decay=True,
+            lower_bound=bad_lb,
+            work=torch.float32,
+        )
+
+
+def test_r1_adaptive_leaf_and_odd_block_merge_parity() -> None:
+    """Verify static leaf=16 for lb=-5.0 (FP32) and odd-block multi-level merges (T=100)."""
+    from relp.layers.deltanet import _vec_choose_leaf
+
+    g_fp32 = torch.zeros(2, 32, 4, dtype=torch.float32)
+    assert _vec_choose_leaf(g_fp32, lower_bound=-5.0, max_leaf=32) == 16
+    assert _vec_choose_leaf(g_fp32, lower_bound=-2.0, max_leaf=32) == 32
+    assert _vec_choose_leaf(g_fp32.double(), lower_bound=-5.0, max_leaf=32) == 32
+
+    gen = _gen(999)
+    a = _randn((2, 100, 4), gen, DTYPE, 0.4)
+    b = _randn((2, 100, 4), gen, DTYPE, 0.4)
+    G = (-torch.rand((2, 100, 4), generator=gen, dtype=DTYPE) * 0.5).cumsum(dim=-2)
+    for strict in (False, True):
+        got = _vec_gram(a, b, G, strict=strict, leaf=16)
+        ref = _dense_vec_gram_ref(a, b, G, strict=strict)
+        assert torch.allclose(got, ref, atol=1e-11, rtol=1e-11)
+
+
+def test_r2_chunk_local_cumsum_immune_to_forget_spike() -> None:
+    """R2 M1 regression: single -1e7 forget spike in FP32 must not corrupt subsequent chunks."""
+    torch.manual_seed(0)
+    B, hv, T, dk, dv = 1, 2, 128, 4, 4
+    Q = torch.nn.functional.normalize(torch.randn(B, hv, T, dk), dim=-1)
+    K = torch.nn.functional.normalize(torch.randn(B, hv, T, dk), dim=-1)
+    V = torch.randn(B, hv, T, dv)
+    g = torch.full((B, hv, T, dk), -0.5)
+    g[:, :, 10, :] = -1e7
+    beta = torch.rand(B, hv, T) * 1.5
+
+    o_chunk = cast(torch.Tensor, _ChunkedDeltaRuleFn.apply(Q, K, V, g, beta, None))
+    o_ref = _seq_vec_delta_ref(Q.double(), K.double(), V.double(), g.double(), beta.double())
+    assert torch.isfinite(o_chunk).all()
+    assert torch.allclose(o_chunk[:, :, 32:].double(), o_ref[:, :, 32:], atol=1e-5, rtol=1e-5)
+
+    # Also verify _ConservativeDeltaNetFn under the same spike
+    o_cons = cast(torch.Tensor, _ConservativeDeltaNetFn.apply(Q, K, V, beta, g, True, None))
+    assert torch.isfinite(o_cons).all()
+    assert torch.allclose(o_cons[:, :, 32:].double(), o_ref[:, :, 32:], atol=1e-5, rtol=1e-5)
+
+    # Also verify non-chunked delta_pattern and short-T conservative trace under an unbounded forget spike
+    gen = _gen(1313)
+    d = 8
+    spec32 = _make_bkda_spec(d, hk=1, hv=2, dk=4, dv=4, K=3, g=gen, dtype=torch.float32, decay_lower_bound=None)
+    spec32 = replace(spec32, A_log=torch.full_like(spec32.A_log, 16.0), dt_bias=torch.full_like(spec32.dt_bias, -10.0))
+    spec64 = _spec_to_double(spec32)
+    x_sp = _randn((1, 12, d), gen, torch.float32, 0.5)
+    x_sp[:, 5, :] = 100.0  # trigger a single huge forget spike
+    pat32 = delta_pattern(spec32, x_sp, need_gate=False)
+    pat64 = delta_pattern(spec64, x_sp.double(), need_gate=False)
+    assert torch.isfinite(pat32.A).all()
+    assert torch.allclose(pat32.A.double(), pat64.A, atol=1e-4, rtol=1e-4)
+
+    st32 = StackSpec(
+        blocks=(BlockSpec(0, spec32, None),),
+        d_model=d,
+        unembed_weight=_randn((4, d), gen, torch.float32, 0.5),
+    )
+    st64 = StackSpec(
+        blocks=(BlockSpec(0, spec64, None),),
+        d_model=d,
+        unembed_weight=st32.unembed_weight.double() if st32.unembed_weight is not None else None,
+    )
+    tr32 = trace(st32, x_sp, target_pos=11, target_token=1, is_embeds=True, capture_internals=True)
+    tr64 = trace(st64, x_sp.double(), target_pos=11, target_token=1, is_embeds=True, capture_internals=True)
+    assert abs(float(tr32.target) - float(tr64.target)) < 1e-4
+    assert torch.allclose(tr32.emb_relevance.double(), tr64.emb_relevance, atol=1e-4, rtol=1e-4)
+
+
+def test_r2_vec_choose_leaf_fp64_autograd_and_fp16_limits() -> None:
+    """R2 M2 regression: FP64 limit=600 keeps G.grad finite at span=1200; FP16 limit=9 keeps forward finite."""
+    a64 = torch.randn(2, 16, 8, dtype=torch.float64, requires_grad=True)
+    b64 = torch.randn(2, 16, 8, dtype=torch.float64, requires_grad=True)
+    G64 = torch.linspace(0.0, -1200.0, 16, dtype=torch.float64)[None, :, None].expand(2, 16, 8).clone().requires_grad_(True)
+    out64 = _vec_gram(a64, b64, G64)
+    assert torch.isfinite(out64).all()
+    out64.sum().backward()
+    assert G64.grad is not None and torch.isfinite(G64.grad).all()
+
+    a16 = torch.randn(2, 16, 8, dtype=torch.float16)
+    b16 = torch.randn(2, 16, 8, dtype=torch.float16)
+    G16 = torch.linspace(0.0, -30.0, 16, dtype=torch.float16)[None, :, None].expand(2, 16, 8).clone()
+    assert torch.isfinite(_vec_gram(a16, b16, G16)).all()
+
+
+def test_r2_leaf16_fast_path_fp64_exact_jvp_vjp_parity() -> None:
+    """Verify the dedicated leaf=16 (CHUNK//2) path matches leaf=32 to machine precision in FP64."""
+    g = _gen(1234)
+    d, B, T, S = 8, 2, 37, 3
+    spec = _make_bkda_spec(d, hk=2, hv=4, dk=4, dv=3, K=3, g=g, dtype=DTYPE, decay_lower_bound=-5.0)
+    n1 = _make_norm(d, g, DTYPE)
+    stack = StackSpec(blocks=(BlockSpec(0, spec, None, n1=n1),), d_model=d)
+    h0 = _randn((B, T, d), g, DTYPE, 0.5)
+    maps32 = linearize(stack, h0, skip_first=S, drop_last=False, rules="relp")
+    assert isinstance(maps32[0].mix, DeltaNet)
+    maps16 = [maps32[0]._replace(mix=maps32[0].mix._replace(vec_leaf=16))]
+
+    N_tot = B * (T - S)
+    v = _randn((3, N_tot, d), g, DTYPE, 0.5)
+    assert torch.allclose(stack_jvp(maps16, v), stack_jvp(maps32, v), atol=1e-11, rtol=1e-11)
+    assert torch.allclose(stack_vjp(maps16, v), stack_vjp(maps32, v), atol=1e-11, rtol=1e-11)
+
+    # Also verify _ChunkedDeltaRuleFn & _ConservativeDeltaNetFn at leaf=16 (FP32 lb=-5.0) vs FP64
+    q = _randn((2, 4, 37, 4), g, torch.float32, 0.4).requires_grad_(True)
+    k = _randn((2, 4, 37, 4), g, torch.float32, 0.4).requires_grad_(True)
+    val = _randn((2, 4, 37, 3), g, torch.float32, 0.4).requires_grad_(True)
+    lg = (-torch.rand((2, 4, 37, 4), generator=g, dtype=torch.float32) * 4.5).requires_grad_(True)
+    beta = (torch.rand((2, 4, 37), generator=g, dtype=torch.float32) * 1.8).requires_grad_(True)
+    go = _randn((2, 4, 37, 3), g, torch.float32, 0.5)
+    y32 = cast(torch.Tensor, _ChunkedDeltaRuleFn.apply(q, k, val, lg, beta, -5.0))
+    gs32 = torch.autograd.grad(y32, (q, k, val, lg, beta), grad_outputs=go)
+    q64, k64, v64, g64, b64 = [t.detach().double().requires_grad_(True) for t in (q, k, val, lg, beta)]
+    y64 = _seq_vec_delta_ref(q64, k64, v64, g64, b64)
+    gs64 = torch.autograd.grad(y64, (q64, k64, v64, g64, b64), grad_outputs=go.double())
+    assert torch.allclose(y32.double(), y64, atol=1e-5, rtol=1e-5)
+    for g32_i, g64_i in zip(gs32, gs64, strict=True):
+        assert torch.allclose(g32_i.double(), g64_i, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")

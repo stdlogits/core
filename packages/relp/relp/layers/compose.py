@@ -633,6 +633,8 @@ def resident(model: nn.Module, i: int) -> None:
 # ------------------------------------------------------------------ FP8 quantization & composed maps
 
 def _fp8_scale(w: torch.Tensor) -> torch.Tensor:
+    if w.is_inference():
+        return w.abs().amax().float().clamp_min(1e-12) / 448.0
     key = (w.device, w._version)
     cached = getattr(w, "_fp8_scale_cache", None)
     if cached is None or cached[0] != key:
@@ -848,11 +850,29 @@ def vjp(
     return Gw, mid, mean_rows(Gw)
 
 
+def _vjp_step(m: Layer, G: torch.Tensor) -> torch.Tensor:
+    """One non-BAR layer VJP step without computing unused mean-row estimates."""
+    work = promote_work_dtype(_dtype(m))
+    Gw = G.to(work)
+    if m.s is not None:
+        Gw = Gw * m.s
+    gm = _mlp_layer_vjp(m, _apply_gain(Gw, m.mlp_gain))
+    if m.parallel:
+        ga = mix_vjp(m, _apply_gain(Gw, m.attn_gain))
+        return Gw + gm + ga
+    Gw = Gw + gm
+    ga = mix_vjp(m, _apply_gain(Gw, m.attn_gain))
+    return Gw + ga
+
+
 def stack_jvp(maps: Sequence[Layer], X: torch.Tensor) -> torch.Tensor:
     """Push tangents ``X`` ``[k, N, d]`` through an entire stack of linearized layers (including BAR)."""
     if not maps:
         return X
-    is_bar = any(m.r_attn is not None or m.r_mlp is not None or m.r_readout is not None for m in maps)
+    is_bar = any(
+        m.opens or m.closes or m.r_attn is not None or m.r_mlp is not None or m.r_readout is not None
+        for m in maps
+    )
     work = promote_work_dtype(_dtype(maps[0]))
     cur = X.to(work)
     if not is_bar:
@@ -881,12 +901,15 @@ def stack_vjp(maps: Sequence[Layer], G: torch.Tensor) -> torch.Tensor:
     """Pull cotangents ``G`` ``[k, N, d]`` back through an entire stack of linearized layers (including BAR)."""
     if not maps:
         return G
-    is_bar = any(m.r_attn is not None or m.r_mlp is not None or m.r_readout is not None for m in maps)
+    is_bar = any(
+        m.opens or m.closes or m.r_attn is not None or m.r_mlp is not None or m.r_readout is not None
+        for m in maps
+    )
     work = promote_work_dtype(_dtype(maps[0]))
     cur = G.to(work)
     if not is_bar:
         for m in reversed(maps):
-            cur, _, _ = vjp(m, cur)
+            cur = _vjp_step(m, cur)
         return cur
 
     # Replay cell topology to size the bank and resolve effective opens accurately.

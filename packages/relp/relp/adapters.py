@@ -319,7 +319,8 @@ def _output_embedding_weight(model: nn.Module, stack: nn.Module) -> torch.Tensor
 
 def embed_norm(stack: nn.Module) -> nn.Module | None:
     """The norm applied to token embeddings on entry into the residual (e.g. Olmicro), or ``None``."""
-    cand = getattr(stack, "embed_norm", None)
+    s = decoder_stack(stack)
+    cand = getattr(s, "embed_norm", None)
     return cand if isinstance(cand, nn.Module) else None
 
 
@@ -328,7 +329,8 @@ def residual_input(stack: nn.Module) -> nn.Module:
     norm = embed_norm(stack)
     if norm is not None:
         return norm
-    emb = _input_embedding_module(stack)
+    s = decoder_stack(stack)
+    emb = _input_embedding_module(s) or _input_embedding_module(stack)
     if emb is None:
         raise ValueError(f"{type(stack).__name__}: no input embedding module found")
     return emb
@@ -336,17 +338,18 @@ def residual_input(stack: nn.Module) -> nn.Module:
 
 def embed(stack: nn.Module, ids: torch.Tensor) -> torch.Tensor:
     """Embed token ``ids`` into the initial residual stream (applying ``embed_scale`` / ``embed_norm`` / ``wpe`` / ``pos_embed``)."""
-    emb = _input_embedding_module(stack)
+    s = decoder_stack(stack)
+    emb = _input_embedding_module(s) or _input_embedding_module(stack)
     if emb is None:
         raise ValueError(f"{type(stack).__name__}: no input embedding module found")
     x = cast(torch.Tensor, emb(ids))
-    pos_mod = getattr(stack, "wpe", getattr(stack, "pos_embed", None))
+    pos_mod = getattr(s, "wpe", getattr(s, "pos_embed", None))
     if isinstance(pos_mod, nn.Embedding):
         pos = torch.arange(ids.shape[-1], device=ids.device)
         x = x + pos_mod(pos)
     norm = embed_norm(stack)
     if norm is not None:
-        cfg = getattr(stack, "config", getattr(stack, "cfg", None))
+        cfg = _resolve_config(stack, s)
         scale = float(getattr(cfg, "embed_scale", 1.0)) if cfg is not None else 1.0
         return cast(torch.Tensor, norm(x * scale))
     return x

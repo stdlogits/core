@@ -65,8 +65,12 @@ kernel void stats_hist_bf16(
             float val = as_type<float>(uint(bits) << 16);
             s += val;
             s2 += val * val;
-            int b = bins[bits];
-            atomic_fetch_add_explicit((device atomic_int*)&cnt_out[ulong(uint(b)) * uN + ucol], 1, memory_order_relaxed);
+            if (!isnan(val)) {
+                int b = bins[bits];
+                if (b >= 0) {
+                    atomic_fetch_add_explicit((device atomic_int*)&cnt_out[ulong(uint(b)) * uN + ucol], 1, memory_order_relaxed);
+                }
+            }
         }
         atomic_add_f32(&sum_out[ucol], s);
         atomic_add_f32(&sumsq[ucol], s2);
@@ -76,8 +80,12 @@ kernel void stats_hist_bf16(
             float val = as_type<float>(uint(bits) << 16);
             s += val;
             s2 += val * val;
-            int b = bins[bits];
-            cnt_out[ulong(uint(b)) * uN + ucol] += 1;
+            if (!isnan(val)) {
+                int b = bins[bits];
+                if (b >= 0) {
+                    cnt_out[ulong(uint(b)) * uN + ucol] += 1;
+                }
+            }
         }
         sum_out[ucol] += s;
         sumsq[ucol] += s2;
@@ -246,7 +254,8 @@ def _stats_lib() -> Any:
     return torch.mps.compile_shader(_STATS_HIST_SRC)
 
 
-def stats_and_hist(
+@torch.library.custom_op("relp::mps_stats_and_hist", mutates_args=("sum_out", "sumsq_out", "cnt_out"))
+def _mps_stats_and_hist_op(
     x: torch.Tensor,
     bins: torch.Tensor,
     edges: torch.Tensor,
@@ -255,7 +264,6 @@ def stats_and_hist(
     cnt_out: torch.Tensor,
     offset: float = 41.0,
 ) -> None:
-    """Fused MPS one-pass column sum, sum-of-squares, and quarter-octave histogram."""
     x = x.contiguous()
     P, N = x.shape
     if P == 0 or N == 0:
@@ -299,6 +307,32 @@ def stats_and_hist(
             flags,
             threads=(N, splits),
         )
+
+
+@_mps_stats_and_hist_op.register_fake
+def _mps_stats_and_hist_fake(
+    x: torch.Tensor,
+    bins: torch.Tensor,
+    edges: torch.Tensor,
+    sum_out: torch.Tensor,
+    sumsq_out: torch.Tensor,
+    cnt_out: torch.Tensor,
+    offset: float = 41.0,
+) -> None:
+    return None
+
+
+def stats_and_hist(
+    x: torch.Tensor,
+    bins: torch.Tensor,
+    edges: torch.Tensor,
+    sum_out: torch.Tensor,
+    sumsq_out: torch.Tensor,
+    cnt_out: torch.Tensor,
+    offset: float = 41.0,
+) -> None:
+    """Fused MPS one-pass column sum, sum-of-squares, and quarter-octave histogram."""
+    _mps_stats_and_hist_op(x, bins, edges, sum_out, sumsq_out, cnt_out, float(offset))
 
 
 # ------------------------------------------------------------ fast unit lower-triangular inverse & delta_lw
@@ -385,6 +419,7 @@ def _delta_pattern_lib() -> Any:
     return torch.mps.compile_shader(_DELTA_PATTERN_SRC)
 
 
+@torch.library.custom_op("relp::mps_unit_tril_inv", mutates_args=())
 def unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
     """Invert batched unit lower-triangular matrices ``L`` ``[..., T, T]`` on MPS."""
     shape = L.shape
@@ -419,6 +454,12 @@ def unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
     return out.to(L.dtype).view(shape)
 
 
+@unit_tril_inv.register_fake
+def _unit_tril_inv_fake(L: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(L)
+
+
+@torch.library.custom_op("relp::mps_delta_lw", mutates_args=())
 def delta_lw(
     qk: torch.Tensor,
     kk: torch.Tensor,
@@ -446,6 +487,21 @@ def delta_lw(
         threads=(T, T, B * HV),
     )
     return L, W
+
+
+@delta_lw.register_fake
+def _delta_lw_fake(
+    qk: torch.Tensor,
+    kk: torch.Tensor,
+    gc: torch.Tensor,
+    beta: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, _, T, _ = qk.shape
+    HV = gc.shape[1]
+    return (
+        qk.new_empty((B, HV, T, T), dtype=torch.float32),
+        qk.new_empty((B, HV, T, T), dtype=torch.float32),
+    )
 
 
 # ------------------------------------------------------------ QK neurons' delta rule
@@ -619,7 +675,8 @@ def supports_delta_sides(dk: int, dv: int) -> bool:
     return 0 < dk <= 256 and 0 < dv <= 256
 
 
-def delta_sides(
+@torch.library.custom_op("relp::mps_delta_sides", mutates_args=())
+def _mps_delta_sides_op(
     k: torch.Tensor,
     q: torch.Tensor,
     v: torch.Tensor,
@@ -627,11 +684,10 @@ def delta_sides(
     decay: torch.Tensor,
     gate: torch.Tensor,
     eps: float,
-    s0: torch.Tensor | None = None,
-    keep: bool = False,
-    final: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
-    """Two-pass Metal Gated DeltaNet recurrence (zero atomics, deterministic)."""
+    s0: torch.Tensor | None,
+    keep: bool,
+    final: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     k, q, v, beta, decay, gate = (x.float().contiguous() for x in (k, q, v, beta, decay, gate))
     B, T, HK, DK = k.shape
     HV, DV = v.shape[2:]
@@ -640,10 +696,14 @@ def delta_sides(
     if B == 0 or T == 0:
         o_empty = torch.empty(B, T, HV, DV, device=v.device, dtype=torch.float32)
         rsq_empty = torch.empty(B, T, HK * DK, device=v.device, dtype=torch.float32)
-        u_empty = torch.empty(B, T, HV, DV, device=v.device, dtype=torch.float32) if keep else None
+        u_empty = (
+            torch.empty(B, T, HV, DV, device=v.device, dtype=torch.float32)
+            if keep
+            else v.new_empty(0, dtype=torch.float32)
+        )
         gr_empty = torch.empty(B, T, HV, DV, device=v.device, dtype=torch.float32)
         if not final:
-            sT_empty: torch.Tensor | None = None
+            sT_empty = v.new_empty(0, dtype=torch.float32)
         elif B == 0:
             sT_empty = torch.empty(0, HV, DK, DV, device=v.device, dtype=torch.float32)
         elif s0 is not None:
@@ -700,7 +760,54 @@ def delta_sides(
         group_size=(DK,),
     )
     rsq = rsq_vh.view(B, T, HK, HV // HK, DK).sum(3)
-    return o, rsq.view(B, T, HK * DK).sqrt(), u if keep else None, gr, sT if final else None
+    return (
+        o,
+        rsq.view(B, T, HK * DK).sqrt(),
+        u if keep else v.new_empty(0, dtype=torch.float32),
+        gr,
+        sT if final else v.new_empty(0, dtype=torch.float32),
+    )
+
+
+@_mps_delta_sides_op.register_fake
+def _mps_delta_sides_fake(
+    k: torch.Tensor,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    decay: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float,
+    s0: torch.Tensor | None,
+    keep: bool,
+    final: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, HK, DK = k.shape
+    HV, DV = v.shape[2:]
+    return (
+        v.new_empty((B, T, HV, DV), dtype=torch.float32),
+        v.new_empty((B, T, HK * DK), dtype=torch.float32),
+        v.new_empty((B, T, HV, DV), dtype=torch.float32) if keep else v.new_empty(0, dtype=torch.float32),
+        v.new_empty((B, T, HV, DV), dtype=torch.float32),
+        v.new_empty((B, HV, DK, DV), dtype=torch.float32) if final else v.new_empty(0, dtype=torch.float32),
+    )
+
+
+def delta_sides(
+    k: torch.Tensor,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    decay: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float,
+    s0: torch.Tensor | None = None,
+    keep: bool = False,
+    final: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+    """Two-pass Metal Gated DeltaNet recurrence (zero atomics, deterministic)."""
+    o, rsq, u, gr, sT = _mps_delta_sides_op(k, q, v, beta, decay, gate, float(eps), s0, bool(keep), bool(final))
+    return o, rsq, u if keep else None, gr, sT if final else None
 
 
 # ------------------------------------------------------------ dense MLP build_rows
@@ -839,6 +946,7 @@ def _build_rows_lib() -> Any:
     return torch.mps.compile_shader(_BUILD_ROWS_SRC)
 
 
+@torch.library.custom_op("relp::mps_build_rows", mutates_args=())
 def build_rows(
     wg: torch.Tensor,
     wu: torch.Tensor | None,
@@ -868,6 +976,17 @@ def build_rows(
     }[dt]
     fn(wg_c, wu_c, cg_c, cu_c, n2_c, out, F, n, D, flags, threads=(D, F))
     return out
+
+
+@build_rows.register_fake
+def _build_rows_fake(
+    wg: torch.Tensor,
+    wu: torch.Tensor | None,
+    cg: torch.Tensor,
+    cu: torch.Tensor | None,
+    n2_a: torch.Tensor | None,
+) -> torch.Tensor:
+    return wg.new_empty(wg.shape[0], cg.shape[0] * wg.shape[1])
 
 
 # ------------------------------------------------------------ fused _LooksSoftmaxFn quadrature reduction
@@ -1362,25 +1481,24 @@ def _broadcast_5d_strides(t: torch.Tensor | None) -> tuple[torch.Tensor | None, 
     return tc, sb, sk, sg, st
 
 
-def looks_softmax_quad(
+@torch.library.custom_op("relp::mps_looks_softmax_quad", mutates_args=())
+def _mps_looks_softmax_quad_op(
     sr0: torch.Tensor,
     gv0: torch.Tensor | None,
     pb: torch.Tensor | None,
     mask: torch.Tensor | None,
     nodes: torch.Tensor,
     weights: torch.Tensor,
-    *,
-    logit_softcap: float | None = None,
-    causal: bool = False,
-    sliding_window: int | None = None,
-    need_v: bool = True,
-    need_qk: bool = True,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Fused MPS row-wise Gauss-Legendre quadrature reduction for ``_LooksSoftmaxFn.backward``."""
+    logit_softcap: float | None,
+    causal: bool,
+    sliding_window: int | None,
+    need_v: bool,
+    need_qk: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
     sr0_c = sr0.float().contiguous()
     B, K_cnt, G_cnt, T, _ = sr0_c.shape
-    a_bar = torch.empty_like(sr0_c) if need_v else None
-    g_s = torch.empty_like(sr0_c) if need_qk else None
+    a_bar = torch.empty_like(sr0_c) if need_v else sr0_c.new_empty(0)
+    g_s = torch.empty_like(sr0_c) if need_qk else sr0_c.new_empty(0)
     R = B * K_cnt * G_cnt * T
     if R == 0 or T == 0 or (not need_v and not need_qk):
         return a_bar, g_s
@@ -1390,8 +1508,8 @@ def looks_softmax_quad(
     m_c, m_sb, m_sk, m_sg, m_st = _broadcast_5d_strides(mask)
     pb_buf = sr0_c if pb_c is None else pb_c
     m_buf = sr0_c if m_c is None else m_c
-    ab_buf = sr0_c if a_bar is None else a_bar
-    gs_buf = sr0_c if g_s is None else g_s
+    ab_buf = sr0_c if not need_v else a_bar
+    gs_buf = sr0_c if not need_qk else g_s
 
     sw = 0 if sliding_window is None else int(sliding_window)
     flags = (
@@ -1441,6 +1559,57 @@ def looks_softmax_quad(
         group_size=(tg,),
     )
     return a_bar, g_s
+
+
+@_mps_looks_softmax_quad_op.register_fake
+def _mps_looks_softmax_quad_fake(
+    sr0: torch.Tensor,
+    gv0: torch.Tensor | None,
+    pb: torch.Tensor | None,
+    mask: torch.Tensor | None,
+    nodes: torch.Tensor,
+    weights: torch.Tensor,
+    logit_softcap: float | None,
+    causal: bool,
+    sliding_window: int | None,
+    need_v: bool,
+    need_qk: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        sr0.new_empty(sr0.shape, dtype=torch.float32) if need_v else sr0.new_empty(0, dtype=torch.float32),
+        sr0.new_empty(sr0.shape, dtype=torch.float32) if need_qk else sr0.new_empty(0, dtype=torch.float32),
+    )
+
+
+def looks_softmax_quad(
+    sr0: torch.Tensor,
+    gv0: torch.Tensor | None,
+    pb: torch.Tensor | None,
+    mask: torch.Tensor | None,
+    nodes: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    logit_softcap: float | None = None,
+    causal: bool = False,
+    sliding_window: int | None = None,
+    need_v: bool = True,
+    need_qk: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Fused MPS row-wise Gauss-Legendre quadrature reduction for ``_LooksSoftmaxFn.backward``."""
+    a_bar, g_s = _mps_looks_softmax_quad_op(
+        sr0,
+        gv0,
+        pb,
+        mask,
+        nodes,
+        weights,
+        logit_softcap,
+        bool(causal),
+        sliding_window,
+        bool(need_v),
+        bool(need_qk),
+    )
+    return (a_bar if need_v else None), (g_s if need_qk else None)
 
 
 # ------------------------------------------------------------ fused attention softmax JVP / VJP
@@ -1762,6 +1931,7 @@ def _attn_softmax_stream_lib() -> Any:
     return torch.mps.compile_shader(_ATTN_SOFTMAX_STREAM_SRC)
 
 
+@torch.library.custom_op("relp::mps_attn_softmax_jvp", mutates_args=())
 def attn_softmax_jvp(
     ds1: torch.Tensor,
     ds2: torch.Tensor,
@@ -1814,6 +1984,19 @@ def attn_softmax_jvp(
     return out
 
 
+@attn_softmax_jvp.register_fake
+def _attn_softmax_jvp_fake(
+    ds1: torch.Tensor,
+    ds2: torch.Tensor,
+    p: torch.Tensor,
+    sf: torch.Tensor | None,
+    sf_scalar: float,
+    s0: int,
+) -> torch.Tensor:
+    return torch.empty_like(ds1)
+
+
+@torch.library.custom_op("relp::mps_attn_softmax_vjp", mutates_args=())
 def attn_softmax_vjp(
     gp_in: torch.Tensor,
     p: torch.Tensor,
@@ -1859,6 +2042,98 @@ def attn_softmax_vjp(
     return out
 
 
+@attn_softmax_vjp.register_fake
+def _attn_softmax_vjp_fake(
+    gp_in: torch.Tensor,
+    p: torch.Tensor,
+    sf: torch.Tensor | None,
+    sf_scalar: float,
+) -> torch.Tensor:
+    return torch.empty_like(gp_in)
+
+
+# ------------------------------------------------------------ MoE weighted gather-sum combine
+
+_MOE_COMBINE_SRC = (
+    _ATTN_FMT_HEADER
+    + r"""
+template <typename T>
+inline void moe_combine_impl(
+    device const int*   inv,
+    device const float* w,
+    device const T*     y,
+    device float*       out,
+    uint N, uint B, uint D, uint K,
+    uint3 gid)
+{
+    uint d = gid.x;
+    uint n = gid.y;
+    uint b = gid.z;
+    if (d >= D || n >= N || b >= B) return;
+    ulong uB = ulong(B);
+    ulong uD = ulong(D);
+    ulong uN = ulong(N);
+    ulong inv_base = ulong(n) * ulong(K);
+    ulong bd_off = ulong(b) * uD + ulong(d);
+    float acc = 0.0f;
+    for (uint s = 0u; s < K; ++s) {
+        ulong row = ulong(uint(inv[inv_base + ulong(s)]));
+        acc += Fmt<T>::load(y[row * uB * uD + bd_off]) * w[inv_base + ulong(s)];
+    }
+    out[(ulong(b) * uN + ulong(n)) * uD + ulong(d)] = acc;
+}
+
+#define DEFINE_MOE_COMBINE(NAME, T) \
+kernel void NAME( \
+    device const int* inv [[buffer(0)]], device const float* w [[buffer(1)]], \
+    device const T* y [[buffer(2)]], device float* out [[buffer(3)]], \
+    constant uint& N [[buffer(4)]], constant uint& B [[buffer(5)]], \
+    constant uint& D [[buffer(6)]], constant uint& K [[buffer(7)]], \
+    uint3 gid [[thread_position_in_grid]]) { \
+    moe_combine_impl<T>(inv, w, y, out, N, B, D, K, gid); \
+}
+
+DEFINE_MOE_COMBINE(moe_combine_bf16, ushort)
+DEFINE_MOE_COMBINE(moe_combine_fp16, half)
+DEFINE_MOE_COMBINE(moe_combine_fp32, float)
+"""
+)
+
+
+@functools.cache
+def _moe_combine_lib() -> Any:
+    return torch.mps.compile_shader(_MOE_COMBINE_SRC)
+
+
+@torch.library.custom_op("relp::mps_moe_combine", mutates_args=())
+def moe_combine(inv: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Weighted gather-sum over MoE slots on MPS, returning ``[b, N, D]`` FP32."""
+    N, K = int(inv.shape[0]), int(inv.shape[1])
+    b, D = int(y.shape[1]), int(y.shape[2])
+    out = torch.empty((b, N, D), device=y.device, dtype=torch.float32)
+    if N == 0 or b == 0 or D == 0:
+        return out
+    if K == 0:
+        out.zero_()
+        return out
+    inv_c = inv.to(torch.int32).contiguous()
+    w_c = w.float().contiguous()
+    y_c = y.contiguous()
+    lib = _moe_combine_lib()
+    fn = {
+        torch.bfloat16: lib.moe_combine_bf16,
+        torch.float16: lib.moe_combine_fp16,
+        torch.float32: lib.moe_combine_fp32,
+    }[y_c.dtype]
+    fn(inv_c, w_c, y_c, out, N, b, D, K, threads=(D, N, b))
+    return out
+
+
+@moe_combine.register_fake
+def _moe_combine_fake(inv: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    return y.new_empty((y.shape[1], inv.shape[0], y.shape[2]), dtype=torch.float32)
+
+
 __all__ = [
     "attn_softmax_jvp",
     "attn_softmax_vjp",
@@ -1867,6 +2142,7 @@ __all__ = [
     "delta_lw",
     "delta_sides",
     "looks_softmax_quad",
+    "moe_combine",
     "stats_and_hist",
     "supports_delta_sides",
     "unit_tril_inv",

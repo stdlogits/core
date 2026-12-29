@@ -16,14 +16,14 @@ import torch.nn.functional as F
 
 from relp._device import _cuda_sm_major, promote_work_dtype
 from relp.layers.deltanet import (
-    _decays,
+    _decays_local,
     _decays_vec,
     _delta_decay,
     _unit_tril_inv,
     _vec_apply,
     _vec_apply_t,
+    _vec_choose_leaf,
     _vec_gram,
-    _vec_span_is_safe,
 )
 from relp.layers.norms import CHUNK
 from relp.rules import HALF_RULE_BETA, RULES, Rules, _is_forward_ad_active, act_factor, apply_act, infer_act_name
@@ -73,43 +73,54 @@ class _GroupedLinearWorkFn(torch.autograd.Function):
         x: torch.Tensor,
         w: torch.Tensor,
         offs: torch.Tensor,
-        work: torch.dtype,
+        work: torch.dtype | tuple[torch.dtype, torch.dtype],
     ) -> torch.Tensor:
-        gemm_dt = w.dtype
+        if isinstance(work, tuple):
+            out_dt, gemm_dt = work
+        else:
+            out_dt = work
+            gemm_dt = out_dt if (w.device.type == "cpu" and w.dtype in (torch.bfloat16, torch.float16)) else w.dtype
         x_g = x.contiguous() if x.dtype == gemm_dt else x.to(gemm_dt).contiguous()
-        w_c = w.contiguous()
+        w_save = w.contiguous()
+        w_g = w_save if w_save.dtype == gemm_dt else w_save.to(gemm_dt)
         offs_c = offs.to(dtype=torch.int32).contiguous()
-        out = F.grouped_mm(x_g, w_c.transpose(1, 2), offs=offs_c)
+        out = F.grouped_mm(x_g, w_g.transpose(1, 2), offs=offs_c)
         ctx.x_dtype = x.dtype
+        ctx.w_dtype = w.dtype
         ctx.gemm_dt = gemm_dt
         ctx.w_needs_grad = w.requires_grad
         if w.requires_grad:
-            ctx.save_for_backward(w_c, offs_c, x_g)
+            ctx.save_for_backward(w_save, offs_c, x_g)
         else:
-            ctx.save_for_backward(w_c, offs_c)
-        return out if out.dtype == work else out.to(work)
+            ctx.save_for_backward(w_save, offs_c)
+        return out if out.dtype == out_dt else out.to(out_dt)
 
     @staticmethod
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+        if torch.is_grad_enabled():
+            raise RuntimeError(
+                "_GroupedLinearWorkFn does not support higher-order differentiation (create_graph=True)"
+            )
         gemm_dt: torch.dtype = ctx.gemm_dt
         if ctx.w_needs_grad:
-            w_c, offs_c, x_g = ctx.saved_tensors
+            w_save, offs_c, x_g = ctx.saved_tensors
         else:
-            w_c, offs_c = ctx.saved_tensors
+            w_save, offs_c = ctx.saved_tensors
             x_g = None
+        w_g = w_save if w_save.dtype == gemm_dt else w_save.to(gemm_dt)
         go_g = grad_out.contiguous() if grad_out.dtype == gemm_dt else grad_out.to(gemm_dt).contiguous()
         grad_x: torch.Tensor | None = None
         if ctx.needs_input_grad[0]:
-            gx = F.grouped_mm(go_g, w_c, offs=offs_c)
+            gx = F.grouped_mm(go_g, w_g, offs=offs_c)
             grad_x = gx if gx.dtype == ctx.x_dtype else gx.to(ctx.x_dtype)
         grad_w: torch.Tensor | None = None
         if ctx.needs_input_grad[1]:
             assert x_g is not None
             gw = F.grouped_mm(go_g.transpose(0, 1), x_g, offs=offs_c)
-            grad_w = gw if gw.dtype == w_c.dtype else gw.to(w_c.dtype)
+            grad_w = gw if gw.dtype == ctx.w_dtype else gw.to(ctx.w_dtype)
         return grad_x, grad_w, None, None
 
 
@@ -503,9 +514,11 @@ def _resolve_rope(
     sin: torch.Tensor | None,
     work: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    from_table = False
     if cos is not None and sin is not None:
         c, s = cos.to(work), sin.to(work)
     elif spec.rope_tables is not None:
+        from_table = True
         c, s = spec.rope_tables[0].to(device=x_ref.device, dtype=work), spec.rope_tables[1].to(device=x_ref.device, dtype=work)
     elif spec.rotary_fn is not None:
         pos = torch.arange(T, device=x_ref.device).unsqueeze(0)
@@ -520,12 +533,23 @@ def _resolve_rope(
     if c.ndim == 2:
         c, s = c.unsqueeze(0).unsqueeze(2), s.unsqueeze(0).unsqueeze(2)
     elif c.ndim == 3:
-        if c.shape[0] in (1, B) and c.shape[1] >= T:
-            c, s = c.unsqueeze(2), s.unsqueeze(2)
-        elif c.shape[0] >= T and c.shape[1] in (1, spec.n_heads, spec.n_kv_heads):
+        if from_table:
+            if c.shape[0] >= T and c.shape[1] in (1, spec.n_heads, spec.n_kv_heads):
+                c, s = c.unsqueeze(0), s.unsqueeze(0)
+            elif c.shape[0] in (1, B) and c.shape[1] >= T:
+                c, s = c.unsqueeze(2), s.unsqueeze(2)
+            else:
+                c, s = c.unsqueeze(0), s.unsqueeze(0)
+        elif (
+            c.shape[1] in (1, spec.n_heads, spec.n_kv_heads)
+            and c.shape[0] >= T
+            and not (c.shape[0] == B and c.shape[1] == T and T > 1)
+        ):
             c, s = c.unsqueeze(0), s.unsqueeze(0)
-        else:
+        elif c.shape[0] in (1, B) and c.shape[1] >= T:
             c, s = c.unsqueeze(2), s.unsqueeze(2)
+        else:
+            c, s = c.unsqueeze(0), s.unsqueeze(0)
     return c[:, :T], s[:, :T]
 
 
@@ -577,9 +601,10 @@ def relp_attention(
             return cached
 
         if spec.wqkv_layout == "chunked":
-            q_all, _, _ = _proj_wqkv(q_in).chunk(3, dim=-1)
-            _, k_all, _ = _proj_wqkv(k_in).chunk(3, dim=-1)
-            _, _, v_all = _proj_wqkv(xb).chunk(3, dim=-1)
+            qkv_splits = [Hq * hd, Hk * hd, Hk * hd]
+            q_all, _, _ = _proj_wqkv(q_in).split(qkv_splits, dim=-1)
+            _, k_all, _ = _proj_wqkv(k_in).split(qkv_splits, dim=-1)
+            _, _, v_all = _proj_wqkv(xb).split(qkv_splits, dim=-1)
             q = q_all.view(B, T, Hq, hd)
             k = k_all.view(B, T, Hk, hd)
             v = v_all.view(B, T, Hk, hd)
@@ -627,49 +652,71 @@ def relp_attention(
     k = _apply_rope(k, c_tab, s_tab).transpose(1, 2)  # [B, Hk, T, hd]
     v = v.transpose(1, 2)  # [B, Hk, T, hd]
 
-    if g > 1:
-        qg = q.view(B, Hk, g, T, hd)
-        scores = torch.matmul(qg, k.unsqueeze(2).transpose(-1, -2)) * spec.scaling  # [B, Hk, g, T, T]
+    use_sdpa = (
+        spec.logit_softcap is None
+        and spec.pos_bias is None
+        and spec.sliding_window is None
+        and mask is None
+        and T > 0
+        and not _is_forward_ad_active(q, k, v)
+    )
+    if use_sdpa:
+        o = (
+            F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                is_causal=spec.causal,
+                scale=spec.scaling,
+                enable_gqa=(g > 1),
+            )
+            .transpose(1, 2)
+            .reshape(B, T, Hq * hd)
+        )
     else:
-        scores = torch.matmul(q, k.transpose(-1, -2)) * spec.scaling  # [B, Hq, T, T]
-    if spec.logit_softcap is not None:
-        cap = spec.logit_softcap
-        scores = cap * torch.tanh(scores / cap)
-    if spec.pos_bias is not None:
-        pb = spec.pos_bias.to(work)
-        if pb.ndim == 3:
-            pb = pb.unsqueeze(0)
-        pb = pb[:, :, :T, :T]
         if g > 1:
-            pb = pb.unsqueeze(2) if pb.shape[1] == 1 else pb.view(pb.shape[0], Hk, g, T, T)
-        scores = scores + pb
-
-    if mask is not None:
-        m_use = mask
-        if g > 1:
-            if m_use.ndim == 4:
-                m_use = m_use.unsqueeze(2) if m_use.shape[1] == 1 else m_use.view(m_use.shape[0], Hk, g, T, T)
-            elif m_use.ndim == 3:
-                m_use = m_use[:, None, None]
-        elif m_use.ndim == 3:
-            m_use = m_use[:, None]
-        if m_use.dtype == torch.bool:
-            scores = scores.masked_fill(~m_use, float("-inf"))
+            qg = q.view(B, Hk, g, T, hd)
+            scores = torch.matmul(qg, k.unsqueeze(2).transpose(-1, -2)) * spec.scaling  # [B, Hk, g, T, T]
         else:
-            scores = scores + m_use.to(work)
-    else:
-        t_idx = torch.arange(T, device=xb.device)[:, None]
-        s_idx = torch.arange(T, device=xb.device)[None, :]
-        if spec.causal:
-            scores = scores.masked_fill(s_idx > t_idx, float("-inf"))
-        if spec.sliding_window is not None:
-            scores = scores.masked_fill(s_idx <= t_idx - spec.sliding_window, float("-inf"))
+            scores = torch.matmul(q, k.transpose(-1, -2)) * spec.scaling  # [B, Hq, T, T]
+        if spec.logit_softcap is not None:
+            cap = spec.logit_softcap
+            scores = cap * torch.tanh(scores / cap)
+        if spec.pos_bias is not None:
+            pb = spec.pos_bias.to(work)
+            if pb.ndim == 3:
+                pb = pb.unsqueeze(0)
+            pb = pb[:, :, :T, :T]
+            if g > 1:
+                pb = pb.unsqueeze(2) if pb.shape[1] == 1 else pb.view(pb.shape[0], Hk, g, T, T)
+            scores = scores + pb
 
-    probs = torch.softmax(scores, dim=-1)
-    if g > 1:
-        o = torch.matmul(probs, v.unsqueeze(2)).reshape(B, Hq, T, hd).transpose(1, 2).reshape(B, T, Hq * hd)
-    else:
-        o = torch.matmul(probs, v).transpose(1, 2).reshape(B, T, Hq * hd)
+        if mask is not None:
+            m_use = mask
+            if g > 1:
+                if m_use.ndim == 4:
+                    m_use = m_use.unsqueeze(2) if m_use.shape[1] == 1 else m_use.view(m_use.shape[0], Hk, g, T, T)
+                elif m_use.ndim == 3:
+                    m_use = m_use[:, None, None]
+            elif m_use.ndim == 3:
+                m_use = m_use[:, None]
+            if m_use.dtype == torch.bool:
+                scores = scores.masked_fill(~m_use, float("-inf"))
+            else:
+                scores = scores + m_use.to(work)
+        else:
+            t_idx = torch.arange(T, device=xb.device)[:, None]
+            s_idx = torch.arange(T, device=xb.device)[None, :]
+            if spec.causal:
+                scores = scores.masked_fill(s_idx > t_idx, float("-inf"))
+            if spec.sliding_window is not None:
+                scores = scores.masked_fill(s_idx <= t_idx - spec.sliding_window, float("-inf"))
+
+        probs = torch.softmax(scores, dim=-1)
+        if g > 1:
+            o = torch.matmul(probs, v.unsqueeze(2)).reshape(B, Hq, T, hd).transpose(1, 2).reshape(B, T, Hq * hd)
+        else:
+            o = torch.matmul(probs, v).transpose(1, 2).reshape(B, T, Hq * hd)
     if gate is not None:
         o = o * torch.sigmoid(gate)
     out = _linear_work(o, spec.wo, spec.bo, work).to(xb.dtype)
@@ -700,6 +747,7 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
         v: torch.Tensor,
         g: torch.Tensor,
         beta: torch.Tensor,
+        lower_bound: float | None = None,
     ) -> torch.Tensor:
         # q, k: [B, Hv, T, dk]; v: [B, Hv, T, dv]; g: [B, Hv, T] or [B, Hv, T, dk]; beta: [B, Hv, T]
         B, hv, T, dk = q.shape
@@ -720,10 +768,17 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
         n = tp // CHUNK
         pad_t = tp - T
 
-        qf = F.pad(q.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
-        kf = F.pad(k.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
-        vf = F.pad(v.detach().reshape(BH, T, dv), (0, 0, 0, pad_t))
-        bf = F.pad(beta.detach().reshape(BH, T), (0, pad_t))
+        qf_raw = q.detach().reshape(BH, T, dk)
+        kf_raw = k.detach().reshape(BH, T, dk)
+        vf_raw = v.detach().reshape(BH, T, dv)
+        bf_raw = beta.detach().reshape(BH, T)
+        if pad_t:
+            qf = F.pad(qf_raw, (0, 0, 0, pad_t))
+            kf = F.pad(kf_raw, (0, 0, 0, pad_t))
+            vf = F.pad(vf_raw, (0, 0, 0, pad_t))
+            bf = F.pad(bf_raw, (0, pad_t))
+        else:
+            qf, kf, vf, bf = qf_raw, kf_raw, vf_raw, bf_raw
         qc = qf.unflatten(1, (n, CHUNK))
         kc = kf.unflatten(1, (n, CHUNK))
         vc = vf.unflatten(1, (n, CHUNK))
@@ -731,22 +786,36 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
         eye = torch.eye(CHUNK, device=q.device, dtype=q.dtype)
 
         if vec:
-            gf = F.pad(g.detach().reshape(BH, T, dk), (0, 0, 0, pad_t))
-            gc = gf.cumsum(dim=1)
-            gc_c = gc.unflatten(1, (n, CHUNK))
-            safe = _vec_span_is_safe(gc_c)
-            ctx.vec_safe = safe
+            gf_raw = g.detach().reshape(BH, T, dk)
+            if gf_raw.dtype == torch.float32:
+                gf_raw = gf_raw.clamp_min(-105.0)
+            gf = F.pad(gf_raw, (0, 0, 0, pad_t)) if pad_t else gf_raw
+            gc_c = gf.unflatten(1, (n, CHUNK)).cumsum(dim=2)
+            gc = gc_c.flatten(1, 2)
+            leaf = _vec_choose_leaf(gc_c, lower_bound=lower_bound, max_leaf=CHUNK)
+            ctx.vec_leaf = leaf
             qd, kd, cd = _decays_vec(gc)
-            kkd = _vec_gram(kc, kc, gc_c, strict=True, safe_span=safe)
-            qkd = _vec_gram(qc, kc, gc_c, strict=False, safe_span=safe)
+            if leaf >= CHUNK:
+                mid = 0.5 * (gc_c[..., :1, :] + gc_c[..., -1:, :])
+                e_pos = (gc_c - mid).exp()
+                e_neg = e_pos.reciprocal()
+                kc_neg_t = (kc * e_neg).mT
+                kkd = ((kc * e_pos) @ kc_neg_t).tril(-1)
+                qkd = ((qc * e_pos) @ kc_neg_t).tril(0)
+            else:
+                kkd = _vec_gram(kc, kc, gc_c, strict=True, leaf=leaf)
+                qkd = _vec_gram(qc, kc, gc_c, strict=False, leaf=leaf)
             k_qd = kc * qd
             q_qd = qc * qd
             k_kd_t = (kc * kd).mT
         else:
-            gf = F.pad(g.detach().reshape(BH, T), (0, pad_t))
-            gc = gf.cumsum(dim=-1)
-            ctx.vec_safe = True
-            dec, qd, kd, cd = _decays(gc)
+            gf_raw = g.detach().reshape(BH, T)
+            if gf_raw.dtype == torch.float32:
+                gf_raw = gf_raw.clamp_min(-105.0)
+            gf = F.pad(gf_raw, (0, pad_t)) if pad_t else gf_raw
+            gc = gf.unflatten(1, (n, CHUNK)).cumsum(dim=2).flatten(1, 2)
+            ctx.vec_leaf = CHUNK
+            dec, qd, kd, cd = _decays_local(gc)
             kkd = ((kc @ kc.mT) * dec).tril(-1)
             qkd = (qc @ kc.mT) * dec
             k_qd = kc * qd[..., None]
@@ -784,7 +853,19 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_out: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        None,
+    ]:
+        if torch.is_grad_enabled():
+            raise RuntimeError(
+                "_ChunkedDeltaRuleFn does not support higher-order differentiation (create_graph=True); "
+                "use torch.autograd.forward_ad / torch.func.jvp for forward-mode derivatives"
+            )
         T: int = ctx.T
         B: int = ctx.B
         hv: int = ctx.hv
@@ -799,6 +880,7 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
                 grad_out.new_zeros((B, hv, 0, dv)) if ctx.needs_input_grad[2] else None,
                 grad_out.new_zeros(g_shape) if ctx.needs_input_grad[3] else None,
                 grad_out.new_zeros((B, hv, 0)) if ctx.needs_input_grad[4] else None,
+                None,
             )
         qf, kf, u_pad, vmc_pad, bf, gc, tinv, qkd = ctx.saved_tensors
         BH, tp, dk = qf.shape
@@ -807,7 +889,8 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
         pad_t = tp - T
 
         with torch.no_grad():
-            go_pad = F.pad(grad_out.reshape(BH, T, dv), (0, 0, 0, pad_t))
+            go_raw = grad_out.reshape(BH, T, dv)
+            go_pad = F.pad(go_raw, (0, 0, 0, pad_t)) if pad_t else go_raw
             qc = qf.unflatten(1, (n, CHUNK))
             kc = kf.unflatten(1, (n, CHUNK))
             uc = u_pad.unflatten(1, (n, CHUNK))
@@ -823,41 +906,97 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
             gdgc_list: list[torch.Tensor | None] = [None] * n
 
             if vec:
-                safe: bool = ctx.vec_safe
+                leaf: int = ctx.vec_leaf
+                HALF = CHUNK // 2
                 gc_c = gc.unflatten(1, (n, CHUNK))
                 qd, kd, cd = _decays_vec(gc)
                 k_qd = kc * qd
                 k_kd = kc * kd
                 q_qd = qc * qd
-                k_kd_t_u = k_kd.mT @ uc
                 hku_list = [qf.new_zeros((BH, dk, dv))]
                 for c in range(n - 1):
-                    hku_list.append(cd[:, c, :, None] * hku_list[-1] + k_kd_t_u[:, c])
+                    hku_list.append(cd[:, c, :, None] * hku_list[-1] + k_kd[:, c].mT @ uc[:, c])
 
+                p_all = goc @ uc.mT
                 qkd_t_go = qkd.mT @ goc
                 q_qd_t_go = q_qd.mT @ goc
+                if leaf >= CHUNK:
+                    mid = 0.5 * (gc_c[..., :1, :] + gc_c[..., -1:, :])
+                    e_pos = (gc_c - mid).exp()
+                    e_neg = e_pos.reciprocal()
+                    k_neg = kc * e_neg
+                    q_pos = qc * e_pos
+                    k_pos = kc * e_pos
+                    p_tril = p_all.tril(0)
+                    p_k = e_pos * (p_tril @ k_neg)
+                    p_t_q = e_neg * (p_tril.mT @ q_pos)
+                    ep2 = en2 = e_l = e_r = k_en2 = k_ep2 = k_el = k_er = None
+                elif leaf == HALF:
+                    gc_2 = gc_c.view(BH, n, 2, HALF, dk)
+                    mid2 = 0.5 * (gc_2[..., :1, :] + gc_2[..., -1:, :])
+                    ep2 = (gc_2 - mid2).exp()
+                    en2 = ep2.reciprocal()
+                    g_piv = gc_2[:, :, 0, -1:, :]
+                    e_l = (g_piv - gc_2[:, :, 0]).exp()
+                    e_r = (gc_2[:, :, 1] - g_piv).exp()
+                    qc_2 = qc.view(BH, n, 2, HALF, dk)
+                    kc_2 = kc.view(BH, n, 2, HALF, dk)
+                    k_en2 = kc_2 * en2
+                    k_ep2 = kc_2 * ep2
+                    q_ep2 = qc_2 * ep2
+                    k_el = kc_2[:, :, 0] * e_l
+                    k_er = kc_2[:, :, 1] * e_r
+                    q_er = qc_2[:, :, 1] * e_r
+                    p_d = torch.stack((p_all[:, :, :HALF, :HALF].tril(0), p_all[:, :, HALF:, HALF:].tril(0)), dim=2)
+                    p_10 = p_all[:, :, HALF:, :HALF]
+                    pk_d = ep2 * (p_d @ k_en2)
+                    pk_rl = e_r * (p_10 @ k_el)
+                    p_k = torch.cat((pk_d[:, :, 0], pk_d[:, :, 1] + pk_rl), dim=2)
+                    ptq_d = en2 * (p_d.mT @ q_ep2)
+                    ptq_rl = e_l * (p_10.mT @ q_er)
+                    p_t_q = torch.cat((ptq_d[:, :, 0] + ptq_rl, ptq_d[:, :, 1]), dim=2)
+                    e_pos = e_neg = k_neg = k_pos = None
+                else:
+                    e_pos = e_neg = k_neg = k_pos = None
+                    ep2 = en2 = e_l = e_r = k_en2 = k_ep2 = k_el = k_er = None
+                    p_k = _vec_apply(p_all, kc, gc_c, strict=False, leaf=leaf)
+                    p_t_q = _vec_apply_t(p_all, qc, gc_c, strict=False, leaf=leaf)
+
                 for c in reversed(range(n)):
                     q_c, k_c, u_c, b_c = qc[:, c], kc[:, c], uc[:, c], bc[:, c]
                     qd_c, kd_c = qd[:, c], kd[:, c]
-                    gc_cc = gc_c[:, c]
                     hku_c = hku_list[c]
 
                     rhs = qkd_t_go[:, c] + k_kd[:, c] @ A
                     gr = tinv[:, c].mT @ rhs
                     gbl = -b_c[..., None] * gr
-                    p_c = goc[:, c] @ u_c.mT
                     pb_c = gbl @ u_c.mT
-                    gq_c = _vec_apply(p_c, k_c, gc_cc, strict=False, safe_span=safe) + (
-                        goc[:, c] @ hku_c.mT
-                    ) * qd_c
-                    gkh_c = _vec_apply(pb_c, k_c, gc_cc, strict=True, safe_span=safe) + (
-                        gbl @ hku_c.mT
-                    ) * qd_c
-                    gkt_c = (
-                        _vec_apply_t(p_c, q_c, gc_cc, strict=False, safe_span=safe)
-                        + _vec_apply_t(pb_c, k_c, gc_cc, strict=True, safe_span=safe)
-                        + (u_c @ A.mT) * kd_c
-                    )
+                    gq_c = p_k[:, c] + (goc[:, c] @ hku_c.mT) * qd_c
+                    if leaf >= CHUNK:
+                        assert e_pos is not None and e_neg is not None
+                        assert k_neg is not None and k_pos is not None
+                        pb_m = pb_c.tril(-1)
+                        gkh_c = e_pos[:, c] * (pb_m @ k_neg[:, c]) + (gbl @ hku_c.mT) * qd_c
+                        gkt_c = p_t_q[:, c] + e_neg[:, c] * (pb_m.mT @ k_pos[:, c]) + (u_c @ A.mT) * kd_c
+                    elif leaf == HALF:
+                        assert ep2 is not None and en2 is not None and e_l is not None and e_r is not None
+                        assert k_en2 is not None and k_ep2 is not None and k_el is not None and k_er is not None
+                        pb_d = torch.stack((pb_c[:, :HALF, :HALF].tril(-1), pb_c[:, HALF:, HALF:].tril(-1)), dim=1)
+                        pb_10 = pb_c[:, HALF:, :HALF]
+                        gkh_d = ep2[:, c] * (pb_d @ k_en2[:, c])
+                        gkh_rl = e_r[:, c] * (pb_10 @ k_el[:, c])
+                        gkh_c = torch.cat((gkh_d[:, 0], gkh_d[:, 1] + gkh_rl), dim=1) + (gbl @ hku_c.mT) * qd_c
+                        gkt_d = en2[:, c] * (pb_d.mT @ k_ep2[:, c])
+                        gkt_rl = e_l[:, c] * (pb_10.mT @ k_er[:, c])
+                        gkt_c = p_t_q[:, c] + torch.cat((gkt_d[:, 0] + gkt_rl, gkt_d[:, 1]), dim=1) + (u_c @ A.mT) * kd_c
+                    else:
+                        gc_cc = gc_c[:, c]
+                        gkh_c = _vec_apply(pb_c, k_c, gc_cc, strict=True, leaf=leaf) + (gbl @ hku_c.mT) * qd_c
+                        gkt_c = (
+                            p_t_q[:, c]
+                            + _vec_apply_t(pb_c, k_c, gc_cc, strict=True, leaf=leaf)
+                            + (u_c @ A.mT) * kd_c
+                        )
                     gk_c = gkh_c + gkt_c
                     gdgc_c = gq_c * q_c + (gkh_c - gkt_c) * k_c
                     gv_c = b_c[..., None] * gr
@@ -874,15 +1013,14 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
                 gdgc = torch.stack(cast(list[torch.Tensor], gdgc_list), dim=1).flatten(1, 2)[:, :T]
                 gg = gdgc.flip(1).cumsum(dim=1).flip(1).view(B, hv, T, dk)
             else:
-                dec, qd, kd, cd = _decays(gc)
+                dec, qd, kd, cd = _decays_local(gc)
                 # Recompute chunk-start states hku transiently without allocating full [BH, n, dk, dv] D_chunk.
                 k_qd = kc * qd[..., None]
                 k_kd = kc * kd[..., None]
                 q_qd = qc * qd[..., None]
-                k_kd_t_u = k_kd.mT @ uc
                 hku_list = [qf.new_zeros((BH, dk, dv))]
                 for c in range(n - 1):
-                    hku_list.append(cd[:, c, None, None] * hku_list[-1] + k_kd_t_u[:, c])
+                    hku_list.append(cd[:, c, None, None] * hku_list[-1] + k_kd[:, c].mT @ uc[:, c])
 
                 p_all = (goc @ uc.mT) * dec
                 p_k = p_all @ kc
@@ -932,6 +1070,7 @@ class _ChunkedDeltaRuleFn(torch.autograd.Function):
             gv if ctx.needs_input_grad[2] else None,
             gg if ctx.needs_input_grad[3] else None,
             gb if ctx.needs_input_grad[4] else None,
+            None,
         )
 
 
@@ -993,6 +1132,7 @@ def relp_deltanet(
                 v.transpose(1, 2),
                 g.transpose(1, 2),
                 beta.transpose(1, 2),
+                spec.decay_lower_bound,
             ),
         )
         o = o_h.transpose(1, 2)
@@ -1066,30 +1206,44 @@ def relp_moe(
         top_w = top_w / top_w.sum(dim=-1, keepdim=True)
 
     if BT == 0:
-        out = xf.new_zeros((0, D))
+        out = xf.sum(dim=-1, keepdim=True).expand(0, D)
     else:
         E = spec.num_experts
         k = spec.top_k
         flat_idx = top_idx.reshape(-1)
         order = torch.argsort(flat_idx, stable=True)
-        inv_order = torch.empty_like(order)
-        inv_order[order] = torch.arange(order.numel(), device=order.device)
-        x_ord = xf[order // k]
-        w_ord = top_w.reshape(-1)[order]
-        if (
-            not _is_forward_ad_active(x_ord, w_ord, spec.gate_up_proj, spec.down_proj)
+        pos_ord = order // k
+        x_ord = xf.index_select(0, pos_ord)
+        w_ord = top_w.reshape(-1).index_select(0, order)
+        fw_ad = _is_forward_ad_active(x_ord, w_ord, spec.gate_up_proj, spec.down_proj)
+        can_promote_gmm = (
+            not fw_ad
+            and not xf.is_cuda
+            and spec.gate_up_proj.dtype in (torch.bfloat16, torch.float16)
+            and spec.gate_up_proj.dtype == spec.down_proj.dtype
+            and (spec.gate_up_proj.numel() + spec.down_proj.numel()) <= 64_000_000
+            and _grouped_mm_compatible(xf, spec.gate_up_proj, spec.down_proj)
+        )
+        use_gmm_native = (
+            not fw_ad
             and spec.gate_up_proj.dtype == work
             and spec.down_proj.dtype == work
             and _grouped_mm_compatible(xf, spec.gate_up_proj, spec.down_proj)
-        ):
-            offs = torch.bincount(flat_idx, minlength=E).cumsum(0).to(torch.int32)
-            gu = cast(torch.Tensor, _GroupedLinearWorkFn.apply(x_ord, spec.gate_up_proj, offs, work))
+        )
+        if use_gmm_native or can_promote_gmm:
+            gmm_work: torch.dtype | tuple[torch.dtype, torch.dtype] = work if use_gmm_native else (work, work)
+            counts_t = torch.zeros(E, device=flat_idx.device, dtype=torch.int32)
+            counts_t.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.int32))
+            offs = counts_t.cumsum(0, dtype=torch.int32)
+            gu = cast(torch.Tensor, _GroupedLinearWorkFn.apply(x_ord, spec.gate_up_proj, offs, gmm_work))
             gate, up = gu.chunk(2, dim=-1)
             h = _relp_gated_half(gate, up, spec.act_name, work, rules)
-            eo = cast(torch.Tensor, _GroupedLinearWorkFn.apply(h, spec.down_proj, offs, work))
-            out = (eo * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
+            eo = cast(torch.Tensor, _GroupedLinearWorkFn.apply(h, spec.down_proj, offs, gmm_work))
+            out = eo.new_zeros((BT, D)).index_add(0, pos_ord, eo * w_ord[:, None])
         else:
-            counts: list[int] = torch.bincount(flat_idx, minlength=E).tolist()
+            counts_t = torch.zeros(E, device=flat_idx.device, dtype=torch.int32)
+            counts_t.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.int32))
+            counts: list[int] = counts_t.tolist()
             active: list[tuple[int, int, int]] = []
             gu_parts: list[torch.Tensor] = []
             start = 0
@@ -1104,7 +1258,8 @@ def relp_moe(
             gate, up = gu.chunk(2, dim=-1)
             h = _relp_gated_half(gate, up, spec.act_name, work, rules)
             eo_parts = [_linear_work(h[s:e_end], spec.down_proj[e], None, work) for e, s, e_end in active]
-            out = (torch.cat(eo_parts, dim=0) * w_ord[:, None])[inv_order].view(BT, k, D).sum(dim=1)
+            eo_all = torch.cat(eo_parts, dim=0)
+            out = eo_all.new_zeros((BT, D)).index_add(0, pos_ord, eo_all * w_ord[:, None])
 
     if spec.shared_expert is not None:
         sh = relp_swiglu(xf, spec.shared_expert, rules=rules)
@@ -1185,8 +1340,13 @@ def relp_forward_spec(
     work = promote_work_dtype(h.dtype)
     h = h.to(work)
 
-    is_bar = spec.readout_router is not None or any(
-        b.attn_router is not None or b.mlp_router is not None for b in spec.blocks
+    is_bar = (
+        spec.routing_block_size > 0
+        or spec.readout_router is not None
+        or any(
+            b.opens_cell or b.closes_cell or b.attn_router is not None or b.mlp_router is not None
+            for b in spec.blocks
+        )
     )
     bank: list[torch.Tensor] = [h] if is_bar else []
     partial: torch.Tensor | None = None
@@ -1197,10 +1357,11 @@ def relp_forward_spec(
         blk = blk[:, :T].to(device=h.device, dtype=torch.bool)
         both_mask = blk[:, None, :, None] & blk[:, None, None, :]  # [B, 1, T, T]
 
-    t_idx = torch.arange(T, device=h.device)[:, None]
-    s_idx = torch.arange(T, device=h.device)[None, :]
-    causal_base = s_idx <= t_idx
+    t_idx: torch.Tensor | None = None
+    s_idx: torch.Tensor | None = None
+    causal_base: torch.Tensor | None = None
     mask_cache: dict[tuple[bool, int | None], torch.Tensor] = {}
+    rope_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
 
     for blk_spec in spec.blocks:
         i = blk_spec.layer_idx
@@ -1216,16 +1377,28 @@ def relp_forward_spec(
 
         if blk_spec.mixer is not None:
             x1 = relp_norm(h_a, blk_spec.n1, rules=rules)
-            scores_x1 = relp_norm(h_a, blk_spec.n1, rules="standard") if (rules == "relp" and blk_spec.n1 is not None) else x1
             if isinstance(blk_spec.mixer, DeltaNetSpec):
+                scores_x1 = (
+                    relp_norm(h_a, blk_spec.n1, rules="standard") if (rules == "relp" and blk_spec.n1 is not None) else x1
+                )
                 a = relp_deltanet(x1, blk_spec.mixer, scores_x=scores_x1, rules=rules)
             else:
                 at = blk_spec.mixer
+                need_scores_x1 = (
+                    rules == "relp"
+                    and blk_spec.n1 is not None
+                    and (at.q_norm is None or at.k_norm is None or at.is_gated)
+                )
+                scores_x1 = relp_norm(h_a, blk_spec.n1, rules="standard") if need_scores_x1 else x1
                 mask: torch.Tensor | None = None
-                if at.causal or at.sliding_window is not None or both_mask is not None:
+                if at.sliding_window is not None or both_mask is not None:
                     mkey = (at.causal, at.sliding_window)
                     mask = mask_cache.get(mkey)
                     if mask is None:
+                        if t_idx is None or s_idx is None or causal_base is None:
+                            t_idx = torch.arange(T, device=h.device)[:, None]
+                            s_idx = torch.arange(T, device=h.device)[None, :]
+                            causal_base = s_idx <= t_idx
                         if both_mask is not None:
                             vis = (
                                 causal_base.unsqueeze(0).unsqueeze(0).expand(B, 1, T, T)
@@ -1243,7 +1416,16 @@ def relp_forward_spec(
                             vis = vis & (s_idx > t_idx - at.sliding_window)
                         mask_cache[mkey] = vis
                         mask = vis
-                a = relp_attention(x1, at, scores_x=scores_x1, mask=mask, rules=rules)
+                cos_at: torch.Tensor | None = None
+                sin_at: torch.Tensor | None = None
+                if at.rope_tables is None and at.rotary_fn is not None:
+                    rkey = (id(at.rotary_fn), at.head_dim)
+                    cached_rope = rope_cache.get(rkey)
+                    if cached_rope is None:
+                        cached_rope = _resolve_rope(at, x1, T, None, None, work)
+                        rope_cache[rkey] = cached_rope
+                    cos_at, sin_at = cached_rope
+                a = relp_attention(x1, at, scores_x=scores_x1, cos=cos_at, sin=sin_at, mask=mask, rules=rules)
             if blk_spec.post1 is not None:
                 a = relp_norm(a, blk_spec.post1, rules=rules)
             if isinstance(blk_spec.attn_gain, torch.Tensor):

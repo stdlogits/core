@@ -15,6 +15,7 @@ from relp.layers.norms import (
     DeltaNet,
     _lin,
     _lin8,
+    _lin_t,
     cuda_kernels,
     mps_kernels,
 )
@@ -41,7 +42,7 @@ def _unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
     if L.dtype == torch.float32:
         if cuda_kernels.available() and L.is_cuda:
             return cuda_kernels.unit_tril_inv(L)
-        if L.is_mps and mps_kernels.available():
+        if L.is_mps and mps_kernels.available() and int(L.shape[-1]) > 64:
             return mps_kernels.unit_tril_inv(L)
     T = L.shape[-1]
     eye = torch.eye(T, device=L.device, dtype=L.dtype).expand_as(L)
@@ -131,6 +132,8 @@ def _delta_decay(
     - Scalar (``vector_decay=False``): ``a_raw [..., hv] -> g [..., hv], dga [..., hv]``.
     - Vector (``vector_decay=True``): ``a_raw [..., hv * dk] -> g [..., hv, dk], dga [..., hv, dk]``.
     """
+    if lower_bound is not None and not (float("-inf") < lower_bound < 0.0):
+        raise ValueError(f"decay_lower_bound must be a finite negative float, got {lower_bound}")
     if vector_decay:
         a_4d = a_raw.unflatten(-1, (hv, dk))
         a_exp = A_log.to(work).reshape(hv, 1).exp()
@@ -170,61 +173,81 @@ def _decays(gc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor,
     return dec, (g - prev[..., None]).exp(), (end[..., None] - g).exp(), (end - prev).exp()
 
 
-def _decays_vec(gc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Per-chunk vector decay factors ``(qd, kd, cd)`` from ``gc`` ``[BHv, Tp, dk]``."""
-    hv, tp, dk = gc.shape
-    g = gc.view(hv, tp // CHUNK, CHUNK, dk)
+def _decays_local(gc_local: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-chunk decay factors from chunk-local cumulative log decay ``gc_local`` ``[BHv, Tp]``."""
+    hv = gc_local.shape[0]
+    g = gc_local.view(hv, -1, CHUNK)
+    end = g[..., -1]
+    lower = torch.ones(CHUNK, CHUNK, dtype=torch.bool, device=gc_local.device).tril()
+    dec = (g[..., :, None] - g[..., None, :]).masked_fill(~lower, float("-inf")).exp()
+    return dec, g.exp(), (end[..., None] - g).exp(), end.exp()
+
+
+def _decays_vec(gc_local: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-chunk vector decay factors ``(qd, kd, cd)`` from chunk-local cumulative log-decay ``gc_local`` ``[BHv, Tp, dk]``."""
+    hv, tp, dk = gc_local.shape
+    g = gc_local.view(hv, tp // CHUNK, CHUNK, dk)
     end = g[:, :, -1, :]  # [BHv, n, dk]
-    prev = F.pad(end[:, :-1, :], (0, 0, 1, 0))  # [BHv, n, dk]
-    qd = (g - prev[:, :, None, :]).exp()  # [BHv, n, C, dk]
+    qd = g.exp()  # [BHv, n, C, dk]
     kd = (end[:, :, None, :] - g).exp()  # [BHv, n, C, dk]
-    cd = (end - prev).exp()  # [BHv, n, dk]
+    cd = end.exp()  # [BHv, n, dk]
     return qd, kd, cd
 
 
-def _vec_span_is_safe(G: torch.Tensor) -> bool:
-    """Whether ``G`` ``[..., C, dk]`` fits inside midpoint FP32/FP64 exp range without overflow."""
-    if G.shape[-2] <= 2 or G.numel() == 0:
-        return True
-    if torch.compiler.is_compiling():
-        return False
-    limit = 1200.0 if G.dtype == torch.float64 else _VEC_SAFE_SPAN
-    span = (G.amax(dim=-2) - G.amin(dim=-2)).amax()
-    return bool(float(span.item()) <= limit)
+def _vec_choose_leaf(
+    G: torch.Tensor,
+    *,
+    lower_bound: float | None = None,
+    max_leaf: int = 64,
+) -> int:
+    """Choose the largest power-of-2 leaf block size (or ``C``) safe for midpoint ``exp`` on ``G`` ``[..., C, dk]``.
 
-
-def _vec_gram_rec(
-    a: torch.Tensor, b: torch.Tensor, G: torch.Tensor, *, strict: bool
-) -> torch.Tensor:
+    Requires ``G`` to be monotonically non-increasing along ``-2`` (guaranteed for ``g <= 0``).
+    Uses static lower-bound arithmetic (zero host sync) when ``lower_bound`` is provided,
+    returns ``2`` under ``torch.compile`` when unbounded, and otherwise checks O(1) endpoint
+    spans in a single batched host transfer.
+    """
     C = int(G.shape[-2])
-    if C == 0:
-        lead = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2], G.shape[:-2])
-        return a.new_zeros((*lead, 0, 0))
-    if C == 1:
-        if strict:
-            lead = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2], G.shape[:-2])
-            return a.new_zeros((*lead, 1, 1))
-        return (a * b).sum(dim=-1, keepdim=True)
-    if C == 2:
-        m10 = (a[..., 1, :] * b[..., 0, :] * (G[..., 1, :] - G[..., 0, :]).exp()).sum(dim=-1)
-        z = torch.zeros_like(m10)
-        if strict:
-            return torch.stack((torch.stack((z, z), dim=-1), torch.stack((m10, z), dim=-1)), dim=-2)
-        m00 = (a[..., 0, :] * b[..., 0, :]).sum(dim=-1)
-        m11 = (a[..., 1, :] * b[..., 1, :]).sum(dim=-1)
-        return torch.stack((torch.stack((m00, z), dim=-1), torch.stack((m10, m11), dim=-1)), dim=-2)
-    m = C // 2
-    a_l, a_r = a[..., :m, :], a[..., m:, :]
-    b_l, b_r = b[..., :m, :], b[..., m:, :]
-    G_l, G_r = G[..., :m, :], G[..., m:, :]
-    m_ll = _vec_gram_rec(a_l, b_l, G_l, strict=strict)
-    m_rr = _vec_gram_rec(a_r, b_r, G_r, strict=strict)
-    g_piv = G_l[..., -1:, :]
-    e_l = (g_piv - G_l).exp()
-    e_r = (G_r - g_piv).exp()
-    m_rl = (a_r * e_r) @ (b_l * e_l).mT
-    zeros_ur = m_rl.new_zeros((*m_rl.shape[:-2], m, C - m))
-    return torch.cat((torch.cat((m_ll, zeros_ur), dim=-1), torch.cat((m_rl, m_rr), dim=-1)), dim=-2)
+    if C <= 2 or G.numel() == 0:
+        return max(C, 1)
+    if G.dtype == torch.float64:
+        limit = 600.0
+    elif G.dtype == torch.float16:
+        limit = 9.0
+    else:
+        limit = _VEC_SAFE_SPAN
+    candidates: list[int] = []
+    if C <= max_leaf:
+        candidates.append(C)
+    for cand in (64, 32, 16, 8, 4):
+        if cand < C and cand <= max_leaf and cand not in candidates:
+            candidates.append(cand)
+    if lower_bound is not None:
+        abs_lb = abs(float(lower_bound))
+        for L in candidates:
+            if (L - 1) * abs_lb <= limit:
+                return L
+        return 2
+    if torch.compiler.is_compiling():
+        return 2
+    spans: list[torch.Tensor] = []
+    for L in candidates:
+        if L == C:
+            spans.append((G[..., 0, :] - G[..., -1, :]).amax())
+        else:
+            q, r = divmod(C, L)
+            g_full = G[..., : q * L, :].unflatten(-2, (q, L))
+            s = (g_full[..., 0, :] - g_full[..., -1, :]).amax()
+            if r > 1:
+                s = torch.maximum(s, (G[..., q * L, :] - G[..., -1, :]).amax())
+            spans.append(s)
+    if not spans:
+        return 2
+    vals: list[float] = torch.stack(spans).tolist()
+    for L, sp in zip(candidates, vals, strict=True):
+        if sp <= limit:
+            return L
+    return 2
 
 
 def _vec_gram(
@@ -233,50 +256,91 @@ def _vec_gram(
     G: torch.Tensor,
     *,
     strict: bool = False,
-    safe_span: bool | None = None,
+    leaf: int | None = None,
+    lower_bound: float | None = None,
 ) -> torch.Tensor:
     """Lower-triangular vector-decayed Gram ``M[..., t, s] = mask[t, s] * sum_d a[t, d] exp(G[t, d] - G[s, d]) b[s, d]``."""
     C = int(G.shape[-2])
-    if C <= 2:
-        return _vec_gram_rec(a, b, G, strict=strict)
-    use_mid = _vec_span_is_safe(G) if safe_span is None else safe_span
-    if use_mid:
-        mid = 0.5 * (G.amax(dim=-2, keepdim=True) + G.amin(dim=-2, keepdim=True))
-        e_pos = (G - mid).exp()
-        e_neg = (mid - G).exp()
-        out = (a * e_pos) @ (b * e_neg).mT
-        return out.tril(-1 if strict else 0)
-    return _vec_gram_rec(a, b, G, strict=strict)
-
-
-def _vec_apply_rec(
-    P: torch.Tensor, x: torch.Tensor, G: torch.Tensor, *, strict: bool
-) -> torch.Tensor:
-    C = int(G.shape[-2])
-    dk = int(G.shape[-1])
+    lead = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2], G.shape[:-2])
     if C == 0:
-        lead = torch.broadcast_shapes(P.shape[:-2], x.shape[:-2], G.shape[:-2])
-        return P.new_zeros((*lead, 0, dk))
+        return a.new_zeros((*lead, 0, 0))
     if C == 1:
         if strict:
-            lead = torch.broadcast_shapes(P.shape[:-2], x.shape[:-2], G.shape[:-2])
-            return P.new_zeros((*lead, 1, dk))
-        return P[..., 0:1, 0:1] * x
-    if C == 2:
-        row1_from0 = P[..., 1:2, 0:1] * (G[..., 1:2, :] - G[..., 0:1, :]).exp() * x[..., 0:1, :]
+            return a.new_zeros((*lead, 1, 1))
+        return (a * b).sum(dim=-1, keepdim=True).expand(*lead, 1, 1)
+    w = _vec_choose_leaf(G, lower_bound=lower_bound) if leaf is None else int(leaf)
+    if w >= C:
+        if C == 2:
+            m10 = (a[..., 1, :] * b[..., 0, :] * (G[..., 1, :] - G[..., 0, :]).exp()).sum(dim=-1)
+            z = torch.zeros_like(m10)
+            if strict:
+                return torch.stack((torch.stack((z, z), dim=-1), torch.stack((m10, z), dim=-1)), dim=-2)
+            m00 = (a[..., 0, :] * b[..., 0, :]).sum(dim=-1).expand_as(m10)
+            m11 = (a[..., 1, :] * b[..., 1, :]).sum(dim=-1).expand_as(m10)
+            return torch.stack((torch.stack((m00, z), dim=-1), torch.stack((m10, m11), dim=-1)), dim=-2)
+        mid = 0.5 * (G[..., :1, :] + G[..., -1:, :])
+        e_pos = (G - mid).exp()
+        e_neg = e_pos.reciprocal()
+        out = (a * e_pos) @ (b * e_neg).mT
+        return out.tril(-1 if strict else 0)
+
+    w = max(2, w)
+    dk = int(G.shape[-1])
+    pad = (-C) % w
+    if pad:
+        a_p = F.pad(a, (0, 0, 0, pad))
+        b_p = F.pad(b, (0, 0, 0, pad))
+        G_p = torch.cat((G, G[..., -1:, :].expand(*G.shape[:-2], pad, dk)), dim=-2)
+    else:
+        a_p, b_p, G_p = a, b, G
+
+    m = (C + pad) // w
+    a_blk = a_p.unflatten(-2, (m, w))
+    b_blk = b_p.unflatten(-2, (m, w))
+    G_blk = G_p.unflatten(-2, (m, w))
+    if w == 2:
+        m10 = (a_blk[..., 1, :] * b_blk[..., 0, :] * (G_blk[..., 1, :] - G_blk[..., 0, :]).exp()).sum(dim=-1)
+        z = torch.zeros_like(m10)
         if strict:
-            return torch.cat((torch.zeros_like(row1_from0), row1_from0), dim=-2)
-        row0 = P[..., 0:1, 0:1] * x[..., 0:1, :]
-        row1 = row1_from0 + P[..., 1:2, 1:2] * x[..., 1:2, :]
-        return torch.cat((row0, row1), dim=-2)
-    m = C // 2
-    out_l = _vec_apply_rec(P[..., :m, :m], x[..., :m, :], G[..., :m, :], strict=strict)
-    out_r = _vec_apply_rec(P[..., m:, m:], x[..., m:, :], G[..., m:, :], strict=strict)
-    g_piv = G[..., m - 1 : m, :]
-    e_l = (g_piv - G[..., :m, :]).exp()
-    e_r = (G[..., m:, :] - g_piv).exp()
-    cross = e_r * (P[..., m:, :m] @ (e_l * x[..., :m, :]))
-    return torch.cat((out_l, out_r + cross), dim=-2)
+            diag = torch.stack((torch.stack((z, z), dim=-1), torch.stack((m10, z), dim=-1)), dim=-2)
+        else:
+            m00 = (a_blk[..., 0, :] * b_blk[..., 0, :]).sum(dim=-1).expand_as(m10)
+            m11 = (a_blk[..., 1, :] * b_blk[..., 1, :]).sum(dim=-1).expand_as(m10)
+            diag = torch.stack((torch.stack((m00, z), dim=-1), torch.stack((m10, m11), dim=-1)), dim=-2)
+    else:
+        mid = 0.5 * (G_blk[..., :1, :] + G_blk[..., -1:, :])
+        e_pos = (G_blk - mid).exp()
+        e_neg = e_pos.reciprocal()
+        diag = ((a_blk * e_pos) @ (b_blk * e_neg).mT).tril(-1 if strict else 0)
+
+    while m > 1:
+        if m & 1:
+            diag = F.pad(diag, (0, 0, 0, 0, 0, 1))
+            a_blk = F.pad(a_blk, (0, 0, 0, 0, 0, 1))
+            b_blk = F.pad(b_blk, (0, 0, 0, 0, 0, 1))
+            g_tail = G_blk[..., -1:, -1:, :].expand(*G_blk.shape[:-3], 1, w, dk)
+            G_blk = torch.cat((G_blk, g_tail), dim=-3)
+            m += 1
+        m_next = m // 2
+        diag_p = diag.unflatten(-3, (m_next, 2))
+        a_pairs = a_blk.unflatten(-3, (m_next, 2))
+        b_pairs = b_blk.unflatten(-3, (m_next, 2))
+        G_pairs = G_blk.unflatten(-3, (m_next, 2))
+        g_piv = G_pairs[..., 0, -1:, :]
+        e_l = (g_piv - G_pairs[..., 0, :, :]).exp()
+        e_r = (G_pairs[..., 1, :, :] - g_piv).exp()
+        m_rl = (a_pairs[..., 1, :, :] * e_r) @ (b_pairs[..., 0, :, :] * e_l).mT
+        zeros_ur = m_rl.new_zeros((*m_rl.shape[:-2], w, w))
+        top = torch.cat((diag_p[..., 0, :, :], zeros_ur), dim=-1)
+        bot = torch.cat((m_rl, diag_p[..., 1, :, :]), dim=-1)
+        diag = torch.cat((top, bot), dim=-2)
+        if m_next > 1:
+            a_blk = a_pairs.flatten(-3, -2)
+            b_blk = b_pairs.flatten(-3, -2)
+            G_blk = G_pairs.flatten(-3, -2)
+        w *= 2
+        m = m_next
+    return diag[..., 0, :C, :C]
 
 
 def _vec_apply(
@@ -285,49 +349,81 @@ def _vec_apply(
     G: torch.Tensor,
     *,
     strict: bool = False,
-    safe_span: bool | None = None,
+    leaf: int | None = None,
+    lower_bound: float | None = None,
 ) -> torch.Tensor:
     """Compute ``out[..., t, d] = sum_{s <= t (or < t)} P[..., t, s] exp(G[..., t, d] - G[..., s, d]) x[..., s, d]``."""
     C = int(G.shape[-2])
-    if C <= 2:
-        return _vec_apply_rec(P, x, G, strict=strict)
-    use_mid = _vec_span_is_safe(G) if safe_span is None else safe_span
-    if use_mid:
-        mid = 0.5 * (G.amax(dim=-2, keepdim=True) + G.amin(dim=-2, keepdim=True))
-        e_pos = (G - mid).exp()
-        e_neg = (mid - G).exp()
-        return e_pos * (P.tril(-1 if strict else 0) @ (e_neg * x))
-    return _vec_apply_rec(P, x, G, strict=strict)
-
-
-def _vec_apply_t_rec(
-    P: torch.Tensor, y: torch.Tensor, G: torch.Tensor, *, strict: bool
-) -> torch.Tensor:
-    C = int(G.shape[-2])
     dk = int(G.shape[-1])
+    lead = torch.broadcast_shapes(P.shape[:-2], x.shape[:-2], G.shape[:-2])
     if C == 0:
-        lead = torch.broadcast_shapes(P.shape[:-2], y.shape[:-2], G.shape[:-2])
         return P.new_zeros((*lead, 0, dk))
     if C == 1:
         if strict:
-            lead = torch.broadcast_shapes(P.shape[:-2], y.shape[:-2], G.shape[:-2])
             return P.new_zeros((*lead, 1, dk))
-        return P[..., 0:1, 0:1] * y
-    if C == 2:
-        col0_from1 = P[..., 1:2, 0:1] * (G[..., 1:2, :] - G[..., 0:1, :]).exp() * y[..., 1:2, :]
+        return (P[..., 0:1, 0:1] * x).expand(*lead, 1, dk)
+    w = _vec_choose_leaf(G, lower_bound=lower_bound) if leaf is None else int(leaf)
+    if w >= C:
+        if C == 2:
+            row1_from0 = P[..., 1:2, 0:1] * (G[..., 1:2, :] - G[..., 0:1, :]).exp() * x[..., 0:1, :]
+            if strict:
+                return torch.cat((torch.zeros_like(row1_from0), row1_from0), dim=-2)
+            row0 = (P[..., 0:1, 0:1] * x[..., 0:1, :]).expand_as(row1_from0)
+            row1 = row1_from0 + P[..., 1:2, 1:2] * x[..., 1:2, :]
+            return torch.cat((row0, row1), dim=-2)
+        mid = 0.5 * (G[..., :1, :] + G[..., -1:, :])
+        e_pos = (G - mid).exp()
+        e_neg = e_pos.reciprocal()
+        return e_pos * (P.tril(-1 if strict else 0) @ (e_neg * x))
+
+    w = max(2, w)
+    m0 = (C + w - 1) // w
+    m = 1 << (m0 - 1).bit_length()
+    C_p = m * w
+    pad = C_p - C
+    if pad:
+        P_p = F.pad(P, (0, pad, 0, pad))
+        x_p = F.pad(x, (0, 0, 0, pad))
+        G_p = torch.cat((G, G[..., -1:, :].expand(*G.shape[:-2], pad, dk)), dim=-2)
+    else:
+        P_p, x_p, G_p = P, x, G
+
+    P_lead = P_p.shape[:-2]
+    P_diag = torch.diagonal(P_p.view(*P_lead, m, w, m, w), dim1=-4, dim2=-2).movedim(-1, -3)
+    x_blk = x_p.unflatten(-2, (m, w))
+    G_blk = G_p.unflatten(-2, (m, w))
+    if w == 2:
+        r10 = P_diag[..., 1:2, 0:1] * (G_blk[..., 1:2, :] - G_blk[..., 0:1, :]).exp() * x_blk[..., 0:1, :]
         if strict:
-            return torch.cat((col0_from1, torch.zeros_like(col0_from1)), dim=-2)
-        col0 = P[..., 0:1, 0:1] * y[..., 0:1, :] + col0_from1
-        col1 = P[..., 1:2, 1:2] * y[..., 1:2, :]
-        return torch.cat((col0, col1), dim=-2)
-    m = C // 2
-    out_l = _vec_apply_t_rec(P[..., :m, :m], y[..., :m, :], G[..., :m, :], strict=strict)
-    out_r = _vec_apply_t_rec(P[..., m:, m:], y[..., m:, :], G[..., m:, :], strict=strict)
-    g_piv = G[..., m - 1 : m, :]
-    e_l = (g_piv - G[..., :m, :]).exp()
-    e_r = (G[..., m:, :] - g_piv).exp()
-    cross = e_l * (P[..., m:, :m].mT @ (e_r * y[..., m:, :]))
-    return torch.cat((out_l + cross, out_r), dim=-2)
+            out_blk = torch.cat((torch.zeros_like(r10), r10), dim=-2)
+        else:
+            r0 = (P_diag[..., 0:1, 0:1] * x_blk[..., 0:1, :]).expand_as(r10)
+            r1 = r10 + P_diag[..., 1:2, 1:2] * x_blk[..., 1:2, :]
+            out_blk = torch.cat((r0, r1), dim=-2)
+    else:
+        mid = 0.5 * (G_blk[..., :1, :] + G_blk[..., -1:, :])
+        e_pos = (G_blk - mid).exp()
+        e_neg = e_pos.reciprocal()
+        out_blk = e_pos * (P_diag.tril(-1 if strict else 0) @ (e_neg * x_blk))
+
+    while m > 1:
+        m_next = m // 2
+        P_view = P_p.view(*P_lead, m_next, 2, w, m_next, 2, w)
+        P_rl = torch.diagonal(P_view[..., 1, :, :, 0, :], dim1=-4, dim2=-2).movedim(-1, -3)
+        G_pairs = G_blk.unflatten(-3, (m_next, 2))
+        x_pairs = x_blk.unflatten(-3, (m_next, 2))
+        out_pairs = out_blk.unflatten(-3, (m_next, 2))
+        g_piv = G_pairs[..., 0, -1:, :]
+        e_l = (g_piv - G_pairs[..., 0, :, :]).exp()
+        e_r = (G_pairs[..., 1, :, :] - g_piv).exp()
+        cross = e_r * (P_rl @ (e_l * x_pairs[..., 0, :, :]))
+        out_blk = torch.cat((out_pairs[..., 0, :, :], out_pairs[..., 1, :, :] + cross), dim=-2)
+        if m_next > 1:
+            x_blk = x_pairs.flatten(-3, -2)
+            G_blk = G_pairs.flatten(-3, -2)
+        w *= 2
+        m = m_next
+    return out_blk[..., 0, :C, :]
 
 
 def _vec_apply_t(
@@ -336,19 +432,81 @@ def _vec_apply_t(
     G: torch.Tensor,
     *,
     strict: bool = False,
-    safe_span: bool | None = None,
+    leaf: int | None = None,
+    lower_bound: float | None = None,
 ) -> torch.Tensor:
     """Compute ``out[..., s, d] = sum_{t >= s (or > s)} P[..., t, s] exp(G[..., t, d] - G[..., s, d]) y[..., t, d]``."""
     C = int(G.shape[-2])
-    if C <= 2:
-        return _vec_apply_t_rec(P, y, G, strict=strict)
-    use_mid = _vec_span_is_safe(G) if safe_span is None else safe_span
-    if use_mid:
-        mid = 0.5 * (G.amax(dim=-2, keepdim=True) + G.amin(dim=-2, keepdim=True))
+    dk = int(G.shape[-1])
+    lead = torch.broadcast_shapes(P.shape[:-2], y.shape[:-2], G.shape[:-2])
+    if C == 0:
+        return P.new_zeros((*lead, 0, dk))
+    if C == 1:
+        if strict:
+            return P.new_zeros((*lead, 1, dk))
+        return (P[..., 0:1, 0:1] * y).expand(*lead, 1, dk)
+    w = _vec_choose_leaf(G, lower_bound=lower_bound) if leaf is None else int(leaf)
+    if w >= C:
+        if C == 2:
+            col0_from1 = P[..., 1:2, 0:1] * (G[..., 1:2, :] - G[..., 0:1, :]).exp() * y[..., 1:2, :]
+            if strict:
+                return torch.cat((col0_from1, torch.zeros_like(col0_from1)), dim=-2)
+            col0 = P[..., 0:1, 0:1] * y[..., 0:1, :] + col0_from1
+            col1 = (P[..., 1:2, 1:2] * y[..., 1:2, :]).expand_as(col0_from1)
+            return torch.cat((col0, col1), dim=-2)
+        mid = 0.5 * (G[..., :1, :] + G[..., -1:, :])
         e_pos = (G - mid).exp()
-        e_neg = (mid - G).exp()
+        e_neg = e_pos.reciprocal()
         return e_neg * (P.tril(-1 if strict else 0).mT @ (e_pos * y))
-    return _vec_apply_t_rec(P, y, G, strict=strict)
+
+    w = max(2, w)
+    m0 = (C + w - 1) // w
+    m = 1 << (m0 - 1).bit_length()
+    C_p = m * w
+    pad = C_p - C
+    if pad:
+        P_p = F.pad(P, (0, pad, 0, pad))
+        y_p = F.pad(y, (0, 0, 0, pad))
+        G_p = torch.cat((G, G[..., -1:, :].expand(*G.shape[:-2], pad, dk)), dim=-2)
+    else:
+        P_p, y_p, G_p = P, y, G
+
+    P_lead = P_p.shape[:-2]
+    P_diag = torch.diagonal(P_p.view(*P_lead, m, w, m, w), dim1=-4, dim2=-2).movedim(-1, -3)
+    y_blk = y_p.unflatten(-2, (m, w))
+    G_blk = G_p.unflatten(-2, (m, w))
+    if w == 2:
+        c01 = P_diag[..., 1:2, 0:1] * (G_blk[..., 1:2, :] - G_blk[..., 0:1, :]).exp() * y_blk[..., 1:2, :]
+        if strict:
+            out_blk = torch.cat((c01, torch.zeros_like(c01)), dim=-2)
+        else:
+            c0 = P_diag[..., 0:1, 0:1] * y_blk[..., 0:1, :] + c01
+            c1 = (P_diag[..., 1:2, 1:2] * y_blk[..., 1:2, :]).expand_as(c01)
+            out_blk = torch.cat((c0, c1), dim=-2)
+    else:
+        mid = 0.5 * (G_blk[..., :1, :] + G_blk[..., -1:, :])
+        e_pos = (G_blk - mid).exp()
+        e_neg = e_pos.reciprocal()
+        out_blk = e_neg * (P_diag.tril(-1 if strict else 0).mT @ (e_pos * y_blk))
+
+    while m > 1:
+        m_next = m // 2
+        P_view = P_p.view(*P_lead, m_next, 2, w, m_next, 2, w)
+        P_rl = torch.diagonal(P_view[..., 1, :, :, 0, :], dim1=-4, dim2=-2).movedim(-1, -3)
+        G_pairs = G_blk.unflatten(-3, (m_next, 2))
+        y_pairs = y_blk.unflatten(-3, (m_next, 2))
+        out_pairs = out_blk.unflatten(-3, (m_next, 2))
+        g_piv = G_pairs[..., 0, -1:, :]
+        e_l = (g_piv - G_pairs[..., 0, :, :]).exp()
+        e_r = (G_pairs[..., 1, :, :] - g_piv).exp()
+        cross = e_l * (P_rl.mT @ (e_r * y_pairs[..., 1, :, :]))
+        out_blk = torch.cat((out_pairs[..., 0, :, :] + cross, out_pairs[..., 1, :, :]), dim=-2)
+        if m_next > 1:
+            y_blk = y_pairs.flatten(-3, -2)
+            G_blk = G_pairs.flatten(-3, -2)
+        w *= 2
+        m = m_next
+    return out_blk[..., 0, :C, :]
 
 
 def _chunks(
@@ -395,7 +553,7 @@ def _delta_primal(
 
     xdt = x.to(dt)
     wc = spec.conv_w.to(work)
-    mixed = F.linear(xdt, spec.w_qkv).to(work)  # [B, T, C]
+    mixed = _lin(xdt, spec.w_qkv).to(work)  # [B, T, C]
     c = _conv(mixed, wc)
     qkv = F.silu(c)
     q0, k0, v = qkv.split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
@@ -403,9 +561,9 @@ def _delta_primal(
     k0 = k0.view(B, T, hk, dk)
     v = v.view(B, T, hv, dv)
 
-    z = F.linear(xdt, spec.w_z).to(work).view(B, T, hv, dv)
-    b_raw = F.linear(xdt, spec.w_b).to(work)
-    a_raw = F.linear(xdt, spec.w_a).to(work)
+    z = _lin(xdt, spec.w_z).to(work).view(B, T, hv, dv)
+    b_raw = _lin(xdt, spec.w_b).to(work)
+    a_raw = _lin(xdt, spec.w_a).to(work)
     sb = torch.sigmoid(b_raw)
     beta = spec.beta_scale * sb
     vec = spec.vector_decay
@@ -436,35 +594,54 @@ def _delta_primal(
     tp = -(-T // CHUNK) * CHUNK
     pad_t = tp - T
     n = tp // CHUNK
-    q_pad = F.pad(qh, (0, 0, 0, pad_t)).contiguous()
-    k_pad = F.pad(kh, (0, 0, 0, pad_t)).contiguous()
-    v_pad = F.pad(vh, (0, 0, 0, pad_t))
-    bp = F.pad(beta_h, (0, pad_t)).contiguous()
+    if pad_t:
+        q_pad = F.pad(qh, (0, 0, 0, pad_t)).contiguous()
+        k_pad = F.pad(kh, (0, 0, 0, pad_t)).contiguous()
+        v_pad = F.pad(vh, (0, 0, 0, pad_t))
+        bp = F.pad(beta_h, (0, pad_t)).contiguous()
+    else:
+        q_pad = qh.contiguous()
+        k_pad = kh.contiguous()
+        v_pad = vh
+        bp = beta_h.contiguous()
     qc = q_pad.unflatten(1, (n, CHUNK))
     kc = k_pad.unflatten(1, (n, CHUNK))
     vc = v_pad.unflatten(1, (n, CHUNK))
     bc = bp.unflatten(1, (n, CHUNK))
     eye = torch.eye(CHUNK, device=x.device, dtype=work)
 
-    vec_safe = True
+    vec_leaf = CHUNK
     if vec:
         g_h = g.permute(0, 2, 1, 3).reshape(BHv, T, dk)
-        gc = g_h.cumsum(dim=1)
-        gp = torch.cat((gc, gc[:, -1:, :].expand(BHv, pad_t, dk)), dim=1).contiguous()
-        gc_c = gp.unflatten(1, (n, CHUNK))
-        vec_safe = _vec_span_is_safe(gc_c)
+        if work == torch.float32:
+            g_h = g_h.clamp_min(-105.0)
+        g_pad = F.pad(g_h, (0, 0, 0, pad_t)) if pad_t else g_h
+        gc_c = g_pad.unflatten(1, (n, CHUNK)).cumsum(dim=2)
+        gp = gc_c.flatten(1, 2).contiguous()
+        vec_leaf = _vec_choose_leaf(gc_c, lower_bound=spec.decay_lower_bound, max_leaf=CHUNK)
         qd, kd, cd = _decays_vec(gp)
         dec: torch.Tensor | None = None
-        kkd = _vec_gram(kc, kc, gc_c, strict=True, safe_span=vec_safe).contiguous()
-        qkd = _vec_gram(qc, kc, gc_c, strict=False, safe_span=vec_safe).contiguous()
+        if vec_leaf >= CHUNK:
+            mid = 0.5 * (gc_c[..., :1, :] + gc_c[..., -1:, :])
+            e_pos = (gc_c - mid).exp()
+            e_neg = e_pos.reciprocal()
+            kc_neg_t = (kc * e_neg).mT
+            kkd = ((kc * e_pos) @ kc_neg_t).tril(-1)
+            qkd = ((qc * e_pos) @ kc_neg_t).tril(0).contiguous()
+        else:
+            kkd = _vec_gram(kc, kc, gc_c, strict=True, leaf=vec_leaf)
+            qkd = _vec_gram(qc, kc, gc_c, strict=False, leaf=vec_leaf).contiguous()
         k_qd = kc * qd
         k_kd_t = (kc * kd).mT
         q_qd = qc * qd
     else:
         g_h = g.permute(0, 2, 1).reshape(BHv, T)
-        gc = g_h.cumsum(dim=-1)
-        gp = torch.cat((gc, gc[:, -1:].expand(BHv, pad_t)), dim=-1).contiguous()
-        dec, qd, kd, cd = _decays(gp)
+        if work == torch.float32:
+            g_h = g_h.clamp_min(-105.0)
+        g_pad = F.pad(g_h, (0, pad_t)) if pad_t else g_h
+        gc_local = g_pad.unflatten(1, (n, CHUNK)).cumsum(dim=2).flatten(1, 2).contiguous()
+        dec, qd, kd, cd = _decays_local(gc_local)
+        gp = gc_local
         kkd = ((kc @ kc.mT) * dec).tril(-1).contiguous()
         qkd = ((qc @ kc.mT) * dec).contiguous()
         k_qd = kc * qd[..., None]
@@ -494,9 +671,14 @@ def _delta_primal(
     u_pad = uc.flatten(1, 2).contiguous()
     vmc_pad = (vc - kh_all - kkd @ uc).flatten(1, 2).contiguous()
     qh_all = q_qd @ hku
-    qh_c = qh_all.flatten(1, 2).contiguous()
-    kh_c = kh_all.flatten(1, 2).contiguous()
     o = (qh_all + qkd @ uc).flatten(1, 2)[:, :T]
+    if vec:
+        empty = q_pad.new_empty(0)
+        kkd_save, qh_c, kh_c = empty, empty, empty
+    else:
+        kkd_save = kkd
+        qh_c = qh_all.flatten(1, 2).contiguous()
+        kh_c = kh_all.flatten(1, 2).contiguous()
     o_t = o.view(B, hv, T, dv).permute(0, 2, 1, 3)  # [B, T, Hv, dv]
 
     o_eps = spec.eps if spec.out_norm is None else spec.out_norm.eps
@@ -524,7 +706,7 @@ def _delta_primal(
             zo = (HALF_RULE_BETA * ao_v * w_scale * F.silu(z_v)).contiguous()
             zg = (on_v * torch.sigmoid(z_v)).contiguous()
 
-    out = F.linear(y.to(dt), spec.w_out).to(work)
+    out = _lin(y.to(dt), spec.w_out).to(work)
 
     c_v = c[:, S:].reshape(B * N, -1)
     sc = (act_derivative("silu", c_v) if exact else torch.sigmoid(c_v)).contiguous()
@@ -559,7 +741,7 @@ def _delta_primal(
         hku=hku,
         tinv=tinv,
         qkd=qkd,
-        kkd=kkd,
+        kkd=kkd_save,
         qh=qh_c,
         kh=kh_c,
         db=db_v,
@@ -574,9 +756,9 @@ def _delta_primal(
         zu=zu_pre,
         gate_sigmoid=gate_sig,
         batch_size=B,
-        decays=(None, qd, kd, cd) if vec else (None if x.is_cuda else (dec, qd, kd, cd)),
+        decays=None if x.is_cuda else ((None, qd, kd, cd) if vec else (dec, qd, kd, cd)),
         vector_decay=vec,
-        vec_midpoint_safe=vec_safe,
+        vec_leaf=vec_leaf,
     )
     return out, m
 
@@ -640,12 +822,12 @@ def delta_pattern(
     rep = hv // hk
     xdt = x.to(dt)
     wc = spec.conv_w.to(work)
-    mixed = F.linear(xdt, spec.w_qkv)
+    mixed = _lin(xdt, spec.w_qkv)
     c = _conv_eager(mixed, wc)
     q0, k0, v = F.silu(c).split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
     q0, k0 = q0.view(B, T, hk, dk), k0.view(B, T, hk, dk)
-    beta = (spec.beta_scale * torch.sigmoid(F.linear(xdt, spec.w_b).to(work))).transpose(1, 2)
-    a_raw = F.linear(xdt, spec.w_a).to(work)
+    beta = (spec.beta_scale * torch.sigmoid(_lin(xdt, spec.w_b).to(work))).transpose(1, 2)
+    a_raw = _lin(xdt, spec.w_a).to(work)
     g_raw, _ = _delta_decay(
         a_raw,
         spec.A_log,
@@ -662,14 +844,21 @@ def delta_pattern(
     qh = (qn * (dk**-0.5)).transpose(1, 2)
     kh = _l2(k0, spec.eps)[0].transpose(1, 2)
     if spec.vector_decay:
-        gc = g_raw.transpose(1, 2).cumsum(dim=2)  # [B, Hv, T, dk]
+        g_t = g_raw.transpose(1, 2)
+        if work == torch.float32:
+            g_t = g_t.clamp_min(-105.0)
+        gc = g_t.cumsum(dim=2)  # [B, Hv, T, dk]
         qh_rep = qh.repeat_interleave(rep, 1) if rep > 1 else qh
         kh_rep = kh.repeat_interleave(rep, 1) if rep > 1 else kh
-        kk_dec = _vec_gram(kh_rep, kh_rep, gc, strict=True)
-        W = _vec_gram(qh_rep, kh_rep, gc, strict=False)
+        leaf = _vec_choose_leaf(gc, lower_bound=spec.decay_lower_bound)
+        kk_dec = _vec_gram(kh_rep, kh_rep, gc, strict=True, leaf=leaf)
+        W = _vec_gram(qh_rep, kh_rep, gc, strict=False, leaf=leaf)
         L = torch.eye(T, device=x.device, dtype=work) + beta[..., None] * kk_dec
     else:
-        gc = g_raw.transpose(1, 2).cumsum(dim=-1)
+        g_s = g_raw.transpose(1, 2)
+        if work == torch.float32:
+            g_s = g_s.clamp_min(-105.0)
+        gc = g_s.cumsum(dim=-1)
         qk, kk = qh @ kh.mT, kh @ kh.mT
         if work == torch.float32 and cuda_kernels.available() and x.is_cuda:
             L, W = cuda_kernels.delta_lw(qk, kk, gc, beta, w_dtype=torch.float32)
@@ -690,7 +879,7 @@ def delta_pattern(
     o_eps = spec.eps if spec.out_norm is None else spec.out_norm.eps
     o_w = None if spec.out_norm is None else spec.out_norm.effective_weight(work)
     r = torch.rsqrt(o.pow(2).mean(dim=-1, keepdim=True) + o_eps)
-    z = F.linear(xdt, spec.w_z).to(work).view(B, T, hv, dv)
+    z = _lin(xdt, spec.w_z).to(work).view(B, T, hv, dv)
     g_act = torch.sigmoid(z) if spec.gate_act == "sigmoid" else F.silu(z)
     gate = (r * g_act) if o_w is None else (o_w * r * g_act)
     return DeltaPattern(A, c, q0, k0, gate, u_val, gc_val)
@@ -712,101 +901,214 @@ def _delta_core_jvp(
     b, N, hv, dvd = dv.shape
     _, tp, dkd = m.q.shape
     n, S = tp // CHUNK, m.s0
-    rep = hv // dq.shape[2]
 
-    def to_chunks(x: torch.Tensor) -> torch.Tensor:
-        xr = x.repeat_interleave(hv // x.shape[2], dim=2) if x.shape[2] != hv else x
-        return F.pad(xr.transpose(1, 2), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
-
-    dq_c = to_chunks(dq)
-    dk_c = to_chunks(dk)
-    dv_c = to_chunks(dv)
-    db_c = to_chunks(db[..., None])
-    q_c, k_c, u_c, vmc_c, qh_c, kh_c = (x.unflatten(1, (n, CHUNK)) for x in (m.q, m.k, m.u, m.vmc, m.qh, m.kh))
-    beta = m.beta.view(hv, n, CHUNK, 1)
-    H = dv.new_zeros(b, hv, dkd, dvd)
-    out: list[torch.Tensor] = []
-    _ = rep
     if m.vector_decay:
-        dg_c = to_chunks(dg)  # [b, hv, n, C, dkd]
+        def to_chunks_hb(x: torch.Tensor) -> torch.Tensor:
+            return F.pad(x.permute(2, 0, 1, 3), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
+
+        rep_k = hv // dq.shape[2]
+        dq_c = to_chunks_hb(dq)  # [B*hk, b, n, C, dkd]
+        dk_c = to_chunks_hb(dk)
+        dv_c = to_chunks_hb(dv)
+        db_c = to_chunks_hb(db[..., None])
+        dg_c = to_chunks_hb(dg)  # [hv, b, n, C, dkd]
+        q_c, k_c, u_c, vmc_c = (x.unflatten(1, (n, CHUNK)) for x in (m.q, m.k, m.u, m.vmc))
+        beta = m.beta.view(hv, n, CHUNK, 1)
         if m.decays is None:
             qd, kd, cd = _decays_vec(m.gc)
         else:
             _, qd, kd, cd = m.decays
         gc_c = m.gc.unflatten(1, (n, CHUNK))
-        safe = m.vec_midpoint_safe
+        leaf = m.vec_leaf
+        HALF = CHUNK // 2
+        k_qd = k_c * qd
+        q_qd = q_c * qd
+        k_kd_t = (k_c * kd).mT
+        if leaf >= CHUNK:
+            mid = 0.5 * (gc_c[..., :1, :] + gc_c[..., -1:, :])
+            e_pos = (gc_c - mid).exp()
+            e_neg = e_pos.reciprocal()
+            k_neg_t = (k_c * e_neg).mT
+            q_pos = q_c * e_pos
+            k_pos = k_c * e_pos
+            ep2 = en2 = e_l = e_r = k_en2_t = q_ep2 = k_ep2 = k_el_t = q_er = k_er = None
+        elif leaf == HALF:
+            gc_2 = gc_c.view(hv, n, 2, HALF, dkd)
+            mid2 = 0.5 * (gc_2[..., :1, :] + gc_2[..., -1:, :])
+            ep2 = (gc_2 - mid2).exp()
+            en2 = ep2.reciprocal()
+            g_piv = gc_2[:, :, 0, -1:, :]
+            e_l = (g_piv - gc_2[:, :, 0]).exp()
+            e_r = (gc_2[:, :, 1] - g_piv).exp()
+            qc_2 = q_c.view(hv, n, 2, HALF, dkd)
+            kc_2 = k_c.view(hv, n, 2, HALF, dkd)
+            k_en2_t = (kc_2 * en2).mT
+            q_ep2 = qc_2 * ep2
+            k_ep2 = kc_2 * ep2
+            k_el_t = (kc_2[:, :, 0] * e_l).mT
+            q_er = qc_2[:, :, 1] * e_r
+            k_er = kc_2[:, :, 1] * e_r
+            e_pos = e_neg = k_neg_t = q_pos = k_pos = None
+        else:
+            e_pos = e_neg = k_neg_t = q_pos = k_pos = None
+            ep2 = en2 = e_l = e_r = k_en2_t = q_ep2 = k_ep2 = k_el_t = q_er = k_er = None
+
+        H = dv.new_zeros(hv, dkd, b * dvd)
+        out_buf = dv.new_empty(hv, b, n, CHUNK, dvd)
+        bC = b * CHUNK
+        bdv = b * dvd
+        hv2 = 2 * hv
+        bH = b * HALF
         for c in range(n):
             qc, kc, uc = q_c[:, c], k_c[:, c], u_c[:, c]
-            qdc, kdc = qd[:, c], kd[:, c]
-            dqc, dkc, dgc, hku = dq_c[:, :, c], dk_c[:, :, c], dg_c[:, :, c], m.hku[:, c]
-            gc_cc = gc_c[:, c]
-            dqc_eff = dqc + dgc * qc
-            dkc_p = dkc + dgc * kc
-            dkc_m = dkc - dgc * kc
-            a0 = _vec_gram(dqc_eff, kc, gc_cc, strict=False, safe_span=safe) + _vec_gram(
-                qc, dkc_m, gc_cc, strict=False, safe_span=safe
-            )
-            a1 = _vec_gram(dkc_p, kc, gc_cc, strict=True, safe_span=safe) + _vec_gram(
-                kc, dkc_m, gc_cc, strict=True, safe_span=safe
-            )
+            qdc, kdc, hku = qd[:, c], kd[:, c], m.hku[:, c]
+            dqc = dq_c[:, :, c].repeat_interleave(rep_k, dim=0) if rep_k > 1 else dq_c[:, :, c]
+            dkc = dk_c[:, :, c].repeat_interleave(rep_k, dim=0) if rep_k > 1 else dk_c[:, :, c]
+            dgc = dg_c[:, :, c]
+            dqc_eff = dqc + dgc * qc[:, None]
+            dkc_p = dkc + dgc * kc[:, None]
+            dkc_m = dkc - dgc * kc[:, None]
+            if leaf >= CHUNK:
+                assert e_pos is not None and e_neg is not None
+                assert k_neg_t is not None and q_pos is not None and k_pos is not None
+                ep_c = e_pos[:, c, None]
+                kn_t_c = k_neg_t[:, c]
+                dkm_neg_t = (dkc_m * e_neg[:, c, None]).reshape(hv, bC, dkd).mT
+                a0 = (
+                    torch.bmm((dqc_eff * ep_c).reshape(hv, bC, dkd), kn_t_c).view(hv, b, CHUNK, CHUNK)
+                    + torch.bmm(q_pos[:, c], dkm_neg_t).view(hv, CHUNK, b, CHUNK).transpose(1, 2)
+                ).tril(0)
+                a1 = (
+                    torch.bmm((dkc_p * ep_c).reshape(hv, bC, dkd), kn_t_c).view(hv, b, CHUNK, CHUNK)
+                    + torch.bmm(k_pos[:, c], dkm_neg_t).view(hv, CHUNK, b, CHUNK).transpose(1, 2)
+                ).tril(-1)
+                a0_u = torch.bmm(a0.reshape(hv, bC, CHUNK), uc).view(hv, b, CHUNK, dvd)
+                a1_u = torch.bmm(a1.reshape(hv, bC, CHUNK), uc).view(hv, b, CHUNK, dvd)
+            elif leaf == HALF:
+                assert ep2 is not None and en2 is not None and e_l is not None and e_r is not None
+                assert k_en2_t is not None and q_ep2 is not None and k_ep2 is not None
+                assert k_el_t is not None and q_er is not None and k_er is not None
+                dqc_eff_2 = dqc_eff.view(hv, b, 2, HALF, dkd).transpose(1, 2)
+                dkc_p_2 = dkc_p.view(hv, b, 2, HALF, dkd).transpose(1, 2)
+                dkc_m_2 = dkc_m.view(hv, b, 2, HALF, dkd).transpose(1, 2)
+                ep2_c = ep2[:, c, :, None]
+                k_en2_t_c = k_en2_t[:, c].reshape(hv2, dkd, HALF)
+                dkm_en2_t = (dkc_m_2 * en2[:, c, :, None]).reshape(hv2, bH, dkd).mT
+                a0_d = (
+                    torch.bmm((dqc_eff_2 * ep2_c).reshape(hv2, bH, dkd), k_en2_t_c).view(hv, 2, b, HALF, HALF)
+                    + torch.bmm(q_ep2[:, c].reshape(hv2, HALF, dkd), dkm_en2_t)
+                    .view(hv, 2, HALF, b, HALF)
+                    .transpose(2, 3)
+                ).tril(0)
+                a1_d = (
+                    torch.bmm((dkc_p_2 * ep2_c).reshape(hv2, bH, dkd), k_en2_t_c).view(hv, 2, b, HALF, HALF)
+                    + torch.bmm(k_ep2[:, c].reshape(hv2, HALF, dkd), dkm_en2_t)
+                    .view(hv, 2, HALF, b, HALF)
+                    .transpose(2, 3)
+                ).tril(-1)
+                dkm_el_t = (dkc_m_2[:, 0] * e_l[:, c, None]).reshape(hv, bH, dkd).mT
+                er_c = e_r[:, c, None]
+                a0_rl = (
+                    torch.bmm((dqc_eff_2[:, 1] * er_c).reshape(hv, bH, dkd), k_el_t[:, c]).view(hv, b, HALF, HALF)
+                    + torch.bmm(q_er[:, c], dkm_el_t).view(hv, HALF, b, HALF).transpose(1, 2)
+                )
+                a1_rl = (
+                    torch.bmm((dkc_p_2[:, 1] * er_c).reshape(hv, bH, dkd), k_el_t[:, c]).view(hv, b, HALF, HALF)
+                    + torch.bmm(k_er[:, c], dkm_el_t).view(hv, HALF, b, HALF).transpose(1, 2)
+                )
+                uc_2 = uc.reshape(hv2, HALF, dvd)
+                uc_0 = uc[:, :HALF]
+                a0_du = torch.bmm(a0_d.reshape(hv2, bH, HALF), uc_2).view(hv, 2, b, HALF, dvd)
+                a0_u = torch.cat(
+                    (a0_du[:, 0], a0_du[:, 1] + torch.bmm(a0_rl.reshape(hv, bH, HALF), uc_0).view(hv, b, HALF, dvd)),
+                    dim=2,
+                )
+                a1_du = torch.bmm(a1_d.reshape(hv2, bH, HALF), uc_2).view(hv, 2, b, HALF, dvd)
+                a1_u = torch.cat(
+                    (a1_du[:, 0], a1_du[:, 1] + torch.bmm(a1_rl.reshape(hv, bH, HALF), uc_0).view(hv, b, HALF, dvd)),
+                    dim=2,
+                )
+            else:
+                gc_cc = gc_c[:, c, None]
+                a0 = _vec_gram(dqc_eff, kc[:, None], gc_cc, strict=False, leaf=leaf) + _vec_gram(
+                    qc[:, None], dkc_m, gc_cc, strict=False, leaf=leaf
+                )
+                a1 = _vec_gram(dkc_p, kc[:, None], gc_cc, strict=True, leaf=leaf) + _vec_gram(
+                    kc[:, None], dkc_m, gc_cc, strict=True, leaf=leaf
+                )
+                a0_u = torch.bmm(a0.reshape(hv, bC, CHUNK), uc).view(hv, b, CHUNK, dvd)
+                a1_u = torch.bmm(a1.reshape(hv, bC, CHUNK), uc).view(hv, b, CHUNK, dvd)
             dcu = (
-                torch.einsum("bhce,hef->bhcf", a1, uc)
-                + torch.einsum("bhcd,hdf->bhcf", dkc_p * qdc, hku)
-                + torch.einsum("hcd,bhdf->bhcf", kc * qdc, H)
+                a1_u
+                + torch.bmm((dkc_p * qdc[:, None]).reshape(hv, bC, dkd), hku).view(hv, b, CHUNK, dvd)
+                + torch.bmm(k_qd[:, c], H).view(hv, CHUNK, b, dvd).transpose(1, 2)
             )
-            x_sub = torch.einsum(
-                "hce,bhef->bhcf",
-                m.tinv[:, c],
-                db_c[:, :, c] * vmc_c[:, c] + beta[:, c] * (dv_c[:, :, c] - dcu),
+            rhs_x = db_c[:, :, c] * vmc_c[:, c, None] + beta[:, c, None] * (dv_c[:, :, c] - dcu)
+            x_cb = torch.bmm(m.tinv[:, c], rhs_x.transpose(1, 2).reshape(hv, CHUNK, bdv))
+            out_buf[:, :, c] = (
+                a0_u
+                + torch.bmm((dqc_eff * qdc[:, None]).reshape(hv, bC, dkd), hku).view(hv, b, CHUNK, dvd)
+                + torch.bmm(q_qd[:, c], H).view(hv, CHUNK, b, dvd).transpose(1, 2)
+                + torch.bmm(m.qkd[:, c], x_cb).view(hv, CHUNK, b, dvd).transpose(1, 2)
             )
-            out.append(
-                torch.einsum("bhce,hef->bhcf", a0, uc)
-                + torch.einsum("bhcd,hdf->bhcf", dqc_eff * qdc, hku)
-                + torch.einsum("hcd,bhdf->bhcf", qc * qdc, H)
-                + torch.einsum("hce,bhef->bhcf", m.qkd[:, c], x_sub)
-            )
-            H = (
-                cd[:, c, :, None] * H
-                + torch.einsum("bhcd,hcf->bhdf", dkc_m * kdc, uc)
-                + torch.einsum("hcd,bhcf->bhdf", kc * kdc, x_sub)
-            )
-        return torch.stack(out, dim=2).flatten(2, 3)[:, :, S : S + N].transpose(1, 2)
+            dkm_u = torch.bmm(
+                (dkc_m * kdc[:, None]).permute(0, 3, 1, 2).reshape(hv, dkd * b, CHUNK), uc
+            ).view(hv, dkd, bdv)
+            H = cd[:, c, :, None] * H + dkm_u + torch.bmm(k_kd_t[:, c], x_cb)
+        return out_buf.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3)
 
+    def to_chunks(x: torch.Tensor) -> torch.Tensor:
+        xr = x.repeat_interleave(hv // x.shape[2], dim=2) if x.shape[2] != hv else x
+        return F.pad(xr.permute(2, 0, 1, 3), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
+
+    dq_c = to_chunks(dq)
+    dk_c = to_chunks(dk)
+    dv_c = to_chunks(dv)
+    db_c = to_chunks(db[..., None])
     dg_c = to_chunks(dg[..., None])
-    dec, qd, kd, cd = _decays(m.gc) if m.decays is None else m.decays
+    q_c, k_c, u_c, vmc_c, qh_c, kh_c = (x.unflatten(1, (n, CHUNK)) for x in (m.q, m.k, m.u, m.vmc, m.qh, m.kh))
+    beta = m.beta.view(hv, n, CHUNK, 1)
+    dec, qd, kd, cd = _decays_local(m.gc) if m.decays is None else m.decays
     assert dec is not None
+    k_qd = k_c * qd[..., None]
+    q_qd = q_c * qd[..., None]
+    k_kd_t = (k_c * kd[..., None]).mT
+    H = dv.new_zeros(hv, dkd, b * dvd)
+    out_buf = dv.new_empty(hv, b, n, CHUNK, dvd)
+    bC = b * CHUNK
+    bdv = b * dvd
     for c in range(n):
         qc, kc, uc = q_c[:, c], k_c[:, c], u_c[:, c]
-        d, qdc, kdc = dec[:, c], qd[:, c, :, None], kd[:, c, :, None]
+        d_c = dec[:, c]
+        d_tril = d_c.tril(-1)
+        qdc, kdc = qd[:, c, :, None], kd[:, c, :, None]
         dqc, dkc, dgc, hku = dq_c[:, :, c], dk_c[:, :, c], dg_c[:, :, c], m.hku[:, c]
         e = dgc - dgc.mT
-        a0 = (torch.einsum("bhcd,hed->bhce", dqc, kc) + torch.einsum("hcd,bhed->bhce", qc, dkc)) * d + e * m.qkd[:, c]
-        dk_kt = torch.einsum("bhcd,hed->bhce", dkc, kc)
-        a1 = (dk_kt + dk_kt.mT) * d.tril(-1) + e * m.kkd[:, c]
+        dqc_kc = torch.bmm(dqc.reshape(hv, bC, dkd), kc.mT).view(hv, b, CHUNK, CHUNK)
+        dkc_qc_t = torch.bmm(dkc.reshape(hv, bC, dkd), qc.mT).view(hv, b, CHUNK, CHUNK).mT
+        a0 = (dqc_kc + dkc_qc_t) * d_c[:, None] + e * m.qkd[:, c, None]
+        dk_kt = torch.bmm(dkc.reshape(hv, bC, dkd), kc.mT).view(hv, b, CHUNK, CHUNK)
+        a1 = (dk_kt + dk_kt.mT) * d_tril[:, None] + e * m.kkd[:, c, None]
         dcu = (
-            torch.einsum("bhce,hef->bhcf", a1, uc)
-            + torch.einsum("bhcd,hdf->bhcf", dkc * qdc, hku)
-            + dgc * kh_c[:, c]
-            + torch.einsum("hcd,bhdf->bhcf", kc * qdc, H)
+            torch.bmm(a1.reshape(hv, bC, CHUNK), uc).view(hv, b, CHUNK, dvd)
+            + torch.bmm((dkc * qdc[:, None]).reshape(hv, bC, dkd), hku).view(hv, b, CHUNK, dvd)
+            + dgc * kh_c[:, c, None]
+            + torch.bmm(k_qd[:, c], H).view(hv, CHUNK, b, dvd).transpose(1, 2)
         )
-        x_sub = torch.einsum(
-            "hce,bhef->bhcf",
-            m.tinv[:, c],
-            db_c[:, :, c] * vmc_c[:, c] + beta[:, c] * (dv_c[:, :, c] - dcu),
+        rhs_x = db_c[:, :, c] * vmc_c[:, c, None] + beta[:, c, None] * (dv_c[:, :, c] - dcu)
+        x_cb = torch.bmm(m.tinv[:, c], rhs_x.transpose(1, 2).reshape(hv, CHUNK, bdv))
+        out_buf[:, :, c] = (
+            torch.bmm(a0.reshape(hv, bC, CHUNK), uc).view(hv, b, CHUNK, dvd)
+            + torch.bmm((dqc * qdc[:, None]).reshape(hv, bC, dkd), hku).view(hv, b, CHUNK, dvd)
+            + dgc * qh_c[:, c, None]
+            + torch.bmm(q_qd[:, c], H).view(hv, CHUNK, b, dvd).transpose(1, 2)
+            + torch.bmm(m.qkd[:, c], x_cb).view(hv, CHUNK, b, dvd).transpose(1, 2)
         )
-        out.append(
-            torch.einsum("bhce,hef->bhcf", a0, uc)
-            + torch.einsum("bhcd,hdf->bhcf", dqc * qdc, hku)
-            + dgc * qh_c[:, c]
-            + torch.einsum("hcd,bhdf->bhcf", qc * qdc, H)
-            + torch.einsum("hce,bhef->bhcf", m.qkd[:, c], x_sub)
-        )
-        H = (
-            cd[:, c, None, None] * H
-            + torch.einsum("bhcd,hcf->bhdf", (dkc - dgc * kc) * kdc, uc)
-            + torch.einsum("hcd,bhcf->bhdf", kc * kdc, x_sub)
-        )
-    return torch.stack(out, dim=2).flatten(2, 3)[:, :, S : S + N].transpose(1, 2)
+        dkm_u = torch.bmm(
+            ((dkc - dgc * kc[:, None]) * kdc[:, None]).permute(0, 3, 1, 2).reshape(hv, dkd * b, CHUNK), uc
+        ).view(hv, dkd, bdv)
+        H = cd[:, c, None, None] * H + dkm_u + torch.bmm(k_kd_t[:, c], x_cb)
+    return out_buf.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3)
 
 
 def _delta_core_vjp(
@@ -817,89 +1119,222 @@ def _delta_core_vjp(
     b, N, hv, dvd = go.shape
     _, tp, dkd = m.q.shape
     n, S = tp // CHUNK, m.s0
-    go_c = F.pad(go.transpose(1, 2), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
     valid = torch.zeros(tp, 1, device=go.device, dtype=go.dtype)
     valid[S : S + N] = 1.0
     valid = valid.view(n, CHUNK, 1)
     q_c, k_c, u_c, vmc_c = (x.unflatten(1, (n, CHUNK)) for x in (m.q, m.k, m.u, m.vmc))
     beta = m.beta.view(hv, n, CHUNK, 1)
-    A = go.new_zeros(b, hv, dkd, dvd)
-    grads: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * n
     if m.vector_decay:
+        go_c = F.pad(go.permute(2, 0, 1, 3), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
         if m.decays is None:
             qd, kd, cd = _decays_vec(m.gc)
         else:
             _, qd, kd, cd = m.decays
         gc_c = m.gc.unflatten(1, (n, CHUNK))
-        safe = m.vec_midpoint_safe
+        leaf = m.vec_leaf
+        HALF = CHUNK // 2
+        k_kd = k_c * kd
+        q_qd_t = (q_c * qd).mT
+        k_qd_t = (k_c * qd).mT
+        if leaf >= CHUNK:
+            mid = 0.5 * (gc_c[..., :1, :] + gc_c[..., -1:, :])
+            e_pos = (gc_c - mid).exp()
+            e_neg = e_pos.reciprocal()
+            k_neg = k_c * e_neg
+            q_pos = q_c * e_pos
+            k_pos = k_c * e_pos
+            ep2 = en2 = e_l = e_r = k_en2 = q_ep2 = k_ep2 = k_el = q_er = k_er = None
+        elif leaf == HALF:
+            gc_2 = gc_c.view(hv, n, 2, HALF, dkd)
+            mid2 = 0.5 * (gc_2[..., :1, :] + gc_2[..., -1:, :])
+            ep2 = (gc_2 - mid2).exp()
+            en2 = ep2.reciprocal()
+            g_piv = gc_2[:, :, 0, -1:, :]
+            e_l = (g_piv - gc_2[:, :, 0]).exp()
+            e_r = (gc_2[:, :, 1] - g_piv).exp()
+            qc_2 = q_c.view(hv, n, 2, HALF, dkd)
+            kc_2 = k_c.view(hv, n, 2, HALF, dkd)
+            k_en2 = kc_2 * en2
+            q_ep2 = qc_2 * ep2
+            k_ep2 = kc_2 * ep2
+            k_el = kc_2[:, :, 0] * e_l
+            q_er = qc_2[:, :, 1] * e_r
+            k_er = kc_2[:, :, 1] * e_r
+            e_pos = e_neg = k_neg = q_pos = k_pos = None
+        else:
+            e_pos = e_neg = k_neg = q_pos = k_pos = None
+            ep2 = en2 = e_l = e_r = k_en2 = q_ep2 = k_ep2 = k_el = q_er = k_er = None
+
+        A = go.new_zeros(hv, dkd, b * dvd)
+        gq_out = go.new_empty(hv, b, n, CHUNK, dkd)
+        gk_out = go.new_empty(hv, b, n, CHUNK, dkd)
+        gdgc_out = go.new_empty(hv, b, n, CHUNK, dkd)
+        gv_out = go.new_empty(hv, b, n, CHUNK, dvd)
+        gb_out = go.new_empty(hv, b, n, CHUNK)
+        bC = b * CHUNK
+        bdv = b * dvd
+        hv2 = 2 * hv
+        bH = b * HALF
         for c in reversed(range(n)):
             qc, kc, uc = q_c[:, c], k_c[:, c], u_c[:, c]
-            qdc, kdc, goc = qd[:, c], kd[:, c], go_c[:, :, c]
-            gc_cc = gc_c[:, c]
-            rhs = torch.einsum("hts,bhtf->bhsf", m.qkd[:, c], goc) + torch.einsum("hsd,bhdf->bhsf", kc * kdc, A)
-            gr = torch.einsum("hts,bhtf->bhsf", m.tinv[:, c], rhs) * valid[c]
-            gbl = -beta[:, c] * gr
-            p = torch.einsum("bhtf,hsf->bhts", goc, uc)
-            pb = torch.einsum("bhtf,hsf->bhts", gbl, uc)
-            gq = _vec_apply(p, kc, gc_cc, strict=False, safe_span=safe) + torch.einsum(
-                "bhtf,hdf->bhtd", goc, m.hku[:, c]
-            ) * qdc
-            gkh = _vec_apply(pb, kc, gc_cc, strict=True, safe_span=safe) + torch.einsum(
-                "bhtf,hdf->bhtd", gbl, m.hku[:, c]
-            ) * qdc
-            gkt = (
-                _vec_apply_t(p, qc, gc_cc, strict=False, safe_span=safe)
-                + _vec_apply_t(pb, kc, gc_cc, strict=True, safe_span=safe)
-                + torch.einsum("hsf,bhdf->bhsd", uc, A) * kdc
+            qdc, kdc, hku_c = qd[:, c], kd[:, c], m.hku[:, c]
+            goc = go_c[:, :, c]
+            goc_cb = goc.transpose(1, 2).reshape(hv, CHUNK, bdv)
+            rhs = torch.bmm(m.qkd[:, c].mT, goc_cb) + torch.bmm(k_kd[:, c], A)
+            gr_cb = torch.bmm(m.tinv[:, c].mT, rhs) * valid[c]
+            gr = gr_cb.view(hv, CHUNK, b, dvd).transpose(1, 2)
+            gbl_cb = -beta[:, c] * gr_cb
+            gbl = gbl_cb.view(hv, CHUNK, b, dvd).transpose(1, 2)
+            p = torch.bmm(goc.reshape(hv, bC, dvd), uc.mT).view(hv, b, CHUNK, CHUNK)
+            pb = torch.bmm(gbl.reshape(hv, bC, dvd), uc.mT).view(hv, b, CHUNK, CHUNK)
+            u_a = (
+                torch.bmm(uc, A.view(hv, dkd, b, dvd).permute(0, 3, 2, 1).reshape(hv, dvd, b * dkd))
+                .view(hv, CHUNK, b, dkd)
+                .transpose(1, 2)
             )
-            grads[c] = (
-                gq,
-                gkh + gkt,
-                gq * qc + (gkh - gkt) * kc,
-                beta[:, c] * gr,
-                (gr * vmc_c[:, c]).sum(dim=-1),
-            )
-            A = (
-                cd[:, c, :, None] * A
-                + torch.einsum("htd,bhtf->bhdf", qc * qdc, goc)
-                + torch.einsum("htd,bhtf->bhdf", kc * qdc, gbl)
-            )
-    else:
-        dec, qd, kd, cd = _decays(m.gc) if m.decays is None else m.decays
-        assert dec is not None
-        for c in reversed(range(n)):
-            qc, kc, uc = q_c[:, c], k_c[:, c], u_c[:, c]
-            d, qdc, kdc, goc = dec[:, c], qd[:, c, :, None], kd[:, c, :, None], go_c[:, :, c]
-            rhs = torch.einsum("hts,bhtf->bhsf", m.qkd[:, c], goc) + torch.einsum("hsd,bhdf->bhsf", kc * kdc, A)
-            gr = torch.einsum("hts,bhtf->bhsf", m.tinv[:, c], rhs) * valid[c]
-            gbl = -beta[:, c] * gr
-            p = torch.einsum("bhtf,hsf->bhts", goc, uc) * d
-            pb = torch.einsum("bhtf,hsf->bhts", gbl, uc) * d.tril(-1)
-            gq = torch.einsum("bhts,hsd->bhtd", p, kc) + torch.einsum("bhtf,hdf->bhtd", goc * qdc, m.hku[:, c])
-            gkh = torch.einsum("bhts,hsd->bhtd", pb, kc) + torch.einsum("bhtf,hdf->bhtd", gbl * qdc, m.hku[:, c])
-            gkt = (
-                torch.einsum("bhts,htd->bhsd", p, qc)
-                + torch.einsum("bhts,htd->bhsd", pb, kc)
-                + torch.einsum("hsf,bhdf->bhsd", uc * kdc, A)
-            )
-            grads[c] = (
-                gq,
-                gkh + gkt,
-                (gq * qc).sum(dim=-1) + ((gkh - gkt) * kc).sum(dim=-1),
-                beta[:, c] * gr,
-                (gr * vmc_c[:, c]).sum(dim=-1),
-            )
-            A = (
-                cd[:, c, None, None] * A
-                + torch.einsum("htd,bhtf->bhdf", qc * qdc, goc)
-                + torch.einsum("htd,bhtf->bhdf", kc * qdc, gbl)
-            )
+            if leaf >= CHUNK:
+                assert e_pos is not None and e_neg is not None
+                assert k_neg is not None and q_pos is not None and k_pos is not None
+                ep_c = e_pos[:, c, None]
+                en_c = e_neg[:, c, None]
+                pm = p.tril(0)
+                pbm = pb.tril(-1)
+                gq = (
+                    ep_c * torch.bmm(pm.reshape(hv, bC, CHUNK), k_neg[:, c]).view(hv, b, CHUNK, dkd)
+                    + torch.bmm(goc.reshape(hv, bC, dvd), hku_c.mT).view(hv, b, CHUNK, dkd) * qdc[:, None]
+                )
+                gkh = (
+                    ep_c * torch.bmm(pbm.reshape(hv, bC, CHUNK), k_neg[:, c]).view(hv, b, CHUNK, dkd)
+                    + torch.bmm(gbl.reshape(hv, bC, dvd), hku_c.mT).view(hv, b, CHUNK, dkd) * qdc[:, None]
+                )
+                gkt = (
+                    en_c
+                    * (
+                        torch.bmm(pm.mT.reshape(hv, bC, CHUNK), q_pos[:, c])
+                        + torch.bmm(pbm.mT.reshape(hv, bC, CHUNK), k_pos[:, c])
+                    ).view(hv, b, CHUNK, dkd)
+                    + u_a * kdc[:, None]
+                )
+            elif leaf == HALF:
+                assert ep2 is not None and en2 is not None and e_l is not None and e_r is not None
+                assert k_en2 is not None and q_ep2 is not None and k_ep2 is not None
+                assert k_el is not None and q_er is not None and k_er is not None
+                pm_d = torch.stack((p[:, :, :HALF, :HALF].tril(0), p[:, :, HALF:, HALF:].tril(0)), dim=1)
+                pm_10 = p[:, :, HALF:, :HALF]
+                pbm_d = torch.stack((pb[:, :, :HALF, :HALF].tril(-1), pb[:, :, HALF:, HALF:].tril(-1)), dim=1)
+                pbm_10 = pb[:, :, HALF:, :HALF]
+                ep2_c = ep2[:, c, :, None]
+                en2_c = en2[:, c, :, None]
+                er_c = e_r[:, c, None]
+                el_c = e_l[:, c, None]
+                k_en2_c = k_en2[:, c].reshape(hv2, HALF, dkd)
+                gq_d = ep2_c * torch.bmm(pm_d.reshape(hv2, bH, HALF), k_en2_c).view(hv, 2, b, HALF, dkd)
+                gq_rl = er_c * torch.bmm(pm_10.reshape(hv, bH, HALF), k_el[:, c]).view(hv, b, HALF, dkd)
+                gq = (
+                    torch.cat((gq_d[:, 0], gq_d[:, 1] + gq_rl), dim=2)
+                    + torch.bmm(goc.reshape(hv, bC, dvd), hku_c.mT).view(hv, b, CHUNK, dkd) * qdc[:, None]
+                )
+                gkh_d = ep2_c * torch.bmm(pbm_d.reshape(hv2, bH, HALF), k_en2_c).view(hv, 2, b, HALF, dkd)
+                gkh_rl = er_c * torch.bmm(pbm_10.reshape(hv, bH, HALF), k_el[:, c]).view(hv, b, HALF, dkd)
+                gkh = (
+                    torch.cat((gkh_d[:, 0], gkh_d[:, 1] + gkh_rl), dim=2)
+                    + torch.bmm(gbl.reshape(hv, bC, dvd), hku_c.mT).view(hv, b, CHUNK, dkd) * qdc[:, None]
+                )
+                gkt_d = en2_c * (
+                    torch.bmm(pm_d.mT.reshape(hv2, bH, HALF), q_ep2[:, c].reshape(hv2, HALF, dkd))
+                    + torch.bmm(pbm_d.mT.reshape(hv2, bH, HALF), k_ep2[:, c].reshape(hv2, HALF, dkd))
+                ).view(hv, 2, b, HALF, dkd)
+                gkt_rl = el_c * (
+                    torch.bmm(pm_10.mT.reshape(hv, bH, HALF), q_er[:, c])
+                    + torch.bmm(pbm_10.mT.reshape(hv, bH, HALF), k_er[:, c])
+                ).view(hv, b, HALF, dkd)
+                gkt = torch.cat((gkt_d[:, 0] + gkt_rl, gkt_d[:, 1]), dim=2) + u_a * kdc[:, None]
+            else:
+                gc_cc = gc_c[:, c, None]
+                gq = _vec_apply(p, kc[:, None], gc_cc, strict=False, leaf=leaf) + torch.bmm(
+                    goc.reshape(hv, bC, dvd), hku_c.mT
+                ).view(hv, b, CHUNK, dkd) * qdc[:, None]
+                gkh = _vec_apply(pb, kc[:, None], gc_cc, strict=True, leaf=leaf) + torch.bmm(
+                    gbl.reshape(hv, bC, dvd), hku_c.mT
+                ).view(hv, b, CHUNK, dkd) * qdc[:, None]
+                gkt = (
+                    _vec_apply_t(p, qc[:, None], gc_cc, strict=False, leaf=leaf)
+                    + _vec_apply_t(pb, kc[:, None], gc_cc, strict=True, leaf=leaf)
+                    + u_a * kdc[:, None]
+                )
+            gq_out[:, :, c] = gq
+            gk_out[:, :, c] = gkh + gkt
+            gdgc_out[:, :, c] = gq * qc[:, None] + (gkh - gkt) * kc[:, None]
+            gv_out[:, :, c] = beta[:, c, None] * gr
+            gb_out[:, :, c] = (gr * vmc_c[:, c, None]).sum(dim=-1)
+            A = cd[:, c, :, None] * A + torch.bmm(q_qd_t[:, c], goc_cb) + torch.bmm(k_qd_t[:, c], gbl_cb)
 
-    def unpack(idx: int) -> torch.Tensor:
-        items = [g[idx] for g in grads if g is not None]
-        return torch.stack(items, dim=2).flatten(2, 3)[:, :, S : S + N].transpose(1, 2)
+        return (
+            gq_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3),
+            gk_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3),
+            gv_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3),
+            gb_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0),
+            gdgc_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3),
+        )
 
-    return unpack(0), unpack(1), unpack(3), unpack(4), unpack(2)
+    go_c = F.pad(go.permute(2, 0, 1, 3), (0, 0, S, tp - S - N)).unflatten(2, (n, CHUNK))
+    dec, qd, kd, cd = _decays_local(m.gc) if m.decays is None else m.decays
+    assert dec is not None
+    k_kd = k_c * kd[..., None]
+    q_qd_t = (q_c * qd[..., None]).mT
+    k_qd_t = (k_c * qd[..., None]).mT
+    A = go.new_zeros(hv, dkd, b * dvd)
+    gq_out = go.new_empty(hv, b, n, CHUNK, dkd)
+    gk_out = go.new_empty(hv, b, n, CHUNK, dkd)
+    gdgc_out = go.new_empty(hv, b, n, CHUNK)
+    gv_out = go.new_empty(hv, b, n, CHUNK, dvd)
+    gb_out = go.new_empty(hv, b, n, CHUNK)
+    bC = b * CHUNK
+    bdv = b * dvd
+    for c in reversed(range(n)):
+        qc, kc, uc = q_c[:, c], k_c[:, c], u_c[:, c]
+        d_c = dec[:, c]
+        d_tril = d_c.tril(-1)
+        qdc, kdc, hku_c = qd[:, c, :, None], kd[:, c, :, None], m.hku[:, c]
+        goc = go_c[:, :, c]
+        goc_cb = goc.transpose(1, 2).reshape(hv, CHUNK, bdv)
+        rhs = torch.bmm(m.qkd[:, c].mT, goc_cb) + torch.bmm(k_kd[:, c], A)
+        gr_cb = torch.bmm(m.tinv[:, c].mT, rhs) * valid[c]
+        gr = gr_cb.view(hv, CHUNK, b, dvd).transpose(1, 2)
+        gbl_cb = -beta[:, c] * gr_cb
+        gbl = gbl_cb.view(hv, CHUNK, b, dvd).transpose(1, 2)
+        p = torch.bmm(goc.reshape(hv, bC, dvd), uc.mT).view(hv, b, CHUNK, CHUNK) * d_c[:, None]
+        pb = torch.bmm(gbl.reshape(hv, bC, dvd), uc.mT).view(hv, b, CHUNK, CHUNK) * d_tril[:, None]
+        u_a = (
+            torch.bmm(uc, A.view(hv, dkd, b, dvd).permute(0, 3, 2, 1).reshape(hv, dvd, b * dkd))
+            .view(hv, CHUNK, b, dkd)
+            .transpose(1, 2)
+        )
+        gq = (
+            torch.bmm(p.reshape(hv, bC, CHUNK), kc).view(hv, b, CHUNK, dkd)
+            + torch.bmm(goc.reshape(hv, bC, dvd), hku_c.mT).view(hv, b, CHUNK, dkd) * qdc[:, None]
+        )
+        gkh = (
+            torch.bmm(pb.reshape(hv, bC, CHUNK), kc).view(hv, b, CHUNK, dkd)
+            + torch.bmm(gbl.reshape(hv, bC, dvd), hku_c.mT).view(hv, b, CHUNK, dkd) * qdc[:, None]
+        )
+        gkt = (
+            torch.bmm(p.mT.reshape(hv, bC, CHUNK), qc) + torch.bmm(pb.mT.reshape(hv, bC, CHUNK), kc)
+        ).view(hv, b, CHUNK, dkd) + u_a * kdc[:, None]
+        gq_out[:, :, c] = gq
+        gk_out[:, :, c] = gkh + gkt
+        gdgc_out[:, :, c] = (gq * qc[:, None]).sum(dim=-1) + ((gkh - gkt) * kc[:, None]).sum(dim=-1)
+        gv_out[:, :, c] = beta[:, c, None] * gr
+        gb_out[:, :, c] = (gr * vmc_c[:, c, None]).sum(dim=-1)
+        A = cd[:, c, None, None] * A + torch.bmm(q_qd_t[:, c], goc_cb) + torch.bmm(k_qd_t[:, c], gbl_cb)
+
+    return (
+        gq_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3),
+        gk_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3),
+        gv_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0, 3),
+        gb_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0),
+        gdgc_out.flatten(2, 3)[:, :, S : S + N].permute(1, 2, 0),
+    )
 
 
 def _delta_jvp(
@@ -921,19 +1356,20 @@ def _delta_jvp(
     hv = BHv // B_doc
     hk, dk = m.q0.shape[1], m.q0.shape[2]
 
+    z_fp8: torch.Tensor | None = None
     if fp8_w is not None:
         assert seed is not None
         x8, sx = cuda_kernels.sr_fp8_quant(xn, seed)
         mixed = _lin8(x8, sx, fp8_w["w_qkv"], dt)
-        z = _lin8(x8, sx, fp8_w["w_z"], dt)
+        z_fp8 = _lin8(x8, sx, fp8_w["w_z"], dt)
+        del x8, sx
     else:
         if m.w_qkv is not None:
-            mixed = F.linear(xn, m.w_qkv)
+            mixed = _lin(xn, m.w_qkv)
         else:
             assert m.w_qkv_parts is not None
             wq, wk, wv = m.w_qkv_parts
-            mixed = torch.cat((F.linear(xn, wq), F.linear(xn, wk), F.linear(xn, wv)), dim=-1)
-        z = F.linear(xn, m.w_z)
+            mixed = torch.cat((_lin(xn, wq), _lin(xn, wk), _lin(xn, wv)), dim=-1)
 
     use_cuda_core = (
         (not m.vector_decay)
@@ -944,10 +1380,12 @@ def _delta_jvp(
     )
     if use_cuda_core:
         dq_in, dk_in, dv_in = cuda_kernels.delta_conv_in(m, mixed)
+        del mixed
         if m.B is not None:
             dq_in = torch.einsum("bndhk,hke->bndhe", dq_in.unflatten(2, (B_doc, hk)), m.B).flatten(2, 3).contiguous()
     else:
         dc = _conv(mixed.to(work).view(k_dir * B_doc, N_doc, -1), m.wc).reshape(k_dir, N_tot, -1) * m.sc
+        del mixed
         dq0, dk0, dvv = dc.split([hk * dk, hk * dk, hv * dv], dim=-1)
         dq = _l2_jvp(dq0.view(k_dir, N_tot, hk, dk), m.q0, m.rq0) * (dk**-0.5)
         dkk = _l2_jvp(dk0.view(k_dir, N_tot, hk, dk), m.k0, m.rk0)
@@ -957,44 +1395,56 @@ def _delta_jvp(
             dq_in = dq.view(k_dir, B_doc, N_doc, hk, dk).transpose(1, 2).reshape(k_dir, N_doc, B_doc * hk, dk).contiguous()
             dk_in = dkk.view(k_dir, B_doc, N_doc, hk, dk).transpose(1, 2).reshape(k_dir, N_doc, B_doc * hk, dk).contiguous()
             dv_in = dvv.view(k_dir, B_doc, N_doc, hv, dv).transpose(1, 2).reshape(k_dir, N_doc, BHv, dv).contiguous()
+            del dq, dkk
         else:
-            dq_in, dk_in, dv_in = dq, dkk, dvv.view(k_dir, N_doc, hv, dv)
+            dq_in, dk_in, dv_in = dq, dkk, dvv.view(k_dir, N_doc, hv, dv).clone()
+        del dc, dq0, dk0, dvv
 
-    lb = F.linear(xn, m.w_b).to(work)
-    la = F.linear(xn, m.w_a).to(work)
-    zf = z.to(work).view(k_dir, N_tot, hv, dv)
+    lb = _lin(xn, m.w_b).to(work)
+    la = _lin(xn, m.w_a).to(work)
     if c is not None:
         assert m.bu is not None and m.au is not None
         lb = lb - c * m.bu
         la = la - c * m.au
-        if m.zu is not None:
-            zf = zf - c[..., None] * m.zu
 
     db = m.db * lb
+    del lb
     if m.vector_decay:
-        dg_b = (m.dga * la).view(k_dir, B_doc, N_doc, hv, dk).cumsum(dim=2)
+        la = (la * m.dga).view(k_dir, B_doc, N_doc, hv, dk).cumsum(dim=2)
         if B_doc > 1:
-            db_in = db.view(k_dir, B_doc, N_doc, hv).transpose(1, 2).reshape(k_dir, N_doc, BHv).contiguous()
-            dg_in = dg_b.transpose(1, 2).reshape(k_dir, N_doc, BHv, dk).contiguous()
+            db_in = db.view(k_dir, B_doc, N_doc, hv).transpose(1, 2).reshape(k_dir, N_doc, BHv)
+            dg_in = la.transpose(1, 2).reshape(k_dir, N_doc, BHv, dk)
         else:
             db_in = db
-            dg_in = dg_b.squeeze(1)
+            dg_in = la.squeeze(1)
+        del la, db
     else:
         dg = (m.dga * la).view(k_dir, B_doc, N_doc, hv).cumsum(dim=2).reshape(k_dir, N_tot, hv)
+        del la
         if B_doc > 1:
             db_in = db.view(k_dir, B_doc, N_doc, hv).transpose(1, 2).reshape(k_dir, N_doc, BHv).contiguous()
             dg_in = dg.view(k_dir, B_doc, N_doc, hv).transpose(1, 2).reshape(k_dir, N_doc, BHv).contiguous()
+            del db, dg
         else:
             db_in, dg_in = db, dg
 
     do_core = (cuda_kernels.delta_jvp if use_cuda_core else _delta_core_jvp)(m, dq_in, dk_in, dv_in, db_in, dg_in)
+    del dq_in, dk_in, dv_in, db_in, dg_in
     if B_doc > 1:
         do = do_core.view(k_dir, N_doc, B_doc, hv, dv).transpose(1, 2).reshape(k_dir, N_tot, hv, dv)
+        del do_core
     else:
         do = do_core
 
+    z = z_fp8 if z_fp8 is not None else _lin(xn, m.w_z)
+    zf = z.to(work).view(k_dir, N_tot, hv, dv)
+    del z, z_fp8
+    if c is not None and m.zu is not None:
+        zf = zf - c[..., None] * m.zu
+
     do = do - (m.oh * do).mean(dim=-1, keepdim=True) * m.oh
     dy = do * m.zo + zf * m.zg
+    del do, zf
     return _lin(dy.reshape(k_dir, N_tot, -1).to(dt), m.w_out, None if fp8_w is None else fp8_w["w_out"], seed).to(work)
 
 
@@ -1018,10 +1468,17 @@ def _delta_vjp(
     def w8(name: str) -> tuple[torch.Tensor, torch.Tensor] | None:
         return None if fp8_w is None else fp8_w[name]
 
-    gy = _lin(G.to(dt), m.w_out.T, w8("w_out_t"), seed).to(work).view(k_dir, N_tot, hv, dv)
+    gy = _lin_t(G.to(dt), m.w_out, w8("w_out_t"), seed).to(work).view(k_dir, N_tot, hv, dv)
     gz = gy * m.zg
-    gx = _lin(gz.reshape(k_dir, N_tot, -1).to(dt), m.w_z.T, w8("w_z_t"), seed).to(work)
+    gx = _lin_t(gz.reshape(k_dir, N_tot, -1).to(dt), m.w_z, w8("w_z_t"), seed).to(work)
+    e_z: torch.Tensor | None = (
+        -(gz * m.zu).sum(dim=(-2, -1)).unsqueeze(-1)
+        if (m.rx is not None and m.zu is not None)
+        else None
+    )
+    del gz
     go = gy * m.zo
+    del gy
     go = go - (m.oh * go).mean(dim=-1, keepdim=True) * m.oh
 
     go_in = (
@@ -1029,6 +1486,7 @@ def _delta_vjp(
         if B_doc > 1
         else go
     )
+    del go
     use_cuda_core = (
         (not m.vector_decay)
         and cuda_kernels.available()
@@ -1037,6 +1495,7 @@ def _delta_vjp(
         and cuda_kernels.supports(dk, dv)
     )
     gdq_c, gdk_c, gdv_c, gbeta_c, gdgc_c = (cuda_kernels.delta_vjp if use_cuda_core else _delta_core_vjp)(m, go_in)
+    del go_in
 
     if m.vector_decay:
         if B_doc > 1:
@@ -1045,35 +1504,44 @@ def _delta_vjp(
         else:
             gbeta = gbeta_c
             gdgc_b = gdgc_c.unsqueeze(1)
-        gdg = gdgc_b.flip(2).cumsum(dim=2).flip(2).reshape(k_dir, N_tot, hv * dk)
+        del gbeta_c, gdgc_c
+        gdg_flip = gdgc_b.flip(2)
+        del gdgc_b
+        gdg_flip = gdg_flip.cumsum(dim=2)
+        gdg = gdg_flip.flip(2).reshape(k_dir, N_tot, hv * dk)
+        del gdg_flip
     else:
         if B_doc > 1:
             gbeta = gbeta_c.view(k_dir, N_doc, B_doc, hv).transpose(1, 2).reshape(k_dir, N_tot, hv)
             gdgc = gdgc_c.view(k_dir, N_doc, B_doc, hv).transpose(1, 2).reshape(k_dir, N_tot, hv)
         else:
             gbeta, gdgc = gbeta_c, gdgc_c
+        del gbeta_c, gdgc_c
         gdg = gdgc.view(k_dir, B_doc, N_doc, hv).flip(2).cumsum(dim=2).flip(2).reshape(k_dir, N_tot, hv)
+        del gdgc
     gb, ga = gbeta * m.db, gdg * m.dga
-    gx = gx + (gb.to(dt) @ m.w_b + ga.to(dt) @ m.w_a).to(work)
+    del gbeta, gdg
+    gx = gx + _lin_t(gb.to(dt), m.w_b).to(work) + _lin_t(ga.to(dt), m.w_a).to(work)
 
     e: torch.Tensor | None = None
     if m.rx is not None:
         assert m.bu is not None and m.au is not None
         e_acc = -((gb * m.bu).sum(dim=-1) + (ga * m.au).sum(dim=-1)).unsqueeze(-1)
-        if m.zu is not None:
-            e_acc = e_acc - (gz * m.zu).sum(dim=(-2, -1)).unsqueeze(-1)
+        if e_z is not None:
+            e_acc = e_acc + e_z
         e = e_acc
+    del gb, ga, e_z
 
     def _qkv_back(conv_dt: torch.Tensor) -> torch.Tensor:
         if fp8_w is not None:
             assert seed is not None
             return cuda_kernels.linear_fp8_sr(conv_dt, fp8_w["w_qkv_t"][0], fp8_w["w_qkv_t"][1], seed).to(work)
         if m.w_qkv is not None:
-            return F.linear(conv_dt, m.w_qkv.T).to(work)
+            return _lin_t(conv_dt, m.w_qkv).to(work)
         assert m.w_qkv_parts is not None
         wq, wk, wv = m.w_qkv_parts
         cq_t, ck_t, cv_t = conv_dt.split([int(wq.shape[0]), int(wk.shape[0]), int(wv.shape[0])], dim=-1)
-        return (F.linear(cq_t, wq.T) + F.linear(ck_t, wk.T) + F.linear(cv_t, wv.T)).to(work)
+        return (_lin_t(cq_t, wq) + _lin_t(ck_t, wk) + _lin_t(cv_t, wv)).to(work)
 
     if use_cuda_core:
         if m.B is not None:
@@ -1090,22 +1558,31 @@ def _delta_vjp(
             gdv = gdv_c.view(k_dir, N_doc, B_doc, hv, dv).transpose(1, 2).reshape(k_dir, N_tot, hv, dv)
         else:
             gdq, gdk, gdv = gdq_c, gdk_c, gdv_c
+        del gdq_c, gdk_c, gdv_c
         rep = hv // hk
         if rep == 1:
             gq_hk, gk_hk = gdq, gdk
         else:
             def _sum_rep(t: torch.Tensor) -> torch.Tensor:
                 if not t.is_contiguous():
-                    return t.transpose(1, 2).unflatten(1, (hk, rep)).sum(dim=2).transpose(1, 2)
+                    u = t.unflatten(2, (hk, rep))
+                    acc = u[:, :, :, 0]
+                    for r in range(1, rep):
+                        acc = acc + u[:, :, :, r]
+                    return acc
                 return t.unflatten(2, (hk, rep)).sum(dim=3)
 
             gq_hk, gk_hk = _sum_rep(gdq), _sum_rep(gdk)
+        del gdq, gdk
         if m.B is not None:
             gq_hk = torch.einsum("bnhe,hke->bnhk", gq_hk, m.B)
         gq0 = _l2_jvp(gq_hk * (dk**-0.5), m.q0, m.rq0).reshape(k_dir, N_tot, -1)
         gk0 = _l2_jvp(gk_hk, m.k0, m.rk0).reshape(k_dir, N_tot, -1)
+        del gq_hk, gk_hk
         gc_all = torch.cat((gq0, gk0, gdv.reshape(k_dir, N_tot, -1)), dim=-1) * m.sc
+        del gq0, gk0, gdv
         conv_back = _conv_t(gc_all.view(k_dir * B_doc, N_doc, -1), m.wc).reshape(k_dir, N_tot, -1)
+        del gc_all
         gx = gx + _qkv_back(conv_back.to(dt))
 
     if split_rx:
@@ -1141,10 +1618,14 @@ def delta_pattern_prefix(la: DeltaNetSpec | nn.Module, x_pre: torch.Tensor) -> d
         work=work,
     )
     if spec.vector_decay:
-        gc_p = g_p_raw.transpose(1, 2).cumsum(dim=2)  # [D, Hv, P, dk]
+        g_pt = g_p_raw.transpose(1, 2)
+        if work == torch.float32:
+            g_pt = g_pt.clamp_min(-105.0)
+        gc_p = g_pt.cumsum(dim=2)  # [D, Hv, P, dk]
         kh_p_rep = kh_p.repeat_interleave(rep, dim=1) if rep > 1 else kh_p
+        leaf_p = _vec_choose_leaf(gc_p, lower_bound=spec.decay_lower_bound)
         L_pp = torch.eye(P, device=x_pre.device, dtype=work) + beta_p[..., None] * _vec_gram(
-            kh_p_rep, kh_p_rep, gc_p, strict=True
+            kh_p_rep, kh_p_rep, gc_p, strict=True, leaf=leaf_p
         )
         Linv_beta_p = _unit_tril_inv(L_pp) * beta_p[..., None, :]  # [D, Hv, P, P]
         if P > 0:
@@ -1155,7 +1636,10 @@ def delta_pattern_prefix(la: DeltaNetSpec | nn.Module, x_pre: torch.Tensor) -> d
             gc_ref = gc_p.new_zeros((D, hv, 1, dk))
             K_pre_M = kh_p.new_zeros((D, hv, dk, 0))
     else:
-        gc_p = g_p_raw.transpose(1, 2).cumsum(dim=-1)
+        g_ps = g_p_raw.transpose(1, 2)
+        if work == torch.float32:
+            g_ps = g_ps.clamp_min(-105.0)
+        gc_p = g_ps.cumsum(dim=-1)
         kk_p_k = kh_p @ kh_p.mT
         if work == torch.float32 and cuda_kernels.available() and x_pre.is_cuda:
             L_pp, _ = cuda_kernels.delta_lw(kk_p_k, kk_p_k, gc_p, beta_p, w_dtype=torch.float32)
@@ -1232,15 +1716,22 @@ def delta_pattern_suffix_key(
     qh_rep_full = qh_s.repeat_interleave(rep, dim=1) if rep > 1 else qh_s
     kh_rep = kh_s.repeat_interleave(rep, dim=1) if rep > 1 else kh_s
     if spec.vector_decay:
-        g_s_cum = g_s_raw.transpose(1, 2).cumsum(dim=2)  # [DB, Hv, S, dk]
+        g_st = g_s_raw.transpose(1, 2)
+        if work == torch.float32:
+            g_st = g_st.clamp_min(-105.0)
+        g_s_cum = g_st.cumsum(dim=2)  # [DB, Hv, S, dk]
+        leaf_s = _vec_choose_leaf(g_s_cum, lower_bound=spec.decay_lower_bound)
         L_ss = torch.eye(S, device=x_suf.device, dtype=work) + beta_s[..., None] * _vec_gram(
-            kh_rep, kh_rep, g_s_cum, strict=True
+            kh_rep, kh_rep, g_s_cum, strict=True, leaf=leaf_s
         )
-        W_ss = _vec_gram(qh_rep_full, kh_rep, g_s_cum, strict=False)
+        W_ss = _vec_gram(qh_rep_full, kh_rep, g_s_cum, strict=False, leaf=leaf_s)
         W_as = W_ss[:, :, 1:]
         g_s_exp = g_s_cum.exp()  # [DB, Hv, S, dk]
     else:
-        g_s_cum = g_s_raw.transpose(1, 2).cumsum(dim=-1)  # [DB, Hv, S]
+        g_ss = g_s_raw.transpose(1, 2)
+        if work == torch.float32:
+            g_ss = g_ss.clamp_min(-105.0)
+        g_s_cum = g_ss.cumsum(dim=-1)  # [DB, Hv, S]
         qk_ss = qh_s @ kh_s.mT
         kk_ss = kh_s @ kh_s.mT
         if work == torch.float32 and cuda_kernels.available() and x_suf.is_cuda:
@@ -1292,8 +1783,8 @@ __all__ = [
     "_unit_tril_inv",
     "_vec_apply",
     "_vec_apply_t",
+    "_vec_choose_leaf",
     "_vec_gram",
-    "_vec_span_is_safe",
     "delta_pattern",
     "delta_pattern_prefix",
     "delta_pattern_suffix_key",
