@@ -55,6 +55,11 @@ def _require_triton() -> None:
         raise RuntimeError("CUDA Triton kernels require `triton` to be installed")
 
 
+def _delta_prec() -> str:
+    """Use TF32 Tensor Cores in DeltaNet sweeps when TF32 matmuls are enabled, else IEEE FP32."""
+    return "tf32" if torch.get_float32_matmul_precision() != "highest" else "ieee"
+
+
 if HAS_TRITON:  # pragma: no cover
 
     @triton.jit
@@ -277,6 +282,7 @@ if HAS_TRITON:  # pragma: no cover
         DV: tl.constexpr,
         BK: tl.constexpr,
         BV: tl.constexpr,
+        PREC: tl.constexpr,
     ):
         i_v = tl.program_id(0).to(tl.int64)
         i_bh = tl.program_id(1).to(tl.int64)
@@ -321,12 +327,12 @@ if HAS_TRITON:  # pragma: no cover
                 if NK == 1:
                     kk_saved = kk
                     dkk_saved = dkk
-                a0 += tl.dot(dqq, tl.trans(kk), input_precision="ieee") + tl.dot(qq, tl.trans(dkk), input_precision="ieee")
-                dk_kt = tl.dot(dkk, tl.trans(kk), input_precision="ieee")
+                a0 += tl.dot(dqq, tl.trans(kk), input_precision=PREC) + tl.dot(qq, tl.trans(dkk), input_precision=PREC)
+                dk_kt = tl.dot(dkk, tl.trans(kk), input_precision=PREC)
                 a1 += dk_kt + tl.trans(dk_kt)
                 hs = tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + ov[None, :])
-                o += tl.dot(dqq * qd[:, None], hs, input_precision="ieee")
-                dcu += tl.dot(dkk * qd[:, None], hs, input_precision="ieee")
+                o += tl.dot(dqq * qd[:, None], hs, input_precision=PREC)
+                dcu += tl.dot(dkk * qd[:, None], hs, input_precision=PREC)
                 if kb == 0:
                     hb = h0
                 elif kb == 1:
@@ -335,8 +341,8 @@ if HAS_TRITON:  # pragma: no cover
                     hb = h2
                 else:
                     hb = h3
-                o += tl.dot(qq * qd[:, None], hb, input_precision="ieee")
-                dcu += tl.dot(kk * qd[:, None], hb, input_precision="ieee")
+                o += tl.dot(qq * qd[:, None], hb, input_precision=PREC)
+                dcu += tl.dot(kk * qd[:, None], hb, input_precision=PREC)
             sq = (i_h * NT + c) * C * C + oc[:, None] * C + oc[None, :]
             e = dgv[:, None] - dgv[None, :]
             qk = tl.load(qkd + sq)
@@ -344,12 +350,12 @@ if HAS_TRITON:  # pragma: no cover
             a1 = tl.where(strict, a1 * dec, 0.0) + e * tl.load(kkd + sq)
             fv = (i_h * TP + t[:, None]) * DV + ov[None, :]
             uu = tl.load(u + fv)
-            o += dgv[:, None] * tl.load(qh + fv) + tl.dot(a0, uu, input_precision="ieee")
-            dcu += dgv[:, None] * tl.load(kh + fv) + tl.dot(a1, uu, input_precision="ieee")
+            o += dgv[:, None] * tl.load(qh + fv) + tl.dot(a0, uu, input_precision=PREC)
+            dcu += dgv[:, None] * tl.load(kh + fv) + tl.dot(a1, uu, input_precision=PREC)
             dvv = tl.load(dv + i_b * svb + r[:, None] * svn + i_h * svh + ov[None, :], mask=ok[:, None], other=0.0)
             bt = tl.load(beta + i_h * TP + t)
-            x = tl.dot(tl.load(tinv + sq), dbv[:, None] * tl.load(vmc + fv) + bt[:, None] * (dvv - dcu), input_precision="ieee")
-            o += tl.dot(qk, x, input_precision="ieee")
+            x = tl.dot(tl.load(tinv + sq), dbv[:, None] * tl.load(vmc + fv) + bt[:, None] * (dvv - dcu), input_precision=PREC)
+            o += tl.dot(qk, x, input_precision=PREC)
             tl.store(out + i_b * sob + r[:, None] * son + i_h * soh + ov[None, :], o, mask=ok[:, None])
             for kb in tl.static_range(NK):
                 if NK == 1:
@@ -359,8 +365,8 @@ if HAS_TRITON:  # pragma: no cover
                     ck = kb * BK + obk
                     kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :]) * kd[:, None]
                     dkk = tl.load(dk + i_b * skb + r[:, None] * skn + i_hk * skh + ck[None, :], mask=ok[:, None], other=0.0)
-                upd = tl.dot(tl.trans(dkk * kd[:, None] - dgv[:, None] * kk), uu, input_precision="ieee") + tl.dot(
-                    tl.trans(kk), x, input_precision="ieee"
+                upd = tl.dot(tl.trans(dkk * kd[:, None] - dgv[:, None] * kk), uu, input_precision=PREC) + tl.dot(
+                    tl.trans(kk), x, input_precision=PREC
                 )
                 if kb == 0:
                     h0 = h0 * cd + upd
@@ -408,6 +414,7 @@ if HAS_TRITON:  # pragma: no cover
         DV: tl.constexpr,
         BK: tl.constexpr,
         BV: tl.constexpr,
+        PREC: tl.constexpr,
     ):
         i_v = tl.program_id(0).to(tl.int64)
         i_bh = tl.program_id(1).to(tl.int64)
@@ -436,7 +443,7 @@ if HAS_TRITON:  # pragma: no cover
             cd = tl.exp(g_end)
             goc = tl.load(go + i_b * sgb + r[:, None] * sgn + i_h * sgh + ov[None, :], mask=ok[:, None], other=0.0)
             sq = (i_h * NT + c) * C * C + oc[:, None] * C + oc[None, :]
-            rhs = tl.dot(tl.trans(tl.load(qkd + sq)), goc, input_precision="ieee")
+            rhs = tl.dot(tl.trans(tl.load(qkd + sq)), goc, input_precision=PREC)
             fv = (i_h * TP + t[:, None]) * DV + ov[None, :]
             uu = tl.load(u + fv) * kd[:, None]
             for kb in tl.static_range(NK):
@@ -450,10 +457,10 @@ if HAS_TRITON:  # pragma: no cover
                     ab = a2
                 else:
                     ab = a3
-                rhs = tl.dot(kk, ab, rhs, input_precision="ieee")
+                rhs = tl.dot(kk, ab, rhs, input_precision=PREC)
                 gs = gks + i_v * ssv + i_b * ssb + r[:, None] * ssn + i_h * ssh + ck[None, :]
-                tl.store(gs, tl.dot(uu, tl.trans(ab), input_precision="ieee"), mask=ok[:, None])
-            x = tl.where(ok[:, None], tl.dot(tl.trans(tl.load(tinv + sq)), rhs, input_precision="ieee"), 0.0)
+                tl.store(gs, tl.dot(uu, tl.trans(ab), input_precision=PREC), mask=ok[:, None])
+            x = tl.where(ok[:, None], tl.dot(tl.trans(tl.load(tinv + sq)), rhs, input_precision=PREC), 0.0)
             bt = tl.load(beta + i_h * TP + t)
             tl.store(gdv + i_b * sdb + r[:, None] * sdn + i_h * sdh + ov[None, :], bt[:, None] * x, mask=ok[:, None])
             tl.store(gbp + i_v * spv + i_b * spb + r * spn + i_h, tl.sum(x * tl.load(vmc + fv), 1), mask=ok)
@@ -463,7 +470,7 @@ if HAS_TRITON:  # pragma: no cover
                 qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :]) * qd[:, None]
                 kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :]) * qd[:, None]
                 upd = tl.dot(
-                    tl.trans(kk), -xb, tl.dot(tl.trans(qq), goc, input_precision="ieee"), input_precision="ieee"
+                    tl.trans(kk), -xb, tl.dot(tl.trans(qq), goc, input_precision=PREC), input_precision=PREC
                 )
                 if kb == 0:
                     a0 = a0 * cd + upd
@@ -513,6 +520,7 @@ if HAS_TRITON:  # pragma: no cover
         BV: tl.constexpr,
         B,
         CB: tl.constexpr,
+        PREC: tl.constexpr,
     ):
         i_k = tl.program_id(0).to(tl.int64)
         c = tl.program_id(1).to(tl.int64)
@@ -544,10 +552,10 @@ if HAS_TRITON:  # pragma: no cover
             if NV == 1:
                 goc = tl.load(go + i_b64 * sgb + r[:, None] * sgn + i_h * sgh + obv[None, :], mask=ok[:, None], other=0.0)
                 gbl = -tl.load(gdv + i_b64 * sdb + r[:, None] * sdn + i_h * sdh + obv[None, :], mask=ok[:, None], other=0.0)
-                p = tl.dot(goc, tl.trans(uu_hoist), p, input_precision="ieee")
-                pb = tl.dot(gbl, tl.trans(uu_hoist), pb, input_precision="ieee")
-                gqc = tl.dot(goc * qd[:, None], hs_hoist, gqc, input_precision="ieee")
-                gkh = tl.dot(gbl * qd[:, None], hs_hoist, gkh, input_precision="ieee")
+                p = tl.dot(goc, tl.trans(uu_hoist), p, input_precision=PREC)
+                pb = tl.dot(gbl, tl.trans(uu_hoist), pb, input_precision=PREC)
+                gqc = tl.dot(goc * qd[:, None], hs_hoist, gqc, input_precision=PREC)
+                gkh = tl.dot(gbl * qd[:, None], hs_hoist, gkh, input_precision=PREC)
             else:
                 for vb in tl.static_range(NV):
                     cv = vb * BV + obv
@@ -555,16 +563,16 @@ if HAS_TRITON:  # pragma: no cover
                     gbl = -tl.load(gdv + i_b64 * sdb + r[:, None] * sdn + i_h * sdh + cv[None, :], mask=ok[:, None], other=0.0)
                     uu = tl.load(u + (i_h * TP + t[:, None]) * DV + cv[None, :])
                     hs = tl.trans(tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + cv[None, :]))
-                    p = tl.dot(goc, tl.trans(uu), p, input_precision="ieee")
-                    pb = tl.dot(gbl, tl.trans(uu), pb, input_precision="ieee")
-                    gqc = tl.dot(goc * qd[:, None], hs, gqc, input_precision="ieee")
-                    gkh = tl.dot(gbl * qd[:, None], hs, gkh, input_precision="ieee")
+                    p = tl.dot(goc, tl.trans(uu), p, input_precision=PREC)
+                    pb = tl.dot(gbl, tl.trans(uu), pb, input_precision=PREC)
+                    gqc = tl.dot(goc * qd[:, None], hs, gqc, input_precision=PREC)
+                    gkh = tl.dot(gbl * qd[:, None], hs, gkh, input_precision=PREC)
             p = p * dec
             pb = tl.where(oc[:, None] > oc[None, :], pb * dec, 0.0)
-            gqc = tl.dot(p, kk, gqc, input_precision="ieee")
-            gkh = tl.dot(pb, kk, gkh, input_precision="ieee")
+            gqc = tl.dot(p, kk, gqc, input_precision=PREC)
+            gkh = tl.dot(pb, kk, gkh, input_precision=PREC)
             gkt = tl.load(gks + i_b64 * ssb + r[:, None] * ssn + i_h * ssh + ck[None, :], mask=ok[:, None], other=0.0)
-            gkt = tl.dot(tl.trans(pb), kk, tl.dot(tl.trans(p), qq, gkt, input_precision="ieee"), input_precision="ieee")
+            gkt = tl.dot(tl.trans(pb), kk, tl.dot(tl.trans(p), qq, gkt, input_precision=PREC), input_precision=PREC)
             rows = i_b64 * sqb + r[:, None] * sqn + i_h * sqh + ck[None, :]
             tl.store(gq + rows, gqc, mask=ok[:, None])
             tl.store(gk + rows, gkh + gkt, mask=ok[:, None])
@@ -987,7 +995,7 @@ if HAS_TRITON:  # pragma: no cover
             if HAS_N2:
                 n2 = tl.load(n2_ptr + r64 * D + od, mask=dm, other=0.0).to(tl.float32)
                 val = val * n2[None, :]
-            tl.store(out_ptr + (of[:, None] * N + r64) * D + od[None, :], val.to(tl.bfloat16), mask=mask)
+            tl.store(out_ptr + (of[:, None] * N + r64) * D + od[None, :], val.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _sr_fp8_1d(x_ptr, y_ptr, inv_s_ptr, n_elements, seed_ptr, BLOCK: tl.constexpr):
@@ -2105,6 +2113,7 @@ def _delta_jvp_op(
             DV=DV,
             BK=BK,
             BV=BV,
+            PREC=_delta_prec(),
             **launch,
         )
     return out
@@ -2192,6 +2201,7 @@ def _delta_vjp_op(
     gdv = torch.empty(b, N, hv, DV, device=go.device, dtype=torch.float32)
     gbp = torch.empty(nv, b, N, hv, device=go.device, dtype=torch.float32)
     gks_p = torch.empty(nv, b, N, hv, DK, device=go.device, dtype=torch.float32)
+    prec = _delta_prec()
     with torch.cuda.device(go.device) if go.is_cuda else contextlib.nullcontext():
         _vjp_r[(nv, b * hv)](
             q,
@@ -2220,6 +2230,7 @@ def _delta_vjp_op(
             DV=DV,
             BK=BK,
             BV=BV,
+            PREC=prec,
             **launch,
         )
     gks = gks_p[0] if nv == 1 else gks_p.sum(0)
@@ -2257,6 +2268,7 @@ def _delta_vjp_op(
             BV=BV,
             B=b,
             CB=CB,
+            PREC=prec,
             **launch,
         )
     return gq, gk, gdv, gbp[0] if nv == 1 else gbp.sum(0), gcp.sum(0)
@@ -2535,14 +2547,14 @@ def build_rows_bf16(
     cu: torch.Tensor | None,
     n2_a: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Coalesced CUDA kernel building ``[F, n*D]`` bf16 for dense MLP row contraction."""
+    """Coalesced CUDA kernel building ``[F, n*D]`` bf16/fp16 for dense MLP row contraction."""
     _require_triton()
     wg_c = wg.contiguous()
     wu_c = wg_c if wu is None else wu.contiguous()
     cg_c = cg.contiguous()
     cu_c = cg_c if cu is None else cu.contiguous()
     n, (F, D) = cg_c.shape[0], wg_c.shape
-    out = torch.empty(F, n * D, device=wg_c.device, dtype=torch.bfloat16)
+    out = torch.empty(F, n * D, device=wg_c.device, dtype=wg_c.dtype)
     if F == 0 or n == 0 or D == 0:
         return out
     if n2_a is None:
@@ -2580,7 +2592,7 @@ def _build_rows_bf16_fake(
     cu: torch.Tensor | None,
     n2_a: torch.Tensor | None,
 ) -> torch.Tensor:
-    return wg.new_empty(wg.shape[0], cg.shape[0] * wg.shape[1], dtype=torch.bfloat16)
+    return wg.new_empty(wg.shape[0], cg.shape[0] * wg.shape[1], dtype=wg.dtype)
 
 
 def sr_fp8(

@@ -16,6 +16,7 @@ Supports:
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -887,7 +888,18 @@ def _tangent_dtype(maps: Sequence[Layer]) -> torch.dtype:
         return torch.float64
     if dt == torch.bfloat16:
         return torch.bfloat16
+    if dt == torch.float16:
+        _, _, dev = rows(maps)
+        if dev.type != "cuda" or torch.cuda.is_bf16_supported():
+            return torch.bfloat16
     return torch.float32
+
+
+def _sweep_tf32_ctx(maps: Sequence[Layer | None]) -> contextlib.AbstractContextManager[None]:
+    """Force full IEEE FP32 on FP32 models; half-precision models honor the caller's TF32 setting."""
+    if any(m is not None and _dtype(m) == torch.float32 for m in maps):
+        return no_tf32()
+    return contextlib.nullcontext()
 
 
 def _blocks(k: int, dim_batch: int, N: int = 128) -> list[tuple[int, int]]:
@@ -991,15 +1003,19 @@ def _outer_tile(
     if avail_bytes is not None:
         elem_bytes = torch.empty((), dtype=tdt).element_size()
         per_dir = max(1, int(n_bufs) * int(N) * int(d) * int(elem_bytes))
-        raw_k = int((0.50 * float(avail_bytes)) // per_dir)
-        shift = (max(0, int(N) - 1) // 128).bit_length()
-        b_eff = max(1, min(int(dim_batch), max(32, int(dim_batch) >> shift)))
-        if raw_k >= k_i:
+        single_pass_headroom = max(12 << 30, int(0.25 * float(avail_bytes)))
+        if k_i * per_dir <= avail_bytes - single_pass_headroom:
             out = k_i
-        elif raw_k >= b_eff:
-            out = (raw_k // b_eff) * b_eff
         else:
-            out = max(1, raw_k)
+            raw_k = int((0.50 * float(avail_bytes)) // per_dir)
+            shift = (max(0, int(N) - 1) // 128).bit_length()
+            b_eff = max(1, min(int(dim_batch), max(32, int(dim_batch) >> shift)))
+            if raw_k >= k_i:
+                out = k_i
+            elif raw_k >= b_eff:
+                out = (raw_k // b_eff) * b_eff
+            else:
+                out = max(1, raw_k)
     if cap is not None:
         out = max(1, min(out, int(cap)))
     return out
@@ -2869,7 +2885,7 @@ def _s_lens_sweep(
     bidir_skip: tuple[int, int, int] | None = None,
 ) -> None:
     try:
-        with no_tf32():
+        with _sweep_tf32_ctx(maps):
             _s_lens_sweep_body(
                 model_or_spec,
                 maps,
@@ -3801,7 +3817,7 @@ def _r_lens_sweep(
     bidir_skip: tuple[int, int, int] | None = None,
 ) -> None:
     try:
-        with no_tf32():
+        with _sweep_tf32_ctx(maps):
             _r_lens_sweep_body(
                 model_or_spec,
                 maps,
@@ -4990,7 +5006,7 @@ def input_reads_doc(
     mix_dn_vjp_fn = _maybe_compile(_input_read_dn_step, dev, use_compile)
     par_at_vjp_fn = _maybe_compile(_input_read_par_step, dev, use_compile)
     par_dn_vjp_fn = _maybe_compile(_input_read_par_dn_step, dev, use_compile)
-    with no_tf32():
+    with _sweep_tf32_ctx(maps):
         for c0, b_chunk in _blocks(n_cov, dim_batch, N):
             chunk_orig = order_idx[c0 : c0 + b_chunk]
             chunk_layers = [layer_list[i] for i in chunk_orig]

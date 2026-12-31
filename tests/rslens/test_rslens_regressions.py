@@ -1362,3 +1362,66 @@ def test_layer_reads_moments_zero_and_constant_columns_no_nans() -> None:
         u3 = c3 / sd3
         assert torch.allclose(skew[3].double(), u3.pow(3).mean(), atol=1e-5, rtol=1e-5)
         assert torch.allclose(kurt[3].double(), u3.pow(4).mean(), atol=1e-5, rtol=1e-5)
+
+
+def test_fp16_bf16_tangent_dtype_outer_tile_single_pass_and_tf32_ctx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FP16 layers use BF16 tangents, _outer_tile avoids unneeded tiling with >=12 GiB headroom, and TF32 is gated by dtype."""
+    torch.manual_seed(113)
+    d = 8
+    ids = torch.randint(0, 16, (6,))
+    base = _make_nonbar_spec(d=d, n_layers=1, parallel=False, seed=113)
+
+    def _to_dtype(spec: StackSpec, dt: torch.dtype) -> StackSpec:
+        from dataclasses import replace
+
+        def _c(t: torch.Tensor | None) -> torch.Tensor | None:
+            return None if t is None else t.to(dt)
+
+        def _cn(n: NormSpec | None) -> NormSpec | None:
+            return None if n is None else replace(n, weight=_c(n.weight))
+
+        blocks = []
+        for b in spec.blocks:
+            mx = b.mixer
+            assert isinstance(mx, AttentionSpec)
+            mx2 = replace(mx, wo=mx.wo.to(dt), wq=_c(mx.wq), wk=_c(mx.wk), wv=_c(mx.wv))
+            ml = b.mlp
+            assert isinstance(ml, DenseMLPSpec)
+            ml2 = replace(ml, wg=ml.wg.to(dt), wd=ml.wd.to(dt), wu=_c(ml.wu))
+            blocks.append(replace(b, mixer=mx2, mlp=ml2, n1=_cn(b.n1), n2=_cn(b.n2)))
+        return replace(spec, blocks=tuple(blocks), embed_weight=_c(spec.embed_weight), final_norm=_cn(spec.final_norm))
+
+    maps_f32 = linearize(_to_dtype(base, torch.float32), ids, skip_first=0, drop_last=False)
+    maps_bf16 = linearize(_to_dtype(base, torch.bfloat16), ids, skip_first=0, drop_last=False)
+    maps_fp16 = linearize(_to_dtype(base, torch.float16), ids, skip_first=0, drop_last=False)
+
+    assert transport_mod._tangent_dtype(maps_f32) == torch.float32
+    assert transport_mod._tangent_dtype(maps_bf16) == torch.bfloat16
+    assert transport_mod._tangent_dtype(maps_fp16) == torch.bfloat16
+
+    prev = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        with transport_mod._sweep_tf32_ctx(maps_f32):
+            assert torch.get_float32_matmul_precision() == "highest"
+        assert torch.get_float32_matmul_precision() == "high"
+        with transport_mod._sweep_tf32_ctx(maps_bf16):
+            assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(prev)
+
+    class _DummyCtx:
+        def __init__(self, _dev: object) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    fake_cuda = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "device", _DummyCtx)
+    # Pythia-12B at T=384 (N=367, d=5120, n_bufs=2, bf16 -> 35.8 GiB) with 53.5 GiB free (>17 GiB headroom) stays untiled!
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (int(53.5 * 1024**3), int(79.2 * 1024**3)))
+    assert transport_mod._outer_tile(5120, 367, 5120, 2, torch.bfloat16, fake_cuda, 256) == 5120

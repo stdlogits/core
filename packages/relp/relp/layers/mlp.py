@@ -300,6 +300,70 @@ def slice_mlp(m: Layer, s: int, e: int) -> MLPChunk:
     return MLPChunk(sub, _slice_norm(m.n2, s, e), _slice_norm(m.post2, s, e), m.s, m.fp8)
 
 
+@torch.library.custom_op("relp::contract_rows_chunked", mutates_args=())
+def _contract_rows_chunked(
+    wg: torch.Tensor,
+    wu: torch.Tensor | None,
+    wd: torch.Tensor,
+    cg: torch.Tensor,
+    cu: torch.Tensor | None,
+    n2_a: torch.Tensor | None,
+    f_step: int,
+    backend: str,
+) -> torch.Tensor:
+    """Chunked dense MLP row contraction kept opaque to TorchInductor so multi-chunk loops never unroll."""
+    n, (d_ff, d) = int(cg.shape[0]), (int(wg.shape[0]), int(wg.shape[1]))
+    dt = wd.dtype
+    work = promote_work_dtype(dt)
+    acc = wd.new_zeros((int(wd.shape[0]), n * d), dtype=work)
+    if backend in ("cuda", "mps"):
+        build_fn = cuda_kernels.build_rows_bf16 if backend == "cuda" else mps_kernels.build_rows
+        for f0 in range(0, d_ff, f_step):
+            f1 = min(f0 + f_step, d_ff)
+            rows = build_fn(
+                wg[f0:f1],
+                None if wu is None else wu[f0:f1],
+                cg[:, f0:f1],
+                None if cu is None else cu[:, f0:f1],
+                n2_a,
+            )
+            acc.add_(wd[:, f0:f1] @ rows)
+    elif backend == "cpu_low":
+        n2_w = None if n2_a is None else n2_a.to(work)
+        for f0 in range(0, d_ff, f_step):
+            f1 = min(f0 + f_step, d_ff)
+            rows_f = cg[:, f0:f1].to(work).T[..., None] * wg[f0:f1].to(work)[:, None]
+            if wu is not None and cu is not None:
+                rows_f.addcmul_(cu[:, f0:f1].to(work).T[..., None], wu[f0:f1].to(work)[:, None])
+            if n2_w is not None:
+                rows_f.mul_(n2_w[None])
+            acc.add_(wd[:, f0:f1].to(work) @ rows_f.flatten(1))
+    else:
+        for f0 in range(0, d_ff, f_step):
+            f1 = min(f0 + f_step, d_ff)
+            rows_f = cg[:, f0:f1].T[..., None] * wg[f0:f1, None]
+            if wu is not None and cu is not None:
+                rows_f.addcmul_(cu[:, f0:f1].T[..., None], wu[f0:f1, None])
+            if n2_a is not None:
+                rows_f.mul_(n2_a[None])
+            acc.add_(wd[:, f0:f1] @ rows_f.flatten(1))
+    return acc.to(dt).unflatten(1, (n, d)).transpose(0, 1).contiguous()
+
+
+@_contract_rows_chunked.register_fake
+def _contract_rows_chunked_fake(
+    wg: torch.Tensor,
+    wu: torch.Tensor | None,
+    wd: torch.Tensor,
+    cg: torch.Tensor,
+    cu: torch.Tensor | None,
+    n2_a: torch.Tensor | None,
+    f_step: int,
+    backend: str,
+) -> torch.Tensor:
+    return wd.new_empty(cg.shape[0], wd.shape[0], wg.shape[1])
+
+
 def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tensor:
     """Contract a dense MLP's map for ``n`` rows into ``[n, d_out, d_in]``."""
     n, (d_ff, d) = int(g.cg.shape[0]), (int(g.wg.shape[0]), int(g.wg.shape[1]))
@@ -308,7 +372,7 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
     elem = g.wg.element_size()
     row_bytes = max(1, n * d * elem)
 
-    use_cuda_rows = cuda_kernels.available() and g.wd.is_cuda and dt == torch.bfloat16
+    use_cuda_rows = cuda_kernels.available() and g.wd.is_cuda and dt in (torch.bfloat16, torch.float16)
     use_mps_rows = (
         not use_cuda_rows
         and g.wd.is_mps
@@ -322,18 +386,9 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
         if f_step >= d_ff:
             rows = build_fn(g.wg, g.wu, g.cg, g.cu, n2_a)
             return (g.wd @ rows).unflatten(1, (n, d)).transpose(0, 1)
-        acc = g.wd.new_zeros((int(g.wd.shape[0]), n * d), dtype=work)
-        for f0 in range(0, d_ff, f_step):
-            f1 = min(f0 + f_step, d_ff)
-            rows = build_fn(
-                g.wg[f0:f1],
-                None if g.wu is None else g.wu[f0:f1],
-                g.cg[:, f0:f1],
-                None if g.cu is None else g.cu[:, f0:f1],
-                n2_a,
-            )
-            acc.add_(g.wd[:, f0:f1] @ rows)
-        return acc.to(dt).unflatten(1, (n, d)).transpose(0, 1)
+        return _contract_rows_chunked(
+            g.wg, g.wu, g.wd, g.cg, g.cu, n2_a, f_step, "cuda" if use_cuda_rows else "mps"
+        )
 
     cpu_low = g.wd.device.type == "cpu" and dt in (torch.bfloat16, torch.float16)
     row_bytes_fb = max(1, n * d * (4 if cpu_low else elem))
@@ -347,16 +402,7 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
             if n2_w is not None:
                 rows_f.mul_(n2_w[None])
             return (g.wd.to(work) @ rows_f.flatten(1)).to(dt).unflatten(1, (n, d)).transpose(0, 1)
-        acc_fb = g.wd.new_zeros((int(g.wd.shape[0]), n * d), dtype=work)
-        for f0 in range(0, d_ff, f_step):
-            f1 = min(f0 + f_step, d_ff)
-            rows_f = g.cg[:, f0:f1].to(work).T[..., None] * g.wg[f0:f1].to(work)[:, None]
-            if g.wu is not None and g.cu is not None:
-                rows_f.addcmul_(g.cu[:, f0:f1].to(work).T[..., None], g.wu[f0:f1].to(work)[:, None])
-            if n2_w is not None:
-                rows_f.mul_(n2_w[None])
-            acc_fb.add_(g.wd[:, f0:f1].to(work) @ rows_f.flatten(1))
-        return acc_fb.to(dt).unflatten(1, (n, d)).transpose(0, 1)
+        return _contract_rows_chunked(g.wg, g.wu, g.wd, g.cg, g.cu, n2_a, f_step, "cpu_low")
     if f_step >= d_ff:
         rows_f = g.cg.T[..., None] * g.wg[:, None]
         if g.wu is not None and g.cu is not None:
@@ -364,16 +410,7 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
         if n2_a is not None:
             rows_f.mul_(n2_a[None])
         return (g.wd @ rows_f.flatten(1)).unflatten(1, (n, d)).transpose(0, 1)
-    acc_fb = g.wd.new_zeros((int(g.wd.shape[0]), n * d), dtype=work)
-    for f0 in range(0, d_ff, f_step):
-        f1 = min(f0 + f_step, d_ff)
-        rows_f = g.cg[:, f0:f1].T[..., None] * g.wg[f0:f1, None]
-        if g.wu is not None and g.cu is not None:
-            rows_f.addcmul_(g.cu[:, f0:f1].T[..., None], g.wu[f0:f1, None])
-        if n2_a is not None:
-            rows_f.mul_(n2_a[None])
-        acc_fb.add_(g.wd[:, f0:f1] @ rows_f.flatten(1))
-    return acc_fb.to(dt).unflatten(1, (n, d)).transpose(0, 1)
+    return _contract_rows_chunked(g.wg, g.wu, g.wd, g.cg, g.cu, n2_a, f_step, "fallback")
 
 
 def contract_chunk_fp8(

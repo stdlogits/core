@@ -36,6 +36,159 @@ def _attn_tile_steps(BHk: int, k_dir: int, gn: int, tp: int, work: torch.dtype) 
     return h_step, k_step
 
 
+@torch.library.custom_op("relp::attn_core_jvp", mutates_args=())
+def _attn_core_jvp_op(
+    dq_4d: torch.Tensor,
+    dk_4d: torch.Tensor,
+    dv_4d: torch.Tensor,
+    kc: torch.Tensor,
+    vc: torch.Tensor,
+    qr: torch.Tensor,
+    p: torch.Tensor,
+    pv: torch.Tensor,
+    sf_t: torch.Tensor | None,
+    sf_scalar: float,
+    s0: int,
+    use_cuda_sm: bool,
+    use_mps_sm: bool,
+) -> torch.Tensor:
+    """Tiled softmax-attention JVP core kept opaque to TorchInductor so head/dir loops never unroll symbolically."""
+    BHk, k_dir, gn, hd = (int(x) for x in dq_4d.shape)
+    N_doc = int(dk_4d.shape[-1])
+    tp = int(kc.shape[1])
+    mm_dt = dq_4d.dtype
+    work = promote_work_dtype(mm_dt)
+    keys = slice(s0, s0 + N_doc)
+    use_fused_sm = use_cuda_sm or use_mps_sm
+    h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
+    do_h = dq_4d.new_empty((BHk, k_dir, gn, hd))
+    for h0 in range(0, BHk, h_step):
+        h1 = min(h0 + h_step, BHk)
+        hc = h1 - h0
+        kc_h = kc[h0:h1] if kc.dtype == mm_dt else kc[h0:h1].to(mm_dt)
+        vc_h = vc[h0:h1] if vc.dtype == mm_dt else vc[h0:h1].to(mm_dt)
+        qr_h = qr[h0:h1] if qr.dtype == mm_dt else qr[h0:h1].to(mm_dt)
+        p_h3 = p[h0:h1]
+        p_h = p_h3[:, None]
+        pv_h = pv[h0:h1] if pv.dtype == mm_dt else pv[h0:h1].to(mm_dt)
+        sf_h = None if sf_t is None else sf_t[h0:h1]
+        for k0 in range(0, k_dir, k_step):
+            k1 = min(k0 + k_step, k_dir)
+            kc_ = k1 - k0
+            dq_t = dq_4d[h0:h1, k0:k1].reshape(hc, kc_ * gn, hd)
+            dk_t = dk_4d[h0:h1, :, k0:k1].reshape(hc, hd, kc_ * N_doc)
+            dv_t = dv_4d[h0:h1, :, k0:k1].reshape(hc, N_doc, kc_ * hd)
+            ds1 = torch.bmm(dq_t, kc_h.mT).view(hc, kc_, gn, tp)
+            ds2 = torch.bmm(qr_h, dk_t).view(hc, gn, kc_, N_doc)
+            if use_fused_sm:
+                sm_fn = cuda_kernels.attn_softmax_jvp if use_cuda_sm else mps_kernels.attn_softmax_jvp
+                dp = sm_fn(ds1, ds2, p_h3, sf_h, sf_scalar, s0)
+            else:
+                ds = ds1.to(work)
+                ds[..., keys].add_(ds2.transpose(1, 2))
+                if sf_h is not None:
+                    ds.mul_(sf_h[:, None])
+                ds.mul_(p_h)
+                ds.addcmul_(p_h, ds.sum(dim=-1, keepdim=True), value=-1.0)
+                dp = ds.to(mm_dt)
+                del ds
+            do_tile = torch.bmm(dp.reshape(hc, kc_ * gn, tp), vc_h).view(hc, kc_, gn, hd)
+            do_tile.add_(torch.bmm(pv_h, dv_t).view(hc, gn, kc_, hd).transpose(1, 2))
+            do_h[h0:h1, k0:k1] = do_tile
+    return do_h
+
+
+@_attn_core_jvp_op.register_fake
+def _attn_core_jvp_fake(
+    dq_4d: torch.Tensor,
+    dk_4d: torch.Tensor,
+    dv_4d: torch.Tensor,
+    kc: torch.Tensor,
+    vc: torch.Tensor,
+    qr: torch.Tensor,
+    p: torch.Tensor,
+    pv: torch.Tensor,
+    sf_t: torch.Tensor | None,
+    sf_scalar: float,
+    s0: int,
+    use_cuda_sm: bool,
+    use_mps_sm: bool,
+) -> torch.Tensor:
+    return dq_4d.new_empty(dq_4d.shape)
+
+
+@torch.library.custom_op("relp::attn_core_vjp", mutates_args=())
+def _attn_core_vjp_op(
+    go_4d: torch.Tensor,
+    kc: torch.Tensor,
+    vc: torch.Tensor,
+    qr: torch.Tensor,
+    p: torch.Tensor,
+    sf_t: torch.Tensor | None,
+    sf_scalar: float,
+    s0: int,
+    n_doc: int,
+    use_cuda_sm: bool,
+    use_mps_sm: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tiled softmax-attention VJP core kept opaque to TorchInductor so head/dir loops never unroll symbolically."""
+    BHk, k_dir, gn, hd = (int(x) for x in go_4d.shape)
+    tp = int(kc.shape[1])
+    mm_dt = go_4d.dtype
+    work = promote_work_dtype(mm_dt)
+    keys = slice(s0, s0 + n_doc)
+    use_fused_sm = use_cuda_sm or use_mps_sm
+    h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
+    gq_h = go_4d.new_empty((BHk, k_dir, gn, hd))
+    gk_h = go_4d.new_empty((BHk, k_dir, n_doc, hd))
+    for h0 in range(0, BHk, h_step):
+        h1 = min(h0 + h_step, BHk)
+        hc = h1 - h0
+        kc_h = kc[h0:h1] if kc.dtype == mm_dt else kc[h0:h1].to(mm_dt)
+        vc_h = vc[h0:h1] if vc.dtype == mm_dt else vc[h0:h1].to(mm_dt)
+        qr_h = qr[h0:h1] if qr.dtype == mm_dt else qr[h0:h1].to(mm_dt)
+        p_h3 = p[h0:h1]
+        p_h = p_h3[:, None]
+        sf_h = None if sf_t is None else sf_t[h0:h1]
+        for k0 in range(0, k_dir, k_step):
+            k1 = min(k0 + k_step, k_dir)
+            kc_ = k1 - k0
+            go_t = go_4d[h0:h1, k0:k1].reshape(hc, kc_ * gn, hd)
+            gp_in = torch.bmm(go_t, vc_h.mT).view(hc, kc_, gn, tp)
+            if use_fused_sm:
+                sm_fn = cuda_kernels.attn_softmax_vjp if use_cuda_sm else mps_kernels.attn_softmax_vjp
+                gs = sm_fn(gp_in, p_h3, sf_h, sf_scalar)
+            else:
+                gp = gp_in.to(work)
+                gp.mul_(p_h)
+                gp.addcmul_(p_h, gp.sum(dim=-1, keepdim=True), value=-1.0)
+                if sf_h is not None:
+                    gp.mul_(sf_h[:, None])
+                gs = gp.to(mm_dt)
+                del gp
+            gq_h[h0:h1, k0:k1] = torch.bmm(gs.reshape(hc, kc_ * gn, tp), kc_h).view(hc, kc_, gn, hd)
+            gk_h[h0:h1, k0:k1] = torch.matmul(gs[..., keys].mT, qr_h[:, None])
+    return gq_h, gk_h
+
+
+@_attn_core_vjp_op.register_fake
+def _attn_core_vjp_fake(
+    go_4d: torch.Tensor,
+    kc: torch.Tensor,
+    vc: torch.Tensor,
+    qr: torch.Tensor,
+    p: torch.Tensor,
+    sf_t: torch.Tensor | None,
+    sf_scalar: float,
+    s0: int,
+    n_doc: int,
+    use_cuda_sm: bool,
+    use_mps_sm: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    BHk, k_dir, _, hd = go_4d.shape
+    return go_4d.new_empty(go_4d.shape), go_4d.new_empty((BHk, k_dir, n_doc, hd))
+
+
 def _attention_primal(
     spec: AttentionSpec,
     x: torch.Tensor,
@@ -448,7 +601,6 @@ def _attn_jvp(
     dv_4d = dv.to(mm_dt).reshape(k_dir, B_doc, N_doc, Hk, hd).permute(1, 3, 2, 0, 4).reshape(BHk, N_doc, k_dir, hd)
 
     keys = slice(m.s0, m.s0 + N_doc)
-    tp = int(m.kc.shape[1])
     pv = m.p[..., keys] if m.p_valid is None else m.p_valid
     sf_is_tensor = isinstance(m.score_factor, torch.Tensor)
     sf_scalar = 1.0 if sf_is_tensor else float(m.score_factor)
@@ -463,41 +615,10 @@ def _attn_jvp(
     if not use_fused_sm and not sf_is_tensor and sf_scalar != 1.0:
         dq_4d = (dq_4d.to(work) * sf_scalar).to(mm_dt)
         dk_4d = (dk_4d.to(work) * sf_scalar).to(mm_dt)
-    h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
-    do_h = dq_r.new_empty((BHk, k_dir, gn, hd))
-    for h0 in range(0, BHk, h_step):
-        h1 = min(h0 + h_step, BHk)
-        hc = h1 - h0
-        kc_h = m.kc[h0:h1] if m.kc.dtype == mm_dt else m.kc[h0:h1].to(mm_dt)
-        vc_h = m.vc[h0:h1] if m.vc.dtype == mm_dt else m.vc[h0:h1].to(mm_dt)
-        qr_h = m.qr[h0:h1] if m.qr.dtype == mm_dt else m.qr[h0:h1].to(mm_dt)
-        p_h3 = m.p[h0:h1]
-        p_h = p_h3[:, None]
-        pv_h = pv[h0:h1] if pv.dtype == mm_dt else pv[h0:h1].to(mm_dt)
-        sf_t = m.score_factor[h0:h1] if isinstance(m.score_factor, torch.Tensor) else None
-        for k0 in range(0, k_dir, k_step):
-            k1 = min(k0 + k_step, k_dir)
-            kc_ = k1 - k0
-            dq_t = dq_4d[h0:h1, k0:k1].reshape(hc, kc_ * gn, hd)
-            dk_t = dk_4d[h0:h1, :, k0:k1].reshape(hc, hd, kc_ * N_doc)
-            dv_t = dv_4d[h0:h1, :, k0:k1].reshape(hc, N_doc, kc_ * hd)
-            ds1 = torch.bmm(dq_t, kc_h.mT).view(hc, kc_, gn, tp)
-            ds2 = torch.bmm(qr_h, dk_t).view(hc, gn, kc_, N_doc)
-            if use_fused_sm:
-                sm_fn = cuda_kernels.attn_softmax_jvp if use_cuda_sm else mps_kernels.attn_softmax_jvp
-                dp = sm_fn(ds1, ds2, p_h3, sf_t, sf_scalar, m.s0)
-            else:
-                ds = ds1.to(work)
-                ds[..., keys].add_(ds2.transpose(1, 2))
-                if sf_t is not None:
-                    ds.mul_(sf_t[:, None])
-                ds.mul_(p_h)
-                ds.addcmul_(p_h, ds.sum(dim=-1, keepdim=True), value=-1.0)
-                dp = ds.to(mm_dt)
-                del ds
-            do_tile = torch.bmm(dp.reshape(hc, kc_ * gn, tp), vc_h).view(hc, kc_, gn, hd)
-            do_tile.add_(torch.bmm(pv_h, dv_t).view(hc, gn, kc_, hd).transpose(1, 2))
-            do_h[h0:h1, k0:k1] = do_tile
+    sf_all = m.score_factor if sf_is_tensor else None
+    do_h = _attn_core_jvp_op(
+        dq_4d, dk_4d, dv_4d, m.kc, m.vc, m.qr, m.p, pv, sf_all, sf_scalar, m.s0, use_cuda_sm, use_mps_sm
+    )
 
     do = do_h.view(B_doc, Hk, k_dir, g, N_doc, hd).permute(2, 0, 4, 1, 3, 5).reshape(k_dir, N_tot, Hq * hd)
     if m.sg is not None and m.o is not None and m.dsg is not None and dgate is not None:
@@ -536,7 +657,6 @@ def _attn_vjp(
     go_4d = gy.to(mm_dt).view(k_dir, B_doc, N_doc, Hk, g, hd).permute(1, 3, 0, 4, 2, 5).reshape(BHk, k_dir, gn, hd)
 
     keys = slice(m.s0, m.s0 + N_doc)
-    tp = int(m.kc.shape[1])
     pv = m.p[..., keys] if m.p_valid is None else m.p_valid
     sf_is_tensor = isinstance(m.score_factor, torch.Tensor)
     sf_scalar = 1.0 if sf_is_tensor else float(m.score_factor)
@@ -548,36 +668,10 @@ def _attn_vjp(
         and mm_dt in (torch.bfloat16, torch.float16, torch.float32)
     )
     use_fused_sm = use_cuda_sm or use_mps_sm
-    h_step, k_step = _attn_tile_steps(BHk, k_dir, gn, tp, work)
-    gq_h = go_4d.new_empty((BHk, k_dir, gn, hd))
-    gk_h = go_4d.new_empty((BHk, k_dir, N_doc, hd))
-    for h0 in range(0, BHk, h_step):
-        h1 = min(h0 + h_step, BHk)
-        hc = h1 - h0
-        kc_h = m.kc[h0:h1] if m.kc.dtype == mm_dt else m.kc[h0:h1].to(mm_dt)
-        vc_h = m.vc[h0:h1] if m.vc.dtype == mm_dt else m.vc[h0:h1].to(mm_dt)
-        qr_h = m.qr[h0:h1] if m.qr.dtype == mm_dt else m.qr[h0:h1].to(mm_dt)
-        p_h3 = m.p[h0:h1]
-        p_h = p_h3[:, None]
-        sf_t = m.score_factor[h0:h1] if isinstance(m.score_factor, torch.Tensor) else None
-        for k0 in range(0, k_dir, k_step):
-            k1 = min(k0 + k_step, k_dir)
-            kc_ = k1 - k0
-            go_t = go_4d[h0:h1, k0:k1].reshape(hc, kc_ * gn, hd)
-            gp_in = torch.bmm(go_t, vc_h.mT).view(hc, kc_, gn, tp)
-            if use_fused_sm:
-                sm_fn = cuda_kernels.attn_softmax_vjp if use_cuda_sm else mps_kernels.attn_softmax_vjp
-                gs = sm_fn(gp_in, p_h3, sf_t, sf_scalar)
-            else:
-                gp = gp_in.to(work)
-                gp.mul_(p_h)
-                gp.addcmul_(p_h, gp.sum(dim=-1, keepdim=True), value=-1.0)
-                if sf_t is not None:
-                    gp.mul_(sf_t[:, None])
-                gs = gp.to(mm_dt)
-                del gp
-            gq_h[h0:h1, k0:k1] = torch.bmm(gs.reshape(hc, kc_ * gn, tp), kc_h).view(hc, kc_, gn, hd)
-            gk_h[h0:h1, k0:k1] = torch.matmul(gs[..., keys].mT, qr_h[:, None])
+    sf_all = m.score_factor if sf_is_tensor else None
+    gq_h, gk_h = _attn_core_vjp_op(
+        go_4d, m.kc, m.vc, m.qr, m.p, sf_all, sf_scalar, m.s0, N_doc, use_cuda_sm, use_mps_sm
+    )
 
     need_scale_post = not use_fused_sm and not sf_is_tensor and sf_scalar != 1.0
     gq_raw = gq_h.view(B_doc, Hk, k_dir, g, N_doc, hd).permute(2, 0, 4, 1, 3, 5).reshape(k_dir, N_tot, Hq, hd)

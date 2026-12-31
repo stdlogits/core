@@ -154,17 +154,29 @@ def test_h3_attention_layernorm_qkv_and_whole_v_norm_parity(which: str) -> None:
 # ------------------------------------------------------------------ H4: CUDA Triton ieee input_precision static check
 
 def test_h4_cuda_triton_fp32_dots_use_ieee_precision() -> None:
-    """H4: all FP32 tl.dot calls in kernels/cuda.py explicitly request input_precision='ieee'."""
+    """H4: all FP32 tl.dot calls in kernels/cuda.py honor torch's matmul precision (IEEE under 'highest', TF32 under 'high')."""
+    from relp._device import no_tf32
+
     src = inspect.getsource(cuda_kernels)
     for fn_name in ("def _jvp(", "def _vjp_r(", "def _vjp_k("):
         start = src.index(fn_name)
         end = src.index("\n    @triton.jit", start + 1)
         body = src[start:end]
         assert "tl.dot(" in body
-        # Every tl.dot call in these pure-FP32 kernels must specify input_precision="ieee"
+        # Every tl.dot call in these pure-FP32 kernels must pass explicit input_precision=PREC
         dot_count = body.count("tl.dot(")
-        ieee_count = body.count('input_precision="ieee"')
-        assert dot_count == ieee_count, f"{fn_name}: {dot_count} tl.dot calls vs {ieee_count} ieee"
+        prec_count = body.count("input_precision=PREC")
+        assert dot_count == prec_count, f"{fn_name}: {dot_count} tl.dot calls vs {prec_count} explicit PREC"
+    prev = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        assert cuda_kernels._delta_prec() == "ieee"
+        torch.set_float32_matmul_precision("high")
+        assert cuda_kernels._delta_prec() == "tf32"
+        with no_tf32():
+            assert cuda_kernels._delta_prec() == "ieee"
+    finally:
+        torch.set_float32_matmul_precision(prev)
     # _moe_up must also guard IS_FP32 with input_precision="ieee"
     moe_start = src.index("def _moe_up(")
     moe_end = src.index("\n    @triton.jit", moe_start + 1)
