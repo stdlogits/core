@@ -163,7 +163,6 @@ def test_h4_cuda_triton_fp32_dots_use_ieee_precision() -> None:
         end = src.index("\n    @triton.jit", start + 1)
         body = src[start:end]
         assert "tl.dot(" in body
-        # Every tl.dot call in these pure-FP32 kernels must pass explicit input_precision=PREC
         dot_count = body.count("tl.dot(")
         prec_count = body.count("input_precision=PREC")
         assert dot_count == prec_count, f"{fn_name}: {dot_count} tl.dot calls vs {prec_count} explicit PREC"
@@ -177,6 +176,11 @@ def test_h4_cuda_triton_fp32_dots_use_ieee_precision() -> None:
             assert cuda_kernels._delta_prec() == "ieee"
     finally:
         torch.set_float32_matmul_precision(prev)
+    # Non-power-of-2 head dims (e.g. Olmo-Hybrid dk=96, dv=192) must be supported via masked power-of-2 tiles.
+    assert cuda_kernels.supports(96, 192)
+    assert cuda_kernels.supports(128, 128)
+    assert cuda_kernels.supports(48, 96)
+    assert not cuda_kernels.supports(8, 64)
     # _moe_up must also guard IS_FP32 with input_precision="ieee"
     moe_start = src.index("def _moe_up(")
     moe_end = src.index("\n    @triton.jit", moe_start + 1)

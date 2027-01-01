@@ -32,8 +32,7 @@ def available() -> bool:
 
 def supports(dk: int, dv: int) -> bool:
     """Whether the chunked DeltaNet Triton kernels support head sizes ``(dk, dv)``."""
-    bk, bv = dk & -dk, dv & -dv
-    return dk > 0 and dv > 0 and bk >= 16 and bv >= 16 and dk // min(32, bk) <= 4
+    return dk >= 16 and dv >= 16 and dk <= 256
 
 
 MOE_CFG: dict[str, tuple[int, int, int, int, int]] = {
@@ -41,8 +40,8 @@ MOE_CFG: dict[str, tuple[int, int, int, int, int]] = {
     "vjp": (128, 256, 64, 8, 4),
 }
 DELTA_CFG: dict[str, tuple[int, int, int, int]] = {
-    "jvp": (32, 128, 4, 1),
-    "vjp_r": (64, 64, 4, 2),
+    "jvp": (32, 64, 4, 1),
+    "vjp_r": (64, 64, 4, 1),
     "vjp_k": (64, 64, 4, 1),
 }
 VJPK_COPIES: int = 16
@@ -288,11 +287,14 @@ if HAS_TRITON:  # pragma: no cover
         i_bh = tl.program_id(1).to(tl.int64)
         i_h, i_b = i_bh // B_PROBES, i_bh % B_PROBES
         i_hk = i_h // REP
-        NK: tl.constexpr = DK // BK
+        NK: tl.constexpr = (DK + BK - 1) // BK
+        MASK_K: tl.constexpr = NK * BK != DK
+        MASK_V: tl.constexpr = ((DV + BV - 1) // BV) * BV != DV
         TP: tl.constexpr = NT * C
         oc = tl.arange(0, C).to(tl.int64)
         obk = tl.arange(0, BK).to(tl.int64)
         ov = i_v * BV + tl.arange(0, BV).to(tl.int64)
+        ok_v = ov < DV
         lower = oc[:, None] >= oc[None, :]
         strict = oc[:, None] > oc[None, :]
         h0 = tl.zeros([BK, BV], dtype=tl.float32)
@@ -306,6 +308,7 @@ if HAS_TRITON:  # pragma: no cover
             t = c * C + oc
             r = t - S
             ok = (r >= 0) & (r < N)
+            ok_rv = (ok[:, None] & ok_v[None, :]) if MASK_V else ok[:, None]
             g = tl.load(gc + i_h * TP + t)
             g_end = tl.load(gc + i_h * TP + c * C + C - 1)
             qd = tl.exp(g)
@@ -320,17 +323,27 @@ if HAS_TRITON:  # pragma: no cover
             dcu = tl.zeros([C, BV], dtype=tl.float32)
             for kb in tl.static_range(NK):
                 ck = kb * BK + obk
-                qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :])
-                kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :])
-                dqq = tl.load(dq + i_b * sqb + r[:, None] * sqn + i_hk * sqh + ck[None, :], mask=ok[:, None], other=0.0)
-                dkk = tl.load(dk + i_b * skb + r[:, None] * skn + i_hk * skh + ck[None, :], mask=ok[:, None], other=0.0)
+                ok_k = ck < DK
+                ok_rk = (ok[:, None] & ok_k[None, :]) if MASK_K else ok[:, None]
+                if MASK_K:
+                    qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0)
+                    kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0)
+                else:
+                    qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :])
+                    kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :])
+                dqq = tl.load(dq + i_b * sqb + r[:, None] * sqn + i_hk * sqh + ck[None, :], mask=ok_rk, other=0.0)
+                dkk = tl.load(dk + i_b * skb + r[:, None] * skn + i_hk * skh + ck[None, :], mask=ok_rk, other=0.0)
                 if NK == 1:
                     kk_saved = kk
                     dkk_saved = dkk
                 a0 += tl.dot(dqq, tl.trans(kk), input_precision=PREC) + tl.dot(qq, tl.trans(dkk), input_precision=PREC)
                 dk_kt = tl.dot(dkk, tl.trans(kk), input_precision=PREC)
                 a1 += dk_kt + tl.trans(dk_kt)
-                hs = tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + ov[None, :])
+                if MASK_K or MASK_V:
+                    hs_m = (ok_k[:, None] & ok_v[None, :]) if (MASK_K and MASK_V) else (ok_k[:, None] if MASK_K else ok_v[None, :])
+                    hs = tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + ov[None, :], mask=hs_m, other=0.0)
+                else:
+                    hs = tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + ov[None, :])
                 o += tl.dot(dqq * qd[:, None], hs, input_precision=PREC)
                 dcu += tl.dot(dkk * qd[:, None], hs, input_precision=PREC)
                 if kb == 0:
@@ -349,22 +362,36 @@ if HAS_TRITON:  # pragma: no cover
             a0 = a0 * dec + e * qk
             a1 = tl.where(strict, a1 * dec, 0.0) + e * tl.load(kkd + sq)
             fv = (i_h * TP + t[:, None]) * DV + ov[None, :]
-            uu = tl.load(u + fv)
-            o += dgv[:, None] * tl.load(qh + fv) + tl.dot(a0, uu, input_precision=PREC)
-            dcu += dgv[:, None] * tl.load(kh + fv) + tl.dot(a1, uu, input_precision=PREC)
-            dvv = tl.load(dv + i_b * svb + r[:, None] * svn + i_h * svh + ov[None, :], mask=ok[:, None], other=0.0)
+            if MASK_V:
+                uu = tl.load(u + fv, mask=ok_v[None, :], other=0.0)
+                qhv = tl.load(qh + fv, mask=ok_v[None, :], other=0.0)
+                khv = tl.load(kh + fv, mask=ok_v[None, :], other=0.0)
+                vmcv = tl.load(vmc + fv, mask=ok_v[None, :], other=0.0)
+            else:
+                uu = tl.load(u + fv)
+                qhv = tl.load(qh + fv)
+                khv = tl.load(kh + fv)
+                vmcv = tl.load(vmc + fv)
+            o += dgv[:, None] * qhv + tl.dot(a0, uu, input_precision=PREC)
+            dcu += dgv[:, None] * khv + tl.dot(a1, uu, input_precision=PREC)
+            dvv = tl.load(dv + i_b * svb + r[:, None] * svn + i_h * svh + ov[None, :], mask=ok_rv, other=0.0)
             bt = tl.load(beta + i_h * TP + t)
-            x = tl.dot(tl.load(tinv + sq), dbv[:, None] * tl.load(vmc + fv) + bt[:, None] * (dvv - dcu), input_precision=PREC)
+            x = tl.dot(tl.load(tinv + sq), dbv[:, None] * vmcv + bt[:, None] * (dvv - dcu), input_precision=PREC)
             o += tl.dot(qk, x, input_precision=PREC)
-            tl.store(out + i_b * sob + r[:, None] * son + i_h * soh + ov[None, :], o, mask=ok[:, None])
+            tl.store(out + i_b * sob + r[:, None] * son + i_h * soh + ov[None, :], o, mask=ok_rv)
             for kb in tl.static_range(NK):
                 if NK == 1:
                     kk = kk_saved * kd[:, None]
                     dkk = dkk_saved
                 else:
                     ck = kb * BK + obk
-                    kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :]) * kd[:, None]
-                    dkk = tl.load(dk + i_b * skb + r[:, None] * skn + i_hk * skh + ck[None, :], mask=ok[:, None], other=0.0)
+                    ok_k = ck < DK
+                    ok_rk = (ok[:, None] & ok_k[None, :]) if MASK_K else ok[:, None]
+                    if MASK_K:
+                        kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0) * kd[:, None]
+                    else:
+                        kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :]) * kd[:, None]
+                    dkk = tl.load(dk + i_b * skb + r[:, None] * skn + i_hk * skh + ck[None, :], mask=ok_rk, other=0.0)
                 upd = tl.dot(tl.trans(dkk * kd[:, None] - dgv[:, None] * kk), uu, input_precision=PREC) + tl.dot(
                     tl.trans(kk), x, input_precision=PREC
                 )
@@ -419,11 +446,14 @@ if HAS_TRITON:  # pragma: no cover
         i_v = tl.program_id(0).to(tl.int64)
         i_bh = tl.program_id(1).to(tl.int64)
         i_h, i_b = i_bh // B_PROBES, i_bh % B_PROBES
-        NK: tl.constexpr = DK // BK
+        NK: tl.constexpr = (DK + BK - 1) // BK
+        MASK_K: tl.constexpr = NK * BK != DK
+        MASK_V: tl.constexpr = ((DV + BV - 1) // BV) * BV != DV
         TP: tl.constexpr = NT * C
         oc = tl.arange(0, C).to(tl.int64)
         obk = tl.arange(0, BK).to(tl.int64)
         ov = i_v * BV + tl.arange(0, BV).to(tl.int64)
+        ok_v = ov < DV
         a0 = tl.zeros([BK, BV], dtype=tl.float32)
         if NK > 1:
             a1 = tl.zeros([BK, BV], dtype=tl.float32)
@@ -436,19 +466,33 @@ if HAS_TRITON:  # pragma: no cover
             t = c * C + oc
             r = t - S
             ok = (r >= 0) & (r < N)
+            ok_rv = (ok[:, None] & ok_v[None, :]) if MASK_V else ok[:, None]
             g = tl.load(gc + i_h * TP + t)
             g_end = tl.load(gc + i_h * TP + c * C + C - 1)
             qd = tl.exp(g)
             kd = tl.exp(g_end - g)
             cd = tl.exp(g_end)
-            goc = tl.load(go + i_b * sgb + r[:, None] * sgn + i_h * sgh + ov[None, :], mask=ok[:, None], other=0.0)
+            goc = tl.load(go + i_b * sgb + r[:, None] * sgn + i_h * sgh + ov[None, :], mask=ok_rv, other=0.0)
             sq = (i_h * NT + c) * C * C + oc[:, None] * C + oc[None, :]
             rhs = tl.dot(tl.trans(tl.load(qkd + sq)), goc, input_precision=PREC)
             fv = (i_h * TP + t[:, None]) * DV + ov[None, :]
-            uu = tl.load(u + fv) * kd[:, None]
+            if MASK_V:
+                uu = tl.load(u + fv, mask=ok_v[None, :], other=0.0) * kd[:, None]
+                vmcv = tl.load(vmc + fv, mask=ok_v[None, :], other=0.0)
+            else:
+                uu = tl.load(u + fv) * kd[:, None]
+                vmcv = tl.load(vmc + fv)
             for kb in tl.static_range(NK):
                 ck = kb * BK + obk
-                kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :]) * kd[:, None]
+                ok_k = ck < DK
+                ok_rk = (ok[:, None] & ok_k[None, :]) if MASK_K else ok[:, None]
+                if MASK_K:
+                    kk_raw = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0)
+                else:
+                    kk_raw = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :])
+                if NK == 1:
+                    kk_saved = kk_raw
+                kk = kk_raw * kd[:, None]
                 if kb == 0:
                     ab = a0
                 elif kb == 1:
@@ -459,16 +503,21 @@ if HAS_TRITON:  # pragma: no cover
                     ab = a3
                 rhs = tl.dot(kk, ab, rhs, input_precision=PREC)
                 gs = gks + i_v * ssv + i_b * ssb + r[:, None] * ssn + i_h * ssh + ck[None, :]
-                tl.store(gs, tl.dot(uu, tl.trans(ab), input_precision=PREC), mask=ok[:, None])
+                tl.store(gs, tl.dot(uu, tl.trans(ab), input_precision=PREC), mask=ok_rk)
             x = tl.where(ok[:, None], tl.dot(tl.trans(tl.load(tinv + sq)), rhs, input_precision=PREC), 0.0)
             bt = tl.load(beta + i_h * TP + t)
-            tl.store(gdv + i_b * sdb + r[:, None] * sdn + i_h * sdh + ov[None, :], bt[:, None] * x, mask=ok[:, None])
-            tl.store(gbp + i_v * spv + i_b * spb + r * spn + i_h, tl.sum(x * tl.load(vmc + fv), 1), mask=ok)
+            tl.store(gdv + i_b * sdb + r[:, None] * sdn + i_h * sdh + ov[None, :], bt[:, None] * x, mask=ok_rv)
+            tl.store(gbp + i_v * spv + i_b * spb + r * spn + i_h, tl.sum(x * vmcv, 1), mask=ok)
             xb = bt[:, None] * x
             for kb in tl.static_range(NK):
                 ck = kb * BK + obk
-                qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :]) * qd[:, None]
-                kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :]) * qd[:, None]
+                ok_k = ck < DK
+                if MASK_K:
+                    qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0) * qd[:, None]
+                    kk = (kk_saved if NK == 1 else tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0)) * qd[:, None]
+                else:
+                    qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :]) * qd[:, None]
+                    kk = (kk_saved if NK == 1 else tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :])) * qd[:, None]
                 upd = tl.dot(
                     tl.trans(kk), -xb, tl.dot(tl.trans(qq), goc, input_precision=PREC), input_precision=PREC
                 )
@@ -528,21 +577,37 @@ if HAS_TRITON:  # pragma: no cover
         i_bb = i_bh_32 // HV
         i_h = (i_bh_32 % HV).to(tl.int64)
         TP: tl.constexpr = NT * C
-        NV: tl.constexpr = DV // BV
+        NV: tl.constexpr = (DV + BV - 1) // BV
+        MASK_K: tl.constexpr = ((DK + BK - 1) // BK) * BK != DK
+        MASK_V: tl.constexpr = NV * BV != DV
         oc = tl.arange(0, C).to(tl.int64)
         obv = tl.arange(0, BV).to(tl.int64)
         ck = i_k * BK + tl.arange(0, BK).to(tl.int64)
+        ok_k = ck < DK
         t = c * C + oc
         r = t - S
         ok = (r >= 0) & (r < N)
+        ok_rk = (ok[:, None] & ok_k[None, :]) if MASK_K else ok[:, None]
         g = tl.load(gc + i_h * TP + t)
         qd = tl.exp(g)
         dec = tl.exp(tl.where(oc[:, None] >= oc[None, :], g[:, None] - g[None, :], float("-inf")))
-        qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :])
-        kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :])
+        if MASK_K:
+            qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0)
+            kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :], mask=ok_k[None, :], other=0.0)
+        else:
+            qq = tl.load(q + (i_h * TP + t[:, None]) * DK + ck[None, :])
+            kk = tl.load(k + (i_h * TP + t[:, None]) * DK + ck[None, :])
         if NV == 1:
-            uu_hoist = tl.load(u + (i_h * TP + t[:, None]) * DV + obv[None, :])
-            hs_hoist = tl.trans(tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + obv[None, :]))
+            ok_v0 = obv < DV
+            if MASK_V:
+                uu_hoist = tl.load(u + (i_h * TP + t[:, None]) * DV + obv[None, :], mask=ok_v0[None, :], other=0.0)
+            else:
+                uu_hoist = tl.load(u + (i_h * TP + t[:, None]) * DV + obv[None, :])
+            if MASK_K or MASK_V:
+                hm0 = (ok_k[:, None] & ok_v0[None, :]) if (MASK_K and MASK_V) else (ok_k[:, None] if MASK_K else ok_v0[None, :])
+                hs_hoist = tl.trans(tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + obv[None, :], mask=hm0, other=0.0))
+            else:
+                hs_hoist = tl.trans(tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + obv[None, :]))
         for i_b in range(i_bb * CB, tl.minimum(i_bb * CB + CB, B)):
             i_b64 = tl.full((), 0, tl.int64) + i_b
             p = tl.zeros([C, C], dtype=tl.float32)
@@ -550,8 +615,9 @@ if HAS_TRITON:  # pragma: no cover
             gqc = tl.zeros([C, BK], dtype=tl.float32)
             gkh = tl.zeros([C, BK], dtype=tl.float32)
             if NV == 1:
-                goc = tl.load(go + i_b64 * sgb + r[:, None] * sgn + i_h * sgh + obv[None, :], mask=ok[:, None], other=0.0)
-                gbl = -tl.load(gdv + i_b64 * sdb + r[:, None] * sdn + i_h * sdh + obv[None, :], mask=ok[:, None], other=0.0)
+                ok_rv0 = (ok[:, None] & (obv < DV)[None, :]) if MASK_V else ok[:, None]
+                goc = tl.load(go + i_b64 * sgb + r[:, None] * sgn + i_h * sgh + obv[None, :], mask=ok_rv0, other=0.0)
+                gbl = -tl.load(gdv + i_b64 * sdb + r[:, None] * sdn + i_h * sdh + obv[None, :], mask=ok_rv0, other=0.0)
                 p = tl.dot(goc, tl.trans(uu_hoist), p, input_precision=PREC)
                 pb = tl.dot(gbl, tl.trans(uu_hoist), pb, input_precision=PREC)
                 gqc = tl.dot(goc * qd[:, None], hs_hoist, gqc, input_precision=PREC)
@@ -559,10 +625,19 @@ if HAS_TRITON:  # pragma: no cover
             else:
                 for vb in tl.static_range(NV):
                     cv = vb * BV + obv
-                    goc = tl.load(go + i_b64 * sgb + r[:, None] * sgn + i_h * sgh + cv[None, :], mask=ok[:, None], other=0.0)
-                    gbl = -tl.load(gdv + i_b64 * sdb + r[:, None] * sdn + i_h * sdh + cv[None, :], mask=ok[:, None], other=0.0)
-                    uu = tl.load(u + (i_h * TP + t[:, None]) * DV + cv[None, :])
-                    hs = tl.trans(tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + cv[None, :]))
+                    ok_v = cv < DV
+                    ok_rv = (ok[:, None] & ok_v[None, :]) if MASK_V else ok[:, None]
+                    goc = tl.load(go + i_b64 * sgb + r[:, None] * sgn + i_h * sgh + cv[None, :], mask=ok_rv, other=0.0)
+                    gbl = -tl.load(gdv + i_b64 * sdb + r[:, None] * sdn + i_h * sdh + cv[None, :], mask=ok_rv, other=0.0)
+                    if MASK_V:
+                        uu = tl.load(u + (i_h * TP + t[:, None]) * DV + cv[None, :], mask=ok_v[None, :], other=0.0)
+                    else:
+                        uu = tl.load(u + (i_h * TP + t[:, None]) * DV + cv[None, :])
+                    if MASK_K or MASK_V:
+                        hm = (ok_k[:, None] & ok_v[None, :]) if (MASK_K and MASK_V) else (ok_k[:, None] if MASK_K else ok_v[None, :])
+                        hs = tl.trans(tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + cv[None, :], mask=hm, other=0.0))
+                    else:
+                        hs = tl.trans(tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + cv[None, :]))
                     p = tl.dot(goc, tl.trans(uu), p, input_precision=PREC)
                     pb = tl.dot(gbl, tl.trans(uu), pb, input_precision=PREC)
                     gqc = tl.dot(goc * qd[:, None], hs, gqc, input_precision=PREC)
@@ -571,11 +646,11 @@ if HAS_TRITON:  # pragma: no cover
             pb = tl.where(oc[:, None] > oc[None, :], pb * dec, 0.0)
             gqc = tl.dot(p, kk, gqc, input_precision=PREC)
             gkh = tl.dot(pb, kk, gkh, input_precision=PREC)
-            gkt = tl.load(gks + i_b64 * ssb + r[:, None] * ssn + i_h * ssh + ck[None, :], mask=ok[:, None], other=0.0)
+            gkt = tl.load(gks + i_b64 * ssb + r[:, None] * ssn + i_h * ssh + ck[None, :], mask=ok_rk, other=0.0)
             gkt = tl.dot(tl.trans(pb), kk, tl.dot(tl.trans(p), qq, gkt, input_precision=PREC), input_precision=PREC)
             rows = i_b64 * sqb + r[:, None] * sqn + i_h * sqh + ck[None, :]
-            tl.store(gq + rows, gqc, mask=ok[:, None])
-            tl.store(gk + rows, gkh + gkt, mask=ok[:, None])
+            tl.store(gq + rows, gqc, mask=ok_rk)
+            tl.store(gk + rows, gkh + gkt, mask=ok_rk)
             tl.store(gcp + i_k * spk + i_b64 * spb + r * spn + i_h, tl.sum(gqc * qq + (gkh - gkt) * kk, 1), mask=ok)
 
     @triton.jit
@@ -1852,10 +1927,16 @@ def _rows(x: torch.Tensor) -> torch.Tensor:
 
 
 def _delta_cfg(
-    name: str, dk: int, dv: int, device: torch.device | None = None
+    name: str,
+    dk: int,
+    dv: int,
+    device: torch.device | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     BK, BV, nw, ns = DELTA_CFG[name]
-    BK, BV = min(BK, dk & -dk), min(BV, dv & -dv)
+    pk = 1 << (max(16, dk) - 1).bit_length()
+    pv = 1 << (max(16, dv) - 1).bit_length()
+    BK = max(16, min(BK, pk))
+    BV = max(16, min(BV, pv))
     if (
         name == "vjp_r"
         and ns > 1
@@ -1864,8 +1945,6 @@ def _delta_cfg(
         and device is not None
         and device.type == "cuda"
     ):
-        # _vjp_r at BK=128, BV=128, num_stages=2 needs ~172 KB shared memory (> 101 KB on RTX 4090
-        # and > 164 KB on A100); fall back to num_stages=1 (~82 KB) on GPUs under 192 KB opt-in.
         props = torch.cuda.get_device_properties(device)
         max_smem = int(
             getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
@@ -2074,10 +2153,12 @@ def _delta_jvp_op(
     _, tp, DK = q.shape
     C = int(tinv.shape[-1])
     NT = tp // C
-    BK, BV, launch = _delta_cfg("jvp", DK, DV)
+    prec = _delta_prec()
+    BK, BV, launch = _delta_cfg("jvp", DK, DV, dv.device)
+    nv = triton.cdiv(DV, BV)
     out = torch.empty(b, N, hv, DV, device=dv.device, dtype=torch.float32)
     with torch.cuda.device(dv.device) if dv.is_cuda else contextlib.nullcontext():
-        _jvp[(DV // BV, b * hv)](
+        _jvp[(nv, b * hv)](
             q,
             k,
             u,
@@ -2113,7 +2194,7 @@ def _delta_jvp_op(
             DV=DV,
             BK=BK,
             BV=BV,
-            PREC=_delta_prec(),
+            PREC=prec,
             **launch,
         )
     return out
@@ -2194,14 +2275,12 @@ def _delta_vjp_op(
     _, tp, DK = q.shape
     C = int(tinv.shape[-1])
     NT = tp // C
+    prec = _delta_prec()
     BK, BV, launch = _delta_cfg("vjp_r", DK, DV, go.device)
-    if BV < DV and DV % 128 == 0 and BK <= 64 and b * hv >= 128:
-        BV = 128
-    nv = DV // BV
+    nv = triton.cdiv(DV, BV)
     gdv = torch.empty(b, N, hv, DV, device=go.device, dtype=torch.float32)
     gbp = torch.empty(nv, b, N, hv, device=go.device, dtype=torch.float32)
     gks_p = torch.empty(nv, b, N, hv, DK, device=go.device, dtype=torch.float32)
-    prec = _delta_prec()
     with torch.cuda.device(go.device) if go.is_cuda else contextlib.nullcontext():
         _vjp_r[(nv, b * hv)](
             q,
@@ -2234,13 +2313,14 @@ def _delta_vjp_op(
             **launch,
         )
     gks = gks_p[0] if nv == 1 else gks_p.sum(0)
-    BK, BV, launch = _delta_cfg("vjp_k", DK, DV)
+    BK, BV, launch = _delta_cfg("vjp_k", DK, DV, go.device)
+    nk = triton.cdiv(DK, BK)
     gq = torch.empty(b, N, hv, DK, device=go.device, dtype=torch.float32)
     gk = torch.empty(b, N, hv, DK, device=go.device, dtype=torch.float32)
-    gcp = torch.empty(DK // BK, b, N, hv, device=go.device, dtype=torch.float32)
+    gcp = torch.empty(nk, b, N, hv, device=go.device, dtype=torch.float32)
     CB = VJPK_COPIES
     with torch.cuda.device(go.device) if go.is_cuda else contextlib.nullcontext():
-        _vjp_k[(DK // BK, NT, triton.cdiv(b, CB) * hv)](
+        _vjp_k[(nk, NT, triton.cdiv(b, CB) * hv)](
             q,
             k,
             u,
@@ -2271,7 +2351,7 @@ def _delta_vjp_op(
             PREC=prec,
             **launch,
         )
-    return gq, gk, gdv, gbp[0] if nv == 1 else gbp.sum(0), gcp.sum(0)
+    return gq, gk, gdv, gbp[0] if nv == 1 else gbp.sum(0), gcp[0] if nk == 1 else gcp.sum(0)
 
 
 @_delta_vjp_op.register_fake

@@ -382,7 +382,7 @@ def test_m6_l7_l8_l9_empty_guards_softcap_zero_and_cuda_static_checks() -> None:
     dlw_src = src_cuda[src_cuda.index("def delta_lw(") : src_cuda.index("def _rows(")]
     assert "if B == 0 or T == 0 or hv == 0:" in dlw_src
     dvjp_src = src_cuda[src_cuda.index("def _delta_vjp_op(") : src_cuda.index("def _delta_vjp_fake(")]
-    assert "BV = 128" in dvjp_src and "gbp[0] if nv == 1" in dvjp_src
+    assert "gbp[0] if nv == 1" in dvjp_src and "gcp[0] if nk == 1" in dvjp_src
 
 
 # ------------------------------------------------------------------ Perf H2, M4: grouped_mm CPU/MPS & lean relp_act/half

@@ -1317,9 +1317,9 @@ def test_delta_cfg_vjp_r_respects_shared_memory_optin(monkeypatch: pytest.Monkey
         "get_device_properties",
         lambda _d: SimpleNamespace(shared_memory_per_block=49152, shared_memory_per_block_optin=101376),
     )
-    # Default (64, 64) fits comfortably in 2 stages even on 101 KB SMEM (RTX 4090)
+    # Default (64, 64, num_stages=1) avoids Triton 3.9's >232 KB double-buffered SMEM overflow
     bk, bv, launch = ck._delta_cfg("vjp_r", 128, 128, fake_cuda)
-    assert (bk, bv, launch["num_stages"]) == (64, 64, 2)
+    assert (bk, bv, launch["num_stages"]) == (64, 64, 1)
 
     # If explicitly overridden to (128, 128, 8, 2), smem guard still lowers num_stages to 1 on <192 KB GPUs
     monkeypatch.setitem(ck.DELTA_CFG, "vjp_r", (128, 128, 8, 2))
